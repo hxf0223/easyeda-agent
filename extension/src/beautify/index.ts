@@ -13,6 +13,7 @@
 
 import type { BeautifySettingsLike, CornerArcOverride } from './arcGeometry';
 import type { Point } from './math';
+import { BROWSER_WRITE_CONCURRENCY, paceCanvas, withCommandGroup } from '../runtime-pace';
 import { buildConcentricOverrides, computeCornerArcCandidate } from './arcGeometry';
 import { runDrcCheckAndParse } from './drc';
 import { dist, getAngleBetween, getLineIntersection, lerp } from './math';
@@ -46,6 +47,9 @@ export interface BeautifySummary {
 	protectedGroups: number; // 检测到的差分/等长保护组数
 	drcRounds: number; // DRC 二分修复轮数（0 = 一次通过或未启用）
 	pourRebuilt: number | null; // 重铺的覆铜区数；未重铺为 null
+	commandGroupUsed?: boolean; // 是否使用了宿主 CommandGroup 事务接口
+	commandGroupCommitted?: boolean | null; // CommandGroup 提交结果；false 表示画布态未证实需新鲜回读
+	warnings?: string[]; // 运行时告警（如 commitCommandGroup 返回 false）
 	skipped?: string; // 无可处理导线时的说明
 }
 
@@ -81,8 +85,9 @@ interface PathContext {
 	orderedSegs: OrderedSeg[];
 	net: string;
 	layer: number;
-	deleteIds: string[]; // 原始线段 ID（提取时收集，非 dryRun 时删除）
+	deleteIds: string[]; // 原始线段 ID（回退参考；删除前优先现读几何匹配）
 	createdIds: string[];
+	lastOps: PathOp[]; // 最近一次提交的几何指令（供 DRC 修复轮现读几何删旧）
 	idToCornerMap: Map<string, number>;
 	badCorners: Set<number>;
 	cornerScales: Map<number, number>;
@@ -91,6 +96,176 @@ interface PathContext {
 	cornerOverrides: Map<number, CornerArcOverride | null>;
 	arcN: number; // 本路径最终几何的圆弧数（每次 re-commit 重置，反映最终态而非累计）
 	lineN: number; // 本路径最终几何的直线数
+}
+
+const GEOM_TOL_MIL = 0.3;
+const WIDTH_TOL_MIL = 0.1;
+const DELETE_BATCH_SIZE = 40;
+const DELETE_MAX_SWEEPS = 2;
+
+function pointToSegDist(q: Point, a: Point, b: Point): number {
+	const dx = b.x - a.x;
+	const dy = b.y - a.y;
+	const lenSq = dx * dx + dy * dy;
+	if (lenSq < 1e-18)
+		return dist(q, a);
+	const t = Math.max(0, Math.min(1, ((q.x - a.x) * dx + (q.y - a.y) * dy) / lenSq));
+	return Math.hypot(q.x - (a.x + dx * t), q.y - (a.y + dy * t));
+}
+
+function widthCompatible(liveWidth: number, targetWidth: number): boolean {
+	if (!Number.isFinite(liveWidth) || liveWidth <= 0 || !Number.isFinite(targetWidth) || targetWidth <= 0)
+		return true;
+	return Math.abs(liveWidth - targetWidth) <= WIDTH_TOL_MIL;
+}
+
+function lineMatchesSegments(
+	liveStart: Point,
+	liveEnd: Point,
+	liveWidth: number,
+	targets: Array<{ p1: Point; p2: Point; width: number }>,
+): boolean {
+	const compatible = targets.filter(t => widthCompatible(liveWidth, t.width));
+	if (compatible.length === 0)
+		return false;
+	const mid: Point = { x: (liveStart.x + liveEnd.x) / 2, y: (liveStart.y + liveEnd.y) / 2 };
+	// 兼容宿主拆分：整条 live 线落在单条目标线段内。
+	for (const t of compatible) {
+		if (
+			pointToSegDist(liveStart, t.p1, t.p2) <= GEOM_TOL_MIL
+			&& pointToSegDist(liveEnd, t.p1, t.p2) <= GEOM_TOL_MIL
+			&& pointToSegDist(mid, t.p1, t.p2) <= GEOM_TOL_MIL
+		) {
+			return true;
+		}
+	}
+	// 兼容宿主合并：live 线的端点和 3 个等分点都落在目标线段并集内。
+	const probes: Point[] = [
+		liveStart,
+		lerp(liveStart, liveEnd, 0.25),
+		mid,
+		lerp(liveStart, liveEnd, 0.75),
+		liveEnd,
+	];
+	return probes.every(pt => compatible.some(t => pointToSegDist(pt, t.p1, t.p2) <= GEOM_TOL_MIL));
+}
+
+function arcMatchesOps(liveStart: Point, liveEnd: Point, liveWidth: number, targetOps: PathOp[]): boolean {
+	for (const op of targetOps) {
+		if (op.type !== 'arc' || !widthCompatible(liveWidth, op.width))
+			continue;
+		const forward = dist(liveStart, op.start) <= GEOM_TOL_MIL && dist(liveEnd, op.end) <= GEOM_TOL_MIL;
+		const backward = dist(liveStart, op.end) <= GEOM_TOL_MIL && dist(liveEnd, op.start) <= GEOM_TOL_MIL;
+		if (forward || backward)
+			return true;
+	}
+	return false;
+}
+
+async function deleteIdsInBatches(
+	ids: string[],
+	deleter: (batch: string[]) => Promise<unknown>,
+): Promise<void> {
+	for (let i = 0; i < ids.length; i += DELETE_BATCH_SIZE) {
+		const batch = ids.slice(i, i + DELETE_BATCH_SIZE);
+		try { await deleter(batch); }
+		catch { /* best-effort; verified by subsequent sweep */ }
+		await paceCanvas();
+	}
+}
+
+interface ReadableLineLike {
+	getState_PrimitiveId: () => string;
+	getState_Net: () => string;
+	getState_Layer: () => number;
+	getState_StartX: () => number;
+	getState_StartY: () => number;
+	getState_EndX: () => number;
+	getState_EndY: () => number;
+	getState_LineWidth: () => number;
+	getState_PrimitiveLock?: () => boolean;
+}
+
+interface ReadableArcLike {
+	getState_PrimitiveId: () => string;
+	getState_Net: () => string;
+	getState_Layer: () => number;
+	getState_StartX: () => number;
+	getState_StartY: () => number;
+	getState_EndX: () => number;
+	getState_EndY: () => number;
+	getState_LineWidth: () => number;
+	getState_PrimitiveLock?: () => boolean;
+}
+
+/**
+ * 现读指定 (net, layer) 的铜线，按几何匹配目标线段并与存量 fallbackIds 取并集后分批删除。
+ * 最多执行 DELETE_MAX_SWEEPS 轮清扫，防御宿主在删除期间合并邻线产生的新 ID（#312）。
+ */
+async function deleteTracksByGeometry(
+	net: string,
+	layer: number,
+	targetSegs: Array<{ p1: Point; p2: Point; width: number }>,
+	fallbackIds: string[],
+): Promise<void> {
+	const fallback = new Set(fallbackIds);
+	for (let sweep = 0; sweep < DELETE_MAX_SWEEPS; sweep++) {
+		const allLines = ((await eda.pcb_PrimitiveLine.getAll(net)) ?? []) as ReadableLineLike[];
+		const matchedIds: string[] = [];
+		for (const l of allLines) {
+			if (l.getState_PrimitiveLock?.())
+				continue;
+			if (Number(l.getState_Layer()) !== layer || l.getState_Net() !== net)
+				continue;
+			const id = l.getState_PrimitiveId();
+			const s: Point = { x: l.getState_StartX(), y: l.getState_StartY() };
+			const e: Point = { x: l.getState_EndX(), y: l.getState_EndY() };
+			const w = l.getState_LineWidth();
+			if (fallback.has(id) || lineMatchesSegments(s, e, w, targetSegs))
+				matchedIds.push(id);
+		}
+		if (matchedIds.length === 0)
+			break;
+		await deleteIdsInBatches(matchedIds, batch => eda.pcb_PrimitiveLine.delete(batch));
+	}
+}
+
+/** DRC 修复轮按现读几何删除路径上次生成的直线与圆弧（含 fallback createdIds）。 */
+async function deletePathCopperByGeometry(ctx: PathContext): Promise<void> {
+	const lineTargets = ctx.lastOps
+		.filter(op => op.type === 'line')
+		.map(op => ({ p1: op.start, p2: op.end, width: op.width }));
+	await deleteTracksByGeometry(ctx.net, ctx.layer, lineTargets, ctx.createdIds);
+
+	const arcApi = eda.pcb_PrimitiveArc as unknown as {
+		getAll?: (net?: string) => Promise<ReadableArcLike[]>;
+		delete: (ids: string[]) => Promise<unknown>;
+	};
+	if (typeof arcApi.getAll !== 'function') {
+		if (ctx.createdIds.length > 0)
+			await deleteIdsInBatches(ctx.createdIds, batch => arcApi.delete(batch));
+		return;
+	}
+	const fallback = new Set(ctx.createdIds);
+	for (let sweep = 0; sweep < DELETE_MAX_SWEEPS; sweep++) {
+		const allArcs = (await arcApi.getAll(ctx.net)) ?? [];
+		const matchedIds: string[] = [];
+		for (const a of allArcs) {
+			if (a.getState_PrimitiveLock?.())
+				continue;
+			if (Number(a.getState_Layer()) !== ctx.layer || a.getState_Net() !== ctx.net)
+				continue;
+			const id = a.getState_PrimitiveId();
+			const s: Point = { x: a.getState_StartX(), y: a.getState_StartY() };
+			const e: Point = { x: a.getState_EndX(), y: a.getState_EndY() };
+			const w = a.getState_LineWidth();
+			if (fallback.has(id) || arcMatchesOps(s, e, w, ctx.lastOps))
+				matchedIds.push(id);
+		}
+		if (matchedIds.length === 0)
+			break;
+		await deleteIdsInBatches(matchedIds, batch => arcApi.delete(batch));
+	}
 }
 
 // COPPER layers only: TOP=1, BOTTOM=2, INNER_1..30 = 15..44 —— 与 pcb.route.rip_up 一致，
@@ -622,6 +797,7 @@ export async function runBeautify(opts: BeautifyOptions): Promise<BeautifySummar
 					layer,
 					deleteIds: orderedSegs.map(s => s.id),
 					createdIds: [],
+					lastOps: [],
 					idToCornerMap: new Map(),
 					badCorners: new Set(),
 					cornerScales: new Map(),
@@ -676,6 +852,8 @@ export async function runBeautify(opts: BeautifyOptions): Promise<BeautifySummar
 	const commitOps = async (ops: PathOp[], ctx: PathContext) => {
 		ctx.arcN = 0;
 		ctx.lineN = 0;
+		ctx.lastOps = ops;
+		let createdInBurst = 0;
 		for (const item of ops) {
 			if (dist(item.start, item.end) < 0.001)
 				continue;
@@ -700,22 +878,42 @@ export async function runBeautify(opts: BeautifyOptions): Promise<BeautifySummar
 				ctx.createdIds.push(newId);
 				ctx.idToCornerMap.set(newId, item.cornerIndex);
 			}
+			createdInBurst++;
+			if (createdInBurst >= BROWSER_WRITE_CONCURRENCY) {
+				createdInBurst = 0;
+				await paceCanvas();
+			}
+		}
+		await paceCanvas();
+	};
+
+	const recordGroupOutcome = (outcome: { usedCommandGroup: boolean; committed: boolean | null; warning?: string }) => {
+		if (outcome.usedCommandGroup)
+			summary.commandGroupUsed = true;
+		if (outcome.committed === false) {
+			summary.commandGroupCommitted = false;
+			if (outcome.warning) {
+				if (!summary.warnings)
+					summary.warnings = [];
+				summary.warnings.push(outcome.warning);
+			}
+		}
+		else if (outcome.committed === true && summary.commandGroupCommitted === undefined) {
+			summary.commandGroupCommitted = true;
 		}
 	};
 
-	// ── 删除原始线段（逐个删，确保成功） ──
-	for (const ctx of activePaths) {
-		for (const id of ctx.deleteIds) {
-			try { await eda.pcb_PrimitiveLine.delete([id]); }
-			catch { /* per-id best-effort */ }
+	// ── 初始事务：现读几何删除原始线段 + 第一次乐观生成 ──
+	const initialOutcome = await withCommandGroup('easyeda pcb.beautify', async () => {
+		for (const ctx of activePaths) {
+			await deleteTracksByGeometry(ctx.net, ctx.layer, ctx.orderedSegs, ctx.deleteIds);
 		}
-	}
-
-	// ── 第一次乐观生成 ──
-	for (const ctx of activePaths) {
-		const ops = generatePathOps(ctx, settings, ctx.badCorners, ctx.cornerScales, ctx.cornerOverrides);
-		await commitOps(ops, ctx);
-	}
+		for (const ctx of activePaths) {
+			const ops = generatePathOps(ctx, settings, ctx.badCorners, ctx.cornerScales, ctx.cornerOverrides);
+			await commitOps(ops, ctx);
+		}
+	});
+	recordGroupOutcome(initialOutcome);
 
 	// ── DRC 二分修复（缩小违规拐角半径，直到通过或退化为直角） ──
 	if (opts.enableDrc) {
@@ -752,19 +950,16 @@ export async function runBeautify(opts: BeautifyOptions): Promise<BeautifySummar
 				break; // 违规不属于本次生成的图元
 
 			refreshProtectedCornerOverrides(activePaths, protectedGroups, settings);
-			for (const ctx of pathsToRepair) {
-				if (ctx.createdIds.length > 0) {
-					try {
-						await eda.pcb_PrimitiveLine.delete(ctx.createdIds);
-						await eda.pcb_PrimitiveArc.delete(ctx.createdIds);
-					}
-					catch { /* best-effort */ }
+			const repairOutcome = await withCommandGroup('easyeda pcb.beautify drc-repair', async () => {
+				for (const ctx of pathsToRepair) {
+					await deletePathCopperByGeometry(ctx);
 					ctx.createdIds = [];
 					ctx.idToCornerMap.clear();
+					const ops = generatePathOps(ctx, settings, ctx.badCorners, ctx.cornerScales, ctx.cornerOverrides);
+					await commitOps(ops, ctx);
 				}
-				const ops = generatePathOps(ctx, settings, ctx.badCorners, ctx.cornerScales, ctx.cornerOverrides);
-				await commitOps(ops, ctx);
-			}
+			});
+			recordGroupOutcome(repairOutcome);
 			drcAttempt++;
 		}
 		summary.drcRounds = drcAttempt;

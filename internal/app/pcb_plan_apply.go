@@ -76,7 +76,7 @@ type planApplyTarget struct {
 type planApplyMismatch struct {
 	Net         string  `json:"net"`
 	Layer       int     `json:"layer,omitempty"`
-	Kind        string  `json:"kind"` // length | width | via-missing | via-extra
+	Kind        string  `json:"kind"` // length | width | coverage-missing | coverage-extra | via-missing | via-extra
 	ExpectedMil float64 `json:"expectedMil,omitempty"`
 	ActualMil   float64 `json:"actualMil,omitempty"`
 	X           float64 `json:"x,omitempty"`
@@ -101,9 +101,17 @@ type planApplyReport struct {
 }
 
 const (
-	planApplyLenTol   = 0.5 // mil of total length per net/layer
-	planApplyDeleteN  = 40  // ids per delete call
-	planApplyMaxSweep = 3
+	planApplyLenTol         = 0.5  // mil of total length per net/layer
+	planApplyDeleteN        = 40   // ids per delete call
+	planApplyMaxSweep       = 3
+	planApplyMinLineMil     = 0.1  // drop degenerate micro-segments (< 0.1 mil)
+	planApplyMergeGuardDeg  = 1.5  // near-collinear vertex angle guard (degrees)
+	planApplyPremergeDevMil = 0.02 // max deviation from chord for pre-merge (mil)
+	planApplyWidthEps       = 0.01 // width match epsilon for pre-merge (mil)
+	planApplyCoverTolMil    = 0.3  // continuous per-segment coverage tolerance (mil)
+	planApplyCoverEpsMil    = 0.01 // minimum bisection span for coverage check (mil)
+	planApplyCoverWidthEps  = 0.1  // width match tolerance for coverage (0.1 mil display rounding)
+	planApplyCoverMaxDepth  = 24
 )
 
 type planApplyNL struct {
@@ -111,10 +119,195 @@ type planApplyNL struct {
 	Layer int
 }
 
-func planApplyRound(v float64) float64 { return math.Round(v*10) / 10 }
+type planApplyPt struct {
+	X, Y float64
+}
+
+func planApplyRound(v float64) float64 {
+	r := math.Round(v*10) / 10
+	if r == 0 {
+		return 0
+	}
+	return r
+}
+
+func planApplyPtKey(x, y float64) string {
+	return fmt.Sprintf("%.1f,%.1f", planApplyRound(x), planApplyRound(y))
+}
 
 func planApplyViaKey(v planApplyVia) string {
 	return fmt.Sprintf("%s|%.1f|%.1f", v.Net, planApplyRound(v.X), planApplyRound(v.Y))
+}
+
+// normalizePlanApplyLines performs straight-line C-1 normalization before
+// writing: snap endpoints to 0.1 mil, drop segments shorter than 0.1 mil, and
+// pre-merge degree-2 same-net same-layer same-width near-collinear (< 1.5°)
+// vertices whose deviation from the chord is <= 0.02 mil, never crossing a
+// same-net via. Never inserts fillet arcs (C-2): plan-apply is straight-line only.
+func normalizePlanApplyLines(lines []planApplyTrack, vias []planApplyVia) []planApplyTrack {
+	viaPts := make(map[string]bool, len(vias))
+	for _, v := range vias {
+		viaPts[planApplyViaKey(v)] = true
+	}
+
+	var order []planApplyNL
+	groups := map[planApplyNL][]planApplyTrack{}
+	for _, l := range lines {
+		s := planApplyTrack{
+			Net:   l.Net,
+			Layer: l.Layer,
+			X1:    planApplyRound(l.X1),
+			Y1:    planApplyRound(l.Y1),
+			X2:    planApplyRound(l.X2),
+			Y2:    planApplyRound(l.Y2),
+			Width: l.Width,
+		}
+		if math.Hypot(s.X2-s.X1, s.Y2-s.Y1) < planApplyMinLineMil {
+			continue
+		}
+		k := planApplyNL{Net: s.Net, Layer: s.Layer}
+		if _, ok := groups[k]; !ok {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], s)
+	}
+
+	cosGuard := math.Cos(planApplyMergeGuardDeg * math.Pi / 180)
+	var out []planApplyTrack
+	for _, k := range order {
+		segs := groups[k]
+		for {
+			deg := map[string]int{}
+			incident := map[string][]int{}
+			for i, s := range segs {
+				ka := planApplyPtKey(s.X1, s.Y1)
+				kb := planApplyPtKey(s.X2, s.Y2)
+				deg[ka]++
+				deg[kb]++
+				incident[ka] = append(incident[ka], i)
+				incident[kb] = append(incident[kb], i)
+			}
+			merged := false
+			for ptKey, d := range deg {
+				if d != 2 {
+					continue
+				}
+				idxs := incident[ptKey]
+				if len(idxs) != 2 || idxs[0] == idxs[1] {
+					continue
+				}
+				i, j := idxs[0], idxs[1]
+				s1, s2 := segs[i], segs[j]
+				if math.Abs(s1.Width-s2.Width) > planApplyWidthEps {
+					continue
+				}
+				var a, b, c planApplyPt
+				if planApplyPtKey(s1.X1, s1.Y1) == ptKey {
+					b = planApplyPt{s1.X1, s1.Y1}
+					a = planApplyPt{s1.X2, s1.Y2}
+				} else {
+					b = planApplyPt{s1.X2, s1.Y2}
+					a = planApplyPt{s1.X1, s1.Y1}
+				}
+				if viaPts[fmt.Sprintf("%s|%.1f|%.1f", k.Net, planApplyRound(b.X), planApplyRound(b.Y))] {
+					continue
+				}
+				if planApplyPtKey(s2.X1, s2.Y1) == ptKey {
+					c = planApplyPt{s2.X2, s2.Y2}
+				} else {
+					c = planApplyPt{s2.X1, s2.Y1}
+				}
+				if planApplyPtKey(a.X, a.Y) == planApplyPtKey(c.X, c.Y) {
+					continue
+				}
+				dx1, dy1 := b.X-a.X, b.Y-a.Y
+				dx2, dy2 := c.X-b.X, c.Y-b.Y
+				l1, l2 := math.Hypot(dx1, dy1), math.Hypot(dx2, dy2)
+				if l1 < planApplyMinLineMil || l2 < planApplyMinLineMil {
+					continue
+				}
+				cosTheta := (dx1*dx2 + dy1*dy2) / (l1 * l2)
+				if cosTheta <= cosGuard {
+					continue
+				}
+				if segPtDist(b.X, b.Y, a.X, a.Y, c.X, c.Y) > planApplyPremergeDevMil {
+					continue
+				}
+				keep := i
+				drop := j
+				if j < i {
+					keep, drop = j, i
+				}
+				segs[keep] = planApplyTrack{
+					Net:   k.Net,
+					Layer: k.Layer,
+					X1:    a.X,
+					Y1:    a.Y,
+					X2:    c.X,
+					Y2:    c.Y,
+					Width: s1.Width,
+				}
+				segs = append(segs[:drop], segs[drop+1:]...)
+				merged = true
+				break
+			}
+			if !merged {
+				break
+			}
+		}
+		out = append(out, segs...)
+	}
+	return out
+}
+
+func planApplySegPt(seg planApplyTrack, t float64) (float64, float64) {
+	return seg.X1 + (seg.X2-seg.X1)*t, seg.Y1 + (seg.Y2-seg.Y1)*t
+}
+
+// planApplySegCovered verifies continuously (not just by point sampling) that
+// every point of seg lies within tol of at least one same-net, same-layer,
+// matching-width candidate segment. Uses convexity for single-candidate spans
+// and 1-Lipschitz bisection across host-split or host-merged multi-segment spans.
+func planApplySegCovered(seg planApplyTrack, candidates []planApplyTrack, tol float64) bool {
+	var cands []planApplyTrack
+	for _, c := range candidates {
+		if c.Net == seg.Net && c.Layer == seg.Layer && math.Abs(c.Width-seg.Width) <= planApplyCoverWidthEps {
+			cands = append(cands, c)
+		}
+	}
+	if len(cands) == 0 {
+		return false
+	}
+	segLen := math.Hypot(seg.X2-seg.X1, seg.Y2-seg.Y1)
+	var cover func(ta, tb float64, depth int) bool
+	cover = func(ta, tb float64, depth int) bool {
+		ax, ay := planApplySegPt(seg, ta)
+		bx, by := planApplySegPt(seg, tb)
+		da, db := math.Inf(1), math.Inf(1)
+		for _, c := range cands {
+			dca := segPtDist(ax, ay, c.X1, c.Y1, c.X2, c.Y2)
+			dcb := segPtDist(bx, by, c.X1, c.Y1, c.X2, c.Y2)
+			if dca <= tol && dcb <= tol {
+				return true
+			}
+			if dca < da {
+				da = dca
+			}
+			if dcb < db {
+				db = dcb
+			}
+		}
+		if da > tol || db > tol {
+			return false
+		}
+		subLen := (tb - ta) * segLen
+		if (da+db+subLen)/2 <= tol || subLen <= planApplyCoverEpsMil || depth >= planApplyCoverMaxDepth {
+			return true
+		}
+		tm := (ta + tb) / 2
+		return cover(ta, tm, depth+1) && cover(tm, tb, depth+1)
+	}
+	return cover(0, 1, 0)
 }
 
 // planApplySums is total length and width-weighted length per net/layer.
@@ -163,6 +356,16 @@ func planApplyDiff(st *planApplyState, t *planApplyTarget) (off map[planApplyNL]
 	}
 	wantLen, wantW := planApplySums(t.Lines)
 	gotLen, gotW := planApplySums(live)
+	wantByNL := map[planApplyNL][]planApplyTrack{}
+	for _, l := range t.Lines {
+		k := planApplyNL{l.Net, l.Layer}
+		wantByNL[k] = append(wantByNL[k], l)
+	}
+	liveByNL := map[planApplyNL][]planApplyTrack{}
+	for _, l := range live {
+		k := planApplyNL{l.Net, l.Layer}
+		liveByNL[k] = append(liveByNL[k], l)
+	}
 	seen := map[planApplyNL]bool{}
 	for _, m := range []map[planApplyNL]float64{wantLen, gotLen} {
 		for k := range m {
@@ -178,6 +381,23 @@ func planApplyDiff(st *planApplyState, t *planApplyTarget) (off map[planApplyNL]
 				off[k] = true
 				// report the mean width, which is what a reader can act on
 				mm = append(mm, planApplyMismatch{Net: k.Net, Layer: k.Layer, Kind: "width", ExpectedMil: planApplyRound(wantW[k] / math.Max(wantLen[k], 1e-9)), ActualMil: planApplyRound(gotW[k] / math.Max(gotLen[k], 1e-9))})
+			default:
+				wantSegs := wantByNL[k]
+				liveSegs := liveByNL[k]
+				for _, tl := range wantSegs {
+					if !planApplySegCovered(tl, liveSegs, planApplyCoverTolMil) {
+						off[k] = true
+						mm = append(mm, planApplyMismatch{Net: k.Net, Layer: k.Layer, Kind: "coverage-missing", X: planApplyRound(tl.X1), Y: planApplyRound(tl.Y1)})
+						break
+					}
+				}
+				for _, ll := range liveSegs {
+					if !planApplySegCovered(ll, wantSegs, planApplyCoverTolMil) {
+						off[k] = true
+						mm = append(mm, planApplyMismatch{Net: k.Net, Layer: k.Layer, Kind: "coverage-extra", X: planApplyRound(ll.X1), Y: planApplyRound(ll.Y1)})
+						break
+					}
+				}
 			}
 		}
 	}
@@ -229,6 +449,9 @@ func planApplyChunks(ids []string, fn func([]string) error) error {
 // runPlanApply drives the board to the target. It returns a report even on
 // failure; err is non-nil whenever the board could not be proven to match.
 func runPlanApply(b planApplyBoard, t *planApplyTarget, maxPasses int, dryRun bool) (*planApplyReport, error) {
+	norm := *t
+	norm.Lines = normalizePlanApplyLines(t.Lines, t.Vias)
+	t = &norm
 	rep := &planApplyReport{DryRun: dryRun, UnroutedNets: append([]string(nil), t.Skipped...)}
 	for n := range t.Replace {
 		rep.ReplaceNets = append(rep.ReplaceNets, n)

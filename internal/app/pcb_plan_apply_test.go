@@ -248,3 +248,116 @@ func TestLoadPlanApplyTarget(t *testing.T) {
 		t.Fatalf("zero width accepted: %v", err)
 	}
 }
+
+func TestPlanApplyNormalizesStraightLinesWithoutArcs(t *testing.T) {
+	lines := []planApplyTrack{
+		// Snap 0.1 mil + near-collinear (< 1.5° and <= 0.02 mil deviation) -> merge into 1 segment.
+		{Net: "M", Layer: 1, X1: 0.02, Y1: 0.01, X2: 50.0, Y2: 0.0, Width: 5},
+		{Net: "M", Layer: 1, X1: 50.0, Y1: 0.0, X2: 100.04, Y2: 0.0, Width: 5},
+		// Degenerate micro-segment (< 0.1 mil) -> dropped.
+		{Net: "M", Layer: 1, X1: 10.0, Y1: 10.0, X2: 10.04, Y2: 10.04, Width: 5},
+		// T-junction (degree 3 at 50,0) -> must NOT merge.
+		{Net: "TJ", Layer: 1, X1: 0, Y1: 0, X2: 50, Y2: 0, Width: 5},
+		{Net: "TJ", Layer: 1, X1: 50, Y1: 0, X2: 100, Y2: 0, Width: 5},
+		{Net: "TJ", Layer: 1, X1: 50, Y1: 0, X2: 50, Y2: 20, Width: 5},
+		// Via anchor at (50,0) -> must NOT merge across via.
+		{Net: "V", Layer: 1, X1: 0, Y1: 0, X2: 50, Y2: 0, Width: 5},
+		{Net: "V", Layer: 1, X1: 50, Y1: 0, X2: 100, Y2: 0, Width: 5},
+		// Width change at (50,0) -> must NOT merge.
+		{Net: "W", Layer: 1, X1: 0, Y1: 0, X2: 50, Y2: 0, Width: 5},
+		{Net: "W", Layer: 1, X1: 50, Y1: 0, X2: 100, Y2: 0, Width: 8},
+		// 45° bend -> must NOT merge.
+		{Net: "B45", Layer: 1, X1: 0, Y1: 0, X2: 50, Y2: 0, Width: 5},
+		{Net: "B45", Layer: 1, X1: 50, Y1: 0, X2: 100, Y2: 50, Width: 5},
+		// Small angle (~1.15° < 1.5°) but deviation 0.1 mil > 0.02 mil -> must NOT merge.
+		{Net: "DEV", Layer: 1, X1: 0, Y1: 0, X2: 5, Y2: 0.1, Width: 5},
+		{Net: "DEV", Layer: 1, X1: 5, Y1: 0.1, X2: 10, Y2: 0, Width: 5},
+	}
+	vias := []planApplyVia{{Net: "V", X: 50.01, Y: -0.02}}
+
+	got := normalizePlanApplyLines(lines, vias)
+	countByNet := map[string]int{}
+	for _, s := range got {
+		countByNet[s.Net]++
+	}
+	if countByNet["M"] != 1 {
+		t.Fatalf("expected M merged to 1 segment without micro-seg, got %d (%+v)", countByNet["M"], got)
+	}
+	for _, net := range []string{"TJ", "V", "W", "B45", "DEV"} {
+		want := 2
+		if net == "TJ" {
+			want = 3
+		}
+		if countByNet[net] != want {
+			t.Fatalf("net %s should keep %d segments, got %d", net, want, countByNet[net])
+		}
+	}
+	// Verify snapped coordinates of merged M segment.
+	for _, s := range got {
+		if s.Net == "M" && (s.X1 != 0 || s.Y1 != 0 || s.X2 != 100 || s.Y2 != 0) {
+			t.Fatalf("unexpected snapped M coords: %+v", s)
+		}
+	}
+}
+
+func TestPlanApplyDetectsShiftedCopperWithSameLengthAndWidth(t *testing.T) {
+	f := &planApplyFake{}
+	// Same net/layer/length/width as target, but shifted 20 mil in Y.
+	f.line("A", 1, 0, 20, 100, 20, 5)
+	f.line("A", 2, 100, 0, 100, 80, 5)
+	f.vias = append(f.vias, planApplyLiveVia{ID: "v", planApplyVia: planApplyVia{Net: "A", X: 100, Y: 0}})
+
+	rep, err := runPlanApply(f, planApplyTestTarget(), 3, true)
+	if err != nil || rep.Reconciled {
+		t.Fatalf("dry run must report shifted copper mismatch: err=%v rep=%+v", err, rep)
+	}
+	var kinds []string
+	for _, m := range rep.Mismatches {
+		kinds = append(kinds, m.Kind)
+	}
+	if strings.Join(kinds, ",") != "coverage-extra,coverage-missing" {
+		t.Fatalf("unexpected mismatch kinds: %+v", rep.Mismatches)
+	}
+	if f.writes != 0 {
+		t.Fatal("dry run modified board")
+	}
+
+	rep, err = runPlanApply(f, planApplyTestTarget(), 3, false)
+	if err != nil || !rep.OK || !rep.Reconciled {
+		t.Fatalf("apply should replace shifted copper and reconcile: err=%v rep=%+v", err, rep)
+	}
+	if len(f.lines) != 2 {
+		t.Fatalf("want 2 tracks after replacing shifted copper, got %+v", f.lines)
+	}
+}
+
+func TestPlanApplyAcceptsHostSplitAndMergedTracks(t *testing.T) {
+	// Target has 100 mil on L1; host split it into two 50 mil tracks.
+	f := &planApplyFake{}
+	f.line("A", 1, 0, 0, 50, 0, 5)
+	f.line("A", 1, 50, 0, 100, 0, 5)
+	f.line("A", 2, 100, 0, 100, 80, 5)
+	f.vias = append(f.vias, planApplyLiveVia{ID: "v", planApplyVia: planApplyVia{Net: "A", X: 100, Y: 0}})
+
+	rep, err := runPlanApply(f, planApplyTestTarget(), 3, false)
+	if err != nil || !rep.Reconciled || rep.Passes != 0 {
+		t.Fatalf("split tracks covering target should reconcile with 0 writes: err=%v rep=%+v", err, rep)
+	}
+
+	// Target has two 50 mil tracks; host merged them into one 100 mil track.
+	tg := planApplyTestTarget()
+	tg.Lines = []planApplyTrack{
+		{Net: "A", Layer: 1, X1: 0, Y1: 0, X2: 50, Y2: 0, Width: 5},
+		{Net: "A", Layer: 1, X1: 50, Y1: 0, X2: 100, Y2: 0, Width: 5},
+		{Net: "A", Layer: 2, X1: 100, Y1: 0, X2: 100, Y2: 80, Width: 5},
+	}
+	f2 := &planApplyFake{}
+	f2.line("A", 1, 0, 0, 100, 0, 5)
+	f2.line("A", 2, 100, 0, 100, 80, 5)
+	f2.vias = append(f2.vias, planApplyLiveVia{ID: "v", planApplyVia: planApplyVia{Net: "A", X: 100, Y: 0}})
+
+	rep, err = runPlanApply(f2, tg, 3, false)
+	if err != nil || !rep.Reconciled || rep.Passes != 0 {
+		t.Fatalf("merged track covering split target should reconcile with 0 writes: err=%v rep=%+v", err, rep)
+	}
+}
