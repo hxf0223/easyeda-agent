@@ -780,7 +780,7 @@ client/updateTime/version 三值重新生成。原文 SHA 不稳定，默认 exa
 5. **跨器件多段路径、分层时延与分支残桩预算（`path_check.py` / `hs_budget.py`）**：在真实直线/圆弧/过孔铜图上追踪跨串阻/AC 耦合电容分段路径，分物理层统计 XY 长度与过孔 Z 深度、可选 `ps/mm` 时延模型与脱离主路径的最长树形分支残桩，区分 `hard` 违规与 `hard_unresolved`。
 6. **高速/双 BGA/电源分区/47 场景审图规范**：精炼沉淀 DDR/LPDDR、eMMC/TF、USB-C 正反插分路径、PCIe/HDMI/MIPI、降压/LDO/PMIC、晶振/光耦/射频的关键约束（3W 边距与中心距区分、钻后铜颈、层名≠实铜参考）。
 7. **P2-A（已吸收至 `pkg/pcbhs`，`offline-verified`）**：钻后孔阵反焊盘铜颈分析（`plane_web.py` → `plane_web.go`）、`.epro2`/`.epru`/`.epcb2` 封装原始丝印外框净距与避钻孔检查（`silk_outlines.py` → `silk_outlines.go`）、以及 2D 静电场微带/带状线/CPWG/差分奇偶模阻抗初算求解器（`microstrip.py` → 纯 Go IC(0)-CG `impedance.go`，6 组黄金参考值相对误差 `~1e-14`）。
-8. **后续 P2-B 候选**：基于公制 Gerber + Excellon 钻孔真实铜配准的参考面/回流/残桩与通径检查（`foil.py` / `plane_corridor.py` / `power_path.py` / `gerber_view.py` / `silk_check.py`，推荐以纯 Go 高精度栅格化 + 精确 EDT 实现并保持 fail-closed）。
+8. **P2-B（已暂缓，登记为待完成事项，`planned`）**：基于公制 Gerber + Excellon 钻孔真实铜配准的参考面/回流/残桩、通径、丝印核查与分层渲染（`foil.py` / `plane_corridor.py` / `power_path.py` / `gerber_view.py` / `silk_check.py`）。目标架构为独立纯 Go 包 `pkg/pcbcam`（零新依赖、高精度栅格化 + Felzenszwalb-Huttenlocher 精确 EDT + 标准库 `image/png`），严格 fail-closed（拒绝未支持指令与 `%IPNEG`）并显式披露分辨率与 `±1px` 量化误差带；启动前置条件为先采集 1–2 份脱敏真实 EasyEDA Pro V4 导出 Gerber+Excellon ZIP 回归夹具。已登记至 [cli/pcb.md](cli/pcb.md) 路线 §8 与 [FEATURES.md](FEATURES.md) roadmap。
 
 ### 底层 API 情报与宿主避坑
 

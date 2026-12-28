@@ -124,6 +124,7 @@ PNG/JPEG 转制造丝印需要人工调节图稿，不提供自动转换命令�
 5. **受控阻抗**:平台墙(叠层 Er/介质厚读不到);网长可读,等长/skew 报告可做。
 6. **泪滴**:无 typed API,文档源注入路径未验证。
 7. **六层/平面回流联合求解**：2–4 层有序 signal/plane、内层 signal 直达、贯穿孔跨层和同网平面连接目标已离线支持；旧 dump 只有层数时不推断内层角色。六层及以上、平面反焊盘/跨岛连通、回流、盲埋孔和阻抗/差分等留待后续任务。
+8. **Gerber + Excellon 实铜配准与参考面/回流/通径检查（P2-B，`planned` / 已暂缓）**：源自 `easyeda/easyeda-enhanced-pcb-skill`（Apache-2.0，基线 `e1bf594`）的 5 个 CAM 实铜核查模块（`foil`、`plane_corridor`、`power_path`、`gerber_view`、`silk_check`），用于校验真实导出铜皮的参考面连续性、换层回流孔与残桩、电源/地实铜通径瓶颈、丝印压阻焊开窗/钻孔以及分层高分辨率 PNG 审图；拟以零新 Go 依赖的纯 Go 包 `pkg/pcbcam`（高精度栅格化如 `0.01 mm/px` + Felzenszwalb-Huttenlocher 精确 EDT + 标准库 `image/png`）实现，严格 fail-closed（遇未支持指令/`%IPNEG` 显式报错）并显式披露 `±1px` 量化误差带；启动前置条件为先采集 1–2 份脱敏真实 EasyEDA Pro V4 导出 Gerber+Excellon ZIP 回归夹具。详见 [FEATURES.md](../FEATURES.md) roadmap 与 [ecosystem-survey.md](../ecosystem-survey.md) §14。
 
 ---
 

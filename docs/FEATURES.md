@@ -482,6 +482,16 @@ These are planned and **not implemented** today.
   **实现落点**:新子命令 `easyeda pcb silk-pins`(或扩展 `pcb silk`)从 netlist 取每脚网名简称 + 焊盘坐标/排布方向逐脚落字,
   复用块的 `silk` map(块数据已有逐脚标注,如 LED 阴极 K)。**根本教训**:校验门要**同时查几何(没压焊盘)+ 语义
   (标签数=引脚数、逐脚对齐、无长句)**——上一版只验了几何、漏了语义可用性。归属 design-flow **P9**。
+- **🔖 Gerber + Excellon 实铜配准、参考面回流与通径检查（P2-B，`planned` / 已暂缓）.**
+  P2-A（`plane-web` / `silk-outlines` / `impedance`）已合入 `pkg/pcbhs`（`offline-verified`）；基于导出 CAM 实铜的 P2-B 暂缓实施、登记待办。
+  拟覆盖范围（对应上游 `easyeda/easyeda-enhanced-pcb-skill`，Apache-2.0，基线 `e1bf594`）：
+  `foil`（RS-274X 正负铜 `%LPD`/`%LPC` 与 Excellon 钻/槽孔 `G85` 实铜配准）、
+  `plane_corridor`（参考平面缝隙跨越 / 换层回流孔邻近度 / 残桩）、
+  `power_path`（实铜电源/地最小通径颈宽与瓶颈）、
+  `silk_check`（导出 GTO/GBO 对照 GTS/GBS 阻焊开窗与钻孔的实铜级丝印核查）、
+  `gerber_view`（分层 PNG 渲染）。
+  **架构与门禁约束**：独立纯 Go 包 `pkg/pcbcam`（零新依赖、无 Python/CGO），高精度栅格（如 `0.01 mm/px`）+ Felzenszwalb-Huttenlocher 精确 EDT + Go 标准库 `image/png`；fail-closed 拒绝未知 Gerber 语法与 `%IPNEG`，结果显式披露分辨率与 `±1px` 量化误差带。
+  **启动前置条件**：先收集 1–2 份脱敏真实 EasyEDA Pro V4 导出 Gerber+Excellon ZIP（含内电层 `%LPC` 反焊盘、槽孔 `G85`、底层 GBO 与阻焊层）落入 `pkg/pcbcam/testdata/` 作为黄金回归夹具后再实施。详见 [`docs/ecosystem-survey.md`](ecosystem-survey.md) §14 与 [`docs/cli/pcb.md`](cli/pcb.md) 路线 §8。
 - **✅ PCB 布局智能补完 — `place-constrained` 4 真缺陷全部 DONE(2026-07-11).** 复评官方
   「PCB自动化工具」v2.5.1 确认其「模块化布局」是 netlist 连通性聚类、解决不了角色感知 floorplan
   的 5 条痛点(板框/类型优先级/朝向/板边距/天线)——都是我们自己代码补的。ceshi 真机逐条验证:
