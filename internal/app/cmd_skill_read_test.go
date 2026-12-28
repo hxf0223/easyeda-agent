@@ -109,6 +109,14 @@ func TestSkillReadRoutesAllStagesToExistingPublicChapters(t *testing.T) {
 	if len(indexed.Index) != 2 || indexed.Index[0].Path != "references/schematic-review.md" || len(indexed.Index[0].Sections) < 3 {
 		t.Fatalf("unexpected sch-review index: %+v", indexed.Index)
 	}
+	hsIdx, err := readSkillStage(root, "pcb-hs")
+	if err != nil {
+		t.Fatalf("pcb-hs read: %v", err)
+	}
+	hsIndexed := skillStageIndex(hsIdx)
+	if len(hsIndexed.Index) != 2 || hsIndexed.Index[0].Path != "references/pcb-high-speed.md" || len(hsIndexed.Index[0].Sections) < 3 {
+		t.Fatalf("unexpected pcb-hs index: %+v", hsIndexed.Index)
+	}
 }
 
 func TestSkillReadIndexAndSections(t *testing.T) {

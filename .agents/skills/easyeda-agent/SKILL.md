@@ -85,7 +85,7 @@ metadata:
 
 只加载当前任务需要的参考；命令参数以当前 CLI help 为准。
 
-应用集成可用 `easyeda skill read --stage requirements|schematic|sch-review|pcb-init|pcb-layout|pcb-routing|check|enclosure|delivery`
+应用集成可用 `easyeda skill read --stage requirements|schematic|sch-review|pcb-init|pcb-layout|pcb-routing|pcb-hs|check|enclosure|delivery`
 离线取得本入口与对应阶段章节的实际全文、版本和 SHA256。读取缺章即失败，不以摘要替代。
 长会话可加 `--index` 只取本入口全文和各章标题目录（序号、层级、字符数），再用
 `--section references/<章>.md#<序号>`（可重复；只写章路径即整章）读取本次工作需要的小节；没读到的规则不能当作已遵守。
@@ -101,6 +101,7 @@ metadata:
 | 按考试评分细则出板（规则→布局→布线→泪滴→丝印） | [考试推荐流程](references/exam-pcb-workflow.md) |
 | PCB 布局与机械 | [PCB](references/pcb.md)、[布局](references/pcb-layout.md) |
 | PCB 布线、铺铜与禁布区 | [布线](references/pcb-routing.md) |
+| 高速/高多层 PCB、圆弧等长、贴盘换层、锐角与铜皮尖角审计 | [高速与门禁规范](references/pcb-high-speed.md)（`easyeda pcb hs`） |
 | 规则与网络类 | [配置](references/pcb-config.md) |
 | 库器件或自建库 | [选型](references/part-selection.md)、[建库](references/library-authoring.md)、[候选表](references/standard-parts.json) |
 | 新建、打开、导出或迁移工程 | [工程操作](references/project-import.md) |
