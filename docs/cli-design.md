@@ -12,7 +12,7 @@ easyeda <domain> <action> [flags]
 
 | 顶级子命令 | 职责 |
 |---|---|
-| `easyeda sch` | 原理图操作（connectivity / plan / apply / place / wire / drc / save / export …） |
+| `easyeda sch` | 原理图操作（connectivity / net-audit / review(planned) / plan / apply / place / wire / drc / save / export …） |
 | `easyeda pcb` | PCB 操作（layout / line / via / import / align …） |
 | `easyeda pcb layout eval` | 离线求解案例统一评价：同一输入/预算下输出 solve 状态、独立 `pcbsolve.Check` 结果、不调用生产 `Solve` 的 witness 判定、质量向量和代价；不连接 EDA，不替代现场验收 |
 | `easyeda pcb config` | 当前 PCB 配置：get / clearance / track / via / bind；局部参数修改、单位换算、dry-run 和真实回读 |
@@ -182,8 +182,11 @@ CLI 目录只描述本二进制能力，不证明运行 daemon/连接器同版�
 与现有 `easyeda sch net-audit` 并列分工，当前状态为 `planned`（全部子命令只读；在线采集严格复用或最小扩展 typed actions，禁止 `debug.exec_js` 或桌面 CLI 兜底）：
 
 - **`easyeda sch review`**：原理图语义设计审查子命令族，含 `run` / `collect` / `lint` / `packets` / `ai-done` / `merge` / `capture` / `report`。
-  - 主要参数：`--source live|file`、`--netlist <design.enet>`、`--from <connectivity.json>`、`--bom <bom>`、`--drc <drc.json>`、`--mode quick|standard|strict`、`--no-ai`、`--resume`、`--scope <expr>`、`--focus <expr>`、`--lang zh|en`、`--map-pages`、`--no-screenshots`、`--self-contained`、`--full`、`--max-p0 N`、`--max-p1 N`、`--strict-exit`、`--fail-partial`。
-- **`easyeda bom check`**：独立 BOM 与网表一致性核对入口（缺件/多件/数量不符/料号不符/同料号多值 `R050`）。
+  - 主要参数：`--source live|file`、`--netlist <design.enet>`、`--from <connectivity.json>`、`--bom <bom>`、`--drc <drc.json>`、`--mode quick|standard|strict`、`--no-ai`、`--resume`、`--scope <expr>`、`--focus <expr>`、`--lang zh|en`、`--map-pages`、`--no-screenshots`、`--self-contained`、`--full`、`--max-p0 N`、`--max-p1 N`、`--strict-exit`、`--fail-partial`、`--digest`、`--ignore-rules <list>`、`--ignore-file <json>`。
+  - `--digest` 输出 `<5KB` 脱敏摘要（剥离十六进制图元 ID 与 SHA256），完整 JSON/HTML 静默落盘至 `--out`。
+  - `--ignore-rules` / `--ignore-file` 提供项目级豁免，豁免条目诚实记录到 `coverage.ignoredRules`。
+  - `--from <connectivity.json>` 为降级拓扑输入：缺失 `Value`、BOM 标志、料号或差分对字段的规则自动跳过并写入 `coverage.skippedRules`。
+- **`easyeda bom check`**：独立 BOM 与网表一致性核对入口（缺件/多件/数量不符/料号不符/同料号多值 `R050`），支持 `--digest`。
 - **退出码契约**（多条件同时成立取高优先级：`10 > 6 > 5 > 4 > 3 > 2 > 1 > 0`）：
   - `0` 成功
   - `1` 通用错误

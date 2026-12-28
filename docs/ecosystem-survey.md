@@ -755,13 +755,13 @@ client/updateTime/version 三值重新生成。原文 SHA 不稳定，默认 exa
 2. **18 域约 300 项审查清单与分包证据审查**：清单以 `[D]/[A]/[M]/[L]` 明确规则/AI/手册/PCB 证据边界（含新增 `C-SI` 域）；分包器按 `T0 power` / `T1 component:*` / `T1 interface:*` / `T2 passives` / `T2 consistency`（跨器件无引脚简表）与 Token 预算切片；合并器强制校验 `uid`/`pin`/`net`/`drc`/`bom` 证据（无效项写入 `aiRejected`），支持多条 `aiEnhancements[]`（严重度只升不降、独立高优 AI P0 不被规则吞并）、Prompt Injection 隔离及 `--full` 反假完整退出码。
 3. **BOM 鲁棒解析与一致性核对**：自动探测 TSV/CSV/`;` 分隔符，支持 UTF-16/UTF-8/GBK 解码与中英文列头映射；数量 `>10000` 疑似列错位降级为 warning；核对缺件、多件、数量、料号及同料号多值（`R050`）。
 4. **防错框局部 SVG 裁剪与离线 HTML 交互报告**：采用 `<schematicName>__<pageName>` 唯一页键，裁剪前校验页内局部 `uid`（`ggeN`）的 geometry 位号与网表一致、以及缓存 SVG 根 `viewBox` 一致（>70% 面积回退首个器件，宁占位不画错框）；报告支持 `--self-contained` 单文件离线、零外部 CDN、评审状态（`localStorage`）与一键导出 Markdown 纪要。
-5. **V4.1.99 底层 API 发现（`sch_Drc.check` 明细）**：源项目在 EasyEDA Pro V4.1.99 实测 `eda.sch_Drc.check(false, false, true)` 返回带明细的对象数组 `[{ type, rule, primitives: [{ primitiveId, sheet, name }] }]`（如 `SHOWDANDLING`、`SHOWNC`、`SHOWCOMPONENTOVERLAP`）。本仓库 `extension/src/actions.ts` 的 `flattenDrcNodes` 当前仅展开 `obj.list` 并检查 `primitiveIds/primitiveId/objs/obj1/obj2/ids`，漏读 `primitives[]`，需在后续实现中补齐并实测验证。
+5. **V4.1.99 底层 API 发现（`sch_Drc.check` 明细、`pinType` 与过滤）**：源项目在 EasyEDA Pro V4.1.99 实测 `eda.sch_Drc.check(false, false, true)` 返回带明细的对象数组 `[{ type, rule, primitives: [{ primitiveId, sheet, name }] }]`（如 `SHOWDANDLING`、`SHOWNC`、`SHOWCOMPONENTOVERLAP`）。本仓库 `extension/src/actions.ts` 的 `flattenDrcNodes` 当前仅展开 `obj.list` 并检查 `primitiveIds/primitiveId/objs/obj1/obj2/ids`，漏读 `primitives[]`，需在后续实现中补齐并实测验证。同时核实：`serializePin` 当前缺失 `pinType`（官方 `@jlceda/pro-api-types` 声明 `getState_pinType()`）；`schematicComponentsList` 缺失可选 `componentType` 过滤，多页采集时会对大量电源/地符号逐个调用 bbox 与引脚接口，需做最小只读扩展以优化性能。
 
 ### 明确不吸收的边界
 
 1. **不吸收 `bridge.mjs` / `collect-live.mjs` 的 `run-api-gateway`（`49620–49629`）与原始 JS 字符串注入通道**：坚持本仓库专属端口 `60832–60841` 与 typed actions，在线采集一律复用或最小扩展现有 typed actions。
 2. **不将 `cli-transport.mjs`（桌面客户端 v4.1.70+ `lceda-pro`/`easyeda-pro` `open --headless` / `invoke`）接入现场工作流**：违背本仓库 Web EDA 约束且存在 `.eprj3` 双向同步升版风险；仅记录其行为情报——`open` 后无活动文档，需轮询等待工程树加载完成再 `openDocument` 与 `waitForDocumentReady`。
-3. **不引入独立 Node.js 脚本或第二个对外 Skill**：公开 Skill 受 SkillHub `MAX_FILES = 200` 约束（当前已用 `193/200`）；确定性引擎、分包/合并、SVG 裁剪与报告模板统一以纯 Go 包 `pkg/schreview` + `go:embed` 实现，公开 Skill 仅新增 1 份 `references/schematic-review.md`。
+3. **不引入独立 Node.js 脚本或第二个对外 Skill**：本地独立维护下，确定性引擎、分包/合并、SVG 裁剪与报告模板统一以纯 Go 包 `pkg/schreview` + `go:embed` 实现，核心动因是零 Node 运行时依赖、单二进制交付、强类型可测与控制 Skill 上下文体积；公开 Skill 仅新增 1 份 `references/schematic-review.md`，同时顺带保持 `scripts/pack-skill.py`（`MAX_FILES = 200`，当前已用 `193/200`）门禁绿色。
 
 ### 合规要求
 
