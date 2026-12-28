@@ -275,6 +275,7 @@ func TestParsePcbRules_FullMatrixObjectPairs(t *testing.T) {
 		{"zoneToEdge (Copper/Plane Zone↔Board Outline 0.254mm)", r.zoneToEdgeMil, 10},
 		{"holeToTrack (Hole↔Track 0.1759966mm)", r.holeToTrackMil, 6.93},
 		{"slotToTrack (Slot Region↔Track 0.2999994mm)", r.slotToTrackMil, 11.81},
+		{"holeToHole (Other Spacing.hole2Hole 0.2999994mm)", r.holeToHoleMil, 11.81},
 		{"Via↔Board Outline cell", r.spacingMil["Via↔Board Outline"], 11.8},
 	} {
 		if math.Abs(c.got-c.want) > 0.01 {
@@ -285,11 +286,179 @@ func TestParsePcbRules_FullMatrixObjectPairs(t *testing.T) {
 		t.Errorf("spacingSource = %q", r.spacingSource)
 	}
 	b := rulesToBoard(r)
-	if back := b.toPcbRules(); back.zoneToEdgeMil != r.zoneToEdgeMil || back.holeToTrackMil != r.holeToTrackMil || back.copperToEdgeMil != r.copperToEdgeMil {
+	if back := b.toPcbRules(); back.zoneToEdgeMil != r.zoneToEdgeMil || back.holeToTrackMil != r.holeToTrackMil || back.copperToEdgeMil != r.copperToEdgeMil || back.holeToHoleMil != r.holeToHoleMil {
 		t.Errorf("snapshot round trip lost rule cells: %+v", back)
 	}
 	// Snapshots that predate per-pair cells keep their recorded value for pours.
-	if old := (&boardRules{CopperToEdgeMil: 10, Source: "live"}).toPcbRules(); old.zoneToEdgeMil != 10 || old.holeToTrackMil != 0 {
+	if old := (&boardRules{CopperToEdgeMil: 10, Source: "live"}).toPcbRules(); old.zoneToEdgeMil != 10 || old.holeToTrackMil != 0 || old.holeToHoleMil != 0 {
 		t.Errorf("legacy snapshot rules = %+v", old)
+	}
+}
+
+func TestParsePcbRules_DynamicDefaultTableAndHole2HoleUnits(t *testing.T) {
+	result := map[string]any{
+		"rules": map[string]any{
+			"config": map[string]any{
+				"Physics": map[string]any{
+					"Track": map[string]any{
+						"altRule": map[string]any{
+							"isSetDefault": false,
+							"unit":         "mil",
+							"form":         map[string]any{"data": map[string]any{"1": map[string]any{"defaultValue": 10.0, "minValue": 6.0}}},
+						},
+						"aioSignal": map[string]any{
+							"isSetDefault": true,
+							"unit":         "mil",
+							"form":         map[string]any{"data": map[string]any{"1": map[string]any{"defaultValue": 4.5, "minValue": 4.5}}},
+						},
+					},
+					"Via Size": map[string]any{
+						"aioVia": map[string]any{
+							"isSetDefault": true,
+							"unit":         "mil",
+							"form": map[string]any{
+								"viaInnerdiameterDefault": 8.0,
+								"viaOuterdiameterDefault": 12.0,
+							},
+						},
+					},
+				},
+				"Spacing": map[string]any{
+					"Safe Spacing": map[string]any{
+						"aioSpacing": map[string]any{
+							"isSetDefault": true,
+							"unit":         "mil",
+							"row":          []any{"Track", "SMD Pad", "TH Pad", "Via", "Board Outline"},
+							"tables": map[string]any{
+								"1": map[string]any{
+									"content": []any{
+										[]any{4.5},
+										[]any{4.2, 4.2},
+										[]any{4.2, 4.2, 4.2},
+										[]any{4.2, 4.2, 4.2, 4.2},
+										[]any{12.0, 12.0, 12.0, 12.0, 12.0},
+									},
+								},
+							},
+						},
+					},
+					"Other Spacing": map[string]any{
+						"aioOther": map[string]any{
+							"isSetDefault": true,
+							"unit":         "mil",
+							"form":         map[string]any{"hole2Hole": 11.8},
+						},
+					},
+				},
+			},
+		},
+	}
+	r, err := parsePcbRules(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.trackWidthMil != 4.5 || r.trackWidthMinMil != 4.5 || r.viaDrillMil != 8 || r.viaDiameterMil != 12 {
+		t.Fatalf("custom default track/via mismatch: %+v", r)
+	}
+	if r.clearanceTrackTrackMil != 4.5 || r.clearanceMil != 4.2 || r.copperToEdgeMil != 12 || r.holeToHoleMil != 11.8 {
+		t.Fatalf("custom spacing/hole2Hole mismatch: %+v", r)
+	}
+	if !strings.Contains(r.spacingSource, "Safe Spacing.aioSpacing (unit mil)") {
+		t.Fatalf("spacingSource=%q", r.spacingSource)
+	}
+
+	// Missing unit on positive hole2Hole must fail closed (never assume mm).
+	other := mnav(result, "rules", "config", "Spacing", "Other Spacing", "aioOther").(map[string]any)
+	delete(other, "unit")
+	if _, err := parsePcbRules(result); err == nil || !strings.Contains(err.Error(), "Other Spacing.aioOther.unit") {
+		t.Fatalf("expected fail-closed unit error for hole2Hole, got %v", err)
+	}
+}
+
+func TestParsePcbRules_NetSizingInheritanceAndOverrides(t *testing.T) {
+	result := ceshiRuleResult()
+	cfg := mnav(result, "rules", "config").(map[string]any)
+	trackTable := mnav(cfg, "Physics", "Track").(map[string]any)
+	trackTable["PWR"] = map[string]any{
+		"unit": "mil",
+		"form": map[string]any{"data": map[string]any{"1": map[string]any{"defaultValue": 20.0, "minValue": 10.0}}},
+	}
+	trackTable["HIGH"] = map[string]any{
+		"unit": "mil",
+		"form": map[string]any{"data": map[string]any{"1": map[string]any{"defaultValue": 30.0, "minValue": 15.0}}},
+	}
+	viaTable := mnav(cfg, "Physics", "Via Size").(map[string]any)
+	viaTable["PWR_VIA"] = map[string]any{
+		"unit": "mil",
+		"form": map[string]any{"viaInnerdiameterDefault": 16.0, "viaOuterdiameterDefault": 32.0},
+	}
+	result["netRules"] = []any{
+		map[string]any{
+			"type":     "netClass",
+			"name":     "PWR_Class",
+			"Track":    "PWR",
+			"Via Size": "PWR_VIA",
+			"sub": []any{
+				map[string]any{"type": "net", "name": "+5V", "Track": "default", "Via Size": "default"},
+				map[string]any{"type": "net", "name": "VBAT", "Track": "HIGH", "Via Size": "default"},
+				map[string]any{"type": "net", "name": "DANGLING", "Track": "NO_SUCH_RULE", "Via Size": "NO_SUCH_VIA"},
+			},
+		},
+		map[string]any{
+			"type":     "net",
+			"name":     "+5V",
+			"Track":    "HIGH",
+			"Via Size": "default",
+		},
+	}
+	r, err := parsePcbRules(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.trackWidthForNet("VBAT"); got != 30 {
+		t.Fatalf("VBAT width=%.2f want 30", got)
+	}
+	if got := r.trackWidthForNet("+5V"); got != 30 {
+		t.Fatalf("+5V standalone net override width=%.2f want 30", got)
+	}
+	if dia, drill := r.viaSizeForNet("VBAT"); dia != 32 || drill != 16 {
+		t.Fatalf("VBAT via=%.2f/%.2f want 32/16", dia, drill)
+	}
+	if dia, drill := r.viaSizeForNet("+5V"); dia != 32 || drill != 16 {
+		t.Fatalf("+5V inherited via=%.2f/%.2f want 32/16", dia, drill)
+	}
+	if _, exists := r.netSizing["DANGLING"]; exists {
+		t.Fatalf("dangling rule reference should be ignored: %+v", r.netSizing["DANGLING"])
+	}
+	if got := r.trackWidthForNet("UNKNOWN"); got != r.trackWidthMil {
+		t.Fatalf("unknown net fell back to %.2f want %.2f", got, r.trackWidthMil)
+	}
+	// Snapshot round trip preserves netSizing.
+	b := rulesToBoard(r)
+	if back := b.toPcbRules(); !reflect.DeepEqual(back.netSizing, r.netSizing) {
+		t.Fatalf("snapshot round trip lost netSizing: %+v vs %+v", back.netSizing, r.netSizing)
+	}
+
+	// Missing unit on a referenced track rule must fail closed.
+	delete(trackTable["HIGH"].(map[string]any), "unit")
+	if _, err := parsePcbRules(result); err == nil || !strings.Contains(err.Error(), "Track.HIGH.unit") {
+		t.Fatalf("expected fail-closed unit error for referenced net rule, got %v", err)
+	}
+}
+
+func TestBoardSnapshotToModelPassesHoleToHole(t *testing.T) {
+	snap := fourLayerStackupSnapshot(t)
+	snap.Rules.HoleToHoleMil = 11.8
+	hash, err := boardSnapshotSemanticSHA256(&snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.SemanticSHA256 = hash
+	board, err := boardSnapshotToModel(&snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if board.Rules.HoleToHole != 11.8 {
+		t.Fatalf("board.Rules.HoleToHole = %.2f, want 11.8", board.Rules.HoleToHole)
 	}
 }

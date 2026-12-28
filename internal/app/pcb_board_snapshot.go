@@ -610,11 +610,13 @@ type boardRules struct {
 	ZoneToEdgeMil  float64 `json:"zoneToEdgeMil,omitempty"`
 	HoleToTrackMil float64 `json:"holeToTrackMil,omitempty"`
 	SlotToTrackMil float64 `json:"slotToTrackMil,omitempty"`
+	HoleToHoleMil  float64 `json:"holeToHoleMil,omitempty"`
 	// SpacingMil holds every measured Safe Spacing cell ("Row↔Column", mil);
 	// SpacingSource names its rule path and declared unit.
-	SpacingMil    map[string]float64 `json:"spacingMil,omitempty"`
-	SpacingSource string             `json:"spacingSource,omitempty"`
-	Source        string             `json:"source"` // live | fallback
+	SpacingMil    map[string]float64      `json:"spacingMil,omitempty"`
+	SpacingSource string                  `json:"spacingSource,omitempty"`
+	NetSizing     map[string]pcbNetSizing `json:"netSizing,omitempty"`
+	Source        string                  `json:"source"` // live | fallback
 	// Measured lists rule fields read from the board (pcbRuleField*); absent in
 	// snapshots that predate per-field provenance, which therefore prove nothing
 	// field by field.
@@ -629,8 +631,10 @@ func rulesToBoard(r pcbRules) *boardRules {
 		ViaDrillMil: r.viaDrillMil, ViaDiameterMil: r.viaDiameterMil,
 		CopperToEdgeMil: r.copperToEdgeMil, Source: r.source,
 		ZoneToEdgeMil: r.zoneToEdgeMil, HoleToTrackMil: r.holeToTrackMil, SlotToTrackMil: r.slotToTrackMil,
-		SpacingMil: r.spacingMil, SpacingSource: r.spacingSource,
-		Measured: append([]string(nil), r.measured...),
+		HoleToHoleMil: r.holeToHoleMil,
+		SpacingMil:    r.spacingMil, SpacingSource: r.spacingSource,
+		NetSizing: cloneNetSizing(r.netSizing),
+		Measured:  append([]string(nil), r.measured...),
 	}
 }
 
@@ -655,8 +659,10 @@ func (b *boardRules) toPcbRules() pcbRules {
 		viaDrillMil: b.ViaDrillMil, viaDiameterMil: b.ViaDiameterMil,
 		copperToEdgeMil: b.CopperToEdgeMil, source: b.Source,
 		zoneToEdgeMil: zone, holeToTrackMil: b.HoleToTrackMil, slotToTrackMil: b.SlotToTrackMil,
-		spacingMil: b.SpacingMil, spacingSource: b.SpacingSource,
-		measured: append([]string(nil), b.Measured...),
+		holeToHoleMil: b.HoleToHoleMil,
+		spacingMil:    b.SpacingMil, spacingSource: b.SpacingSource,
+		netSizing: cloneNetSizing(b.NetSizing),
+		measured:  append([]string(nil), b.Measured...),
 	}
 }
 

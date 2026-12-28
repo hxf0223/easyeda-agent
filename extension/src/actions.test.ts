@@ -6352,3 +6352,52 @@ test('pcb.footprint.holes falls back to the project FOOTPRINT document when the 
 	}
 	finally { delete (globalThis as any).eda; }
 });
+
+test('pcb.drc.rules includes netRules when getNetRules returns an array', async () => {
+	const fakeRules = { name: 'default', config: { Physics: {} } };
+	const fakeNetRules = [{ type: 'net', name: 'VCC', Track: 'PWR', 'Via Size': 'default' }];
+	(globalThis as any).eda = {
+		pcb_Drc: {
+			getCurrentRuleConfiguration: async () => fakeRules,
+			getNetRules: async () => fakeNetRules,
+		},
+	};
+	try {
+		const res: any = await runAction('pcb.drc.rules', {});
+		assert.deepEqual(res.result.rules, fakeRules);
+		assert.deepEqual(res.result.netRules, fakeNetRules);
+		assert.equal(res.warnings, undefined);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.drc.rules degrades cleanly when getNetRules throws or is unavailable', async () => {
+	const fakeRules = { name: 'default', config: {} };
+	(globalThis as any).eda = {
+		pcb_Drc: {
+			getCurrentRuleConfiguration: async () => fakeRules,
+			getNetRules: async () => { throw new Error('net rules unavailable'); },
+		},
+	};
+	try {
+		const res: any = await runAction('pcb.drc.rules', {});
+		assert.deepEqual(res.result.rules, fakeRules);
+		assert.equal(res.result.netRules, undefined);
+		assert.ok(Array.isArray(res.warnings) && res.warnings.length === 1);
+		assert.match(res.warnings[0], /net rules unavailable/);
+	}
+	finally { delete (globalThis as any).eda; }
+
+	(globalThis as any).eda = {
+		pcb_Drc: {
+			getCurrentRuleConfiguration: async () => fakeRules,
+		},
+	};
+	try {
+		const res: any = await runAction('pcb.drc.rules', {});
+		assert.deepEqual(res.result.rules, fakeRules);
+		assert.equal(res.result.netRules, undefined);
+		assert.equal(res.warnings, undefined);
+	}
+	finally { delete (globalThis as any).eda; }
+});

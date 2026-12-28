@@ -14404,7 +14404,21 @@ const pcbDrcRules: Handler = async () => {
 	catch (err) {
 		throw edaError(err, 'Failed to read PCB DRC rule configuration (ensure the PCB document is the active/foreground tab).');
 	}
-	return { result: { rules: rules ?? null } };
+	const result: Record<string, unknown> = { rules: rules ?? null };
+	const warnings: string[] = [];
+	const drcApi = eda.pcb_Drc as unknown as { getNetRules?: () => Promise<unknown> };
+	if (typeof drcApi.getNetRules === 'function') {
+		try {
+			const netRules = await drcApi.getNetRules();
+			if (Array.isArray(netRules)) {
+				result.netRules = netRules;
+			}
+		}
+		catch (err) {
+			warnings.push(`Failed to read PCB net rules: ${describeThrown(err)}`);
+		}
+	}
+	return warnings.length > 0 ? { result, warnings } : { result };
 };
 
 /** Replace the complete opaque rule payload exported by pcb.drc.rules. */

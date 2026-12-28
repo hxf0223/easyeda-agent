@@ -61,6 +61,7 @@ func boardSnapshotToModel(snap *boardSnapshot) (pcbmodel.Board, error) {
 			TrackWidthMinimum: snap.Rules.TrackWidthMinMil,
 			ViaDiameter:       snap.Rules.ViaDiameterMil,
 			ViaDrill:          snap.Rules.ViaDrillMil,
+			HoleToHole:        snap.Rules.HoleToHoleMil,
 			Source:            snap.Rules.Source,
 		},
 	}
