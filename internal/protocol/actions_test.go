@@ -227,3 +227,21 @@ func TestPcbSilkDeleteIsCataloguedAsVerifiedDesignWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestPcbRatlinesAndPourRebuildByLayerCatalog(t *testing.T) {
+	byName := map[string]ActionSpec{}
+	for _, action := range AllActions() {
+		byName[action.Name] = action
+	}
+	rat, ok := byName["pcb.ratlines.list"]
+	if !ok || rat.Access != accessDocumentRead || rat.Mutates || !rat.NeedsWindow || rat.Domain != DomainPcb {
+		t.Fatalf("pcb.ratlines.list catalog contract wrong: %+v", rat)
+	}
+	pour, ok := byName["pcb.pour.rebuild"]
+	if !ok || !pour.Mutates || pour.Domain != DomainPcb {
+		t.Fatalf("pcb.pour.rebuild catalog contract wrong: %+v", pour)
+	}
+	if !strings.Contains(strings.Join(pour.Inputs, " "), "layers") {
+		t.Fatalf("pcb.pour.rebuild missing layers input: %v", pour.Inputs)
+	}
+}

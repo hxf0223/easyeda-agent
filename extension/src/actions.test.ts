@@ -6401,3 +6401,93 @@ test('pcb.drc.rules degrades cleanly when getNetRules throws or is unavailable',
 	}
 	finally { delete (globalThis as any).eda; }
 });
+
+test('pcb.ratlines.list serializes items, filters by net with filteredIncomplete, and refuses unsupported hosts', async () => {
+	(globalThis as any).eda = {
+		pcb_Document: {
+			getRatlines: async (opts: any) => {
+				assert.deepEqual(opts, { limit: 25 });
+				return {
+					total: 5,
+					hasMore: true,
+					items: [
+						{ netName: 'GND', startX: 0, startY: 0, endX: 10, endY: 10 },
+						{ net: 'VCC', startX: 20, startY: 0, endX: 30, endY: 0 },
+						{ net: 'GND', startX: 5, startY: 5, endX: 15, endY: 5 },
+					],
+				};
+			},
+		},
+	};
+	try {
+		const res: any = await runAction('pcb.ratlines.list', { limit: 25 });
+		assert.equal(res.result.available, true);
+		assert.equal(res.result.total, 5);
+		assert.equal(res.result.count, 3);
+		assert.equal(res.result.hasMore, true);
+		assert.deepEqual(res.result.nets, ['GND', 'VCC']);
+		assert.deepEqual(res.result.byNet, { GND: 2, VCC: 1 });
+		assert.equal(res.result.items[0].net, 'GND');
+
+		const filtered: any = await runAction('pcb.ratlines.list', { limit: 25, net: 'GND' });
+		assert.equal(filtered.result.count, 2);
+		assert.equal(filtered.result.filteredByNet, 'GND');
+		assert.equal(filtered.result.filteredIncomplete, true);
+	}
+	finally { delete (globalThis as any).eda; }
+
+	(globalThis as any).eda = { pcb_Document: {} };
+	try {
+		await assert.rejects(
+			() => runAction('pcb.ratlines.list', {}),
+			(err: any) => err?.code === 'PRECONDITION_REFUSED' && /unsupported/i.test(err?.message ?? ''),
+		);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.pour.rebuild supports by-layer rebuild, rejects net+layers and non-copper, and keeps legacy path', async () => {
+	const called: number[][] = [];
+	let legacyCalled = 0;
+	(globalThis as any).eda = {
+		pcb_PrimitivePour: {
+			rebuildCopperRegionsByLayer: async (layers: number[]) => {
+				called.push(layers);
+				return [{ id: 'p1' }, { id: 'p2' }];
+			},
+			getAll: async (net?: string) => {
+				assert.equal(net, 'GND');
+				return [{ rebuildCopperRegion: async () => { legacyCalled++; return true; } }];
+			},
+		},
+	};
+	try {
+		const byLayer: any = await runAction('pcb.pour.rebuild', { layers: [15, 17] });
+		assert.deepEqual(byLayer.result, { mode: 'by-layer', layers: [15, 17], rebuilt: 2, hostReturnedArray: true });
+		assert.deepEqual(called, [[15, 17]]);
+
+		await assert.rejects(
+			() => runAction('pcb.pour.rebuild', { net: 'GND', layers: [15] }),
+			(err: any) => err?.code === 'PRECONDITION_REFUSED',
+		);
+
+		await assert.rejects(
+			() => runAction('pcb.pour.rebuild', { layers: [3] }),
+			(err: any) => err?.code === 'MISSING_PAYLOAD_FIELD',
+		);
+
+		const legacy: any = await runAction('pcb.pour.rebuild', { net: 'GND' });
+		assert.deepEqual(legacy.result, { pours: 1, rebuilt: 1 });
+		assert.equal(legacyCalled, 1);
+	}
+	finally { delete (globalThis as any).eda; }
+
+	(globalThis as any).eda = { pcb_PrimitivePour: { getAll: async () => [] } };
+	try {
+		await assert.rejects(
+			() => runAction('pcb.pour.rebuild', { layer: 1 }),
+			(err: any) => err?.code === 'PRECONDITION_REFUSED' && /unsupported/i.test(err?.message ?? ''),
+		);
+	}
+	finally { delete (globalThis as any).eda; }
+});

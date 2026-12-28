@@ -2466,20 +2466,60 @@ instead of being reported as empty.`,
 	}
 	{
 		var net string
+		var layers []int
 		c := &cobra.Command{
-			Use:     "pour-rebuild",
-			Short:   "Re-pour (recompute) all pours after layout/routing changes",
-			Args:    cobra.NoArgs,
-			Example: `  easyeda pcb pour-rebuild`,
+			Use:   "pour-rebuild",
+			Short: "Re-pour (recompute) pours after layout/routing changes",
+			Long:  "Without --layer, rebuilds pours individually (optionally filtered by --net). With --layer (repeatable or comma-separated copper layer ids: 1, 2, or 15..44), invokes V4.1.103+ @beta rebuildCopperRegionsByLayer and cannot be combined with --net.",
+			Args:  cobra.NoArgs,
+			Example: `  easyeda pcb pour-rebuild
+  easyeda pcb pour-rebuild --net GND
+  easyeda pcb pour-rebuild --layer 15,17`,
 			RunE: func(cmd *cobra.Command, args []string) error {
+				if net != "" && len(layers) > 0 {
+					return fmt.Errorf("--net and --layer cannot be combined (rebuildCopperRegionsByLayer rebuilds all pours on the given copper layer(s))")
+				}
 				payload := map[string]any{}
 				if net != "" {
 					payload["net"] = net
 				}
+				if len(layers) > 0 {
+					for _, l := range layers {
+						if l != 1 && l != 2 && (l < 15 || l > 44) {
+							return fmt.Errorf("invalid copper layer id %d (expected 1, 2, or 15..44)", l)
+						}
+					}
+					payload["layers"] = layers
+				}
 				return dispatch(cfg, "pcb.pour.rebuild", window, payload, stdout, stderr)
 			},
 		}
-		c.Flags().StringVar(&net, "net", "", "filter by net name")
+		c.Flags().StringVar(&net, "net", "", "filter by net name (exclusive with --layer)")
+		c.Flags().IntSliceVar(&layers, "layer", nil, "copper layer id(s) to rebuild via rebuildCopperRegionsByLayer (repeatable or CSV; exclusive with --net)")
+		pcb.AddCommand(c)
+	}
+	{
+		var limit int
+		var net string
+		c := &cobra.Command{
+			Use:   "ratlines",
+			Short: "List unrouted ratlines (飞线) on the active PCB (V4.1.103+ @beta)",
+			Args:  cobra.NoArgs,
+			Example: `  easyeda pcb ratlines
+  easyeda pcb ratlines --limit 50 --net GND`,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				if limit < 1 || limit > 2000 {
+					return fmt.Errorf("--limit must be in 1..2000 (got %d)", limit)
+				}
+				payload := map[string]any{"limit": limit}
+				if net != "" {
+					payload["net"] = net
+				}
+				return dispatch(cfg, "pcb.ratlines.list", window, payload, stdout, stderr)
+			},
+		}
+		c.Flags().IntVar(&limit, "limit", 100, "maximum ratlines to fetch from getRatlines (1..2000)")
+		c.Flags().StringVar(&net, "net", "", "filter returned ratlines by net name")
 		pcb.AddCommand(c)
 	}
 

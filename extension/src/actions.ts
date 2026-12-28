@@ -15207,6 +15207,58 @@ const pcbPourDelete: Handler = async (payload) => {
 
 const pcbPourRebuild: Handler = async (payload) => {
 	const net = optionalString(payload, 'net');
+	const singleLayer = optionalNumber(payload, 'layer');
+	const rawLayers = payload.layers;
+	const layerSet = new Set<number>();
+	if (singleLayer !== undefined) {
+		layerSet.add(singleLayer);
+	}
+	if (rawLayers !== undefined) {
+		if (!Array.isArray(rawLayers)) {
+			throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, 'Field "layers" must be an array of copper layer ids.');
+		}
+		for (const item of rawLayers) {
+			if (typeof item !== 'number' || !Number.isFinite(item)) {
+				throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, `Invalid layer id in "layers": ${String(item)}.`);
+			}
+			layerSet.add(item);
+		}
+	}
+	const layers = [...layerSet];
+	for (const layer of layers) {
+		const isCopper = Number.isInteger(layer) && (layer === 1 || layer === 2 || (layer >= 15 && layer <= 44));
+		if (!isCopper) {
+			throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, `Layer ${layer} is not a valid copper layer id (expected 1, 2, or 15..44).`);
+		}
+	}
+	if (layers.length > 0) {
+		if (net) {
+			throw new ActionError(
+				ErrorCodes.PRECONDITION_REFUSED,
+				'Cannot combine "net" and "layer"/"layers" in pcb.pour.rebuild: rebuildCopperRegionsByLayer rebuilds all pours on the given copper layer(s) regardless of net.',
+			);
+		}
+		const pourApi = eda.pcb_PrimitivePour as unknown as {
+			rebuildCopperRegionsByLayer?: (targetLayers: number[]) => Promise<unknown>;
+		};
+		if (typeof pourApi?.rebuildCopperRegionsByLayer !== 'function') {
+			throw new ActionError(
+				ErrorCodes.PRECONDITION_REFUSED,
+				'unsupported: eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer is not available on this EasyEDA host build (requires V4.1.103+ @beta); omit --layer to rebuild pours individually.',
+			);
+		}
+		let res: unknown;
+		try {
+			res = await pourApi.rebuildCopperRegionsByLayer(layers);
+		}
+		catch (err) {
+			throw edaError(err, `Failed to rebuild copper pours on layer(s) ${layers.join(',')}.`);
+		}
+		const hostReturnedArray = Array.isArray(res);
+		const rebuilt = Array.isArray(res) ? res.length : (res === true ? layers.length : 0);
+		return { result: { mode: 'by-layer', layers, rebuilt, hostReturnedArray } };
+	}
+
 	let pours;
 	try {
 		pours = await eda.pcb_PrimitivePour.getAll(net);
@@ -15220,6 +15272,90 @@ const pcbPourRebuild: Handler = async (payload) => {
 		catch { /* per-pour best-effort */ }
 	}
 	return { result: { pours: (pours ?? []).length, rebuilt } };
+};
+
+const pcbRatlinesList: Handler = async (payload) => {
+	const rawLimit = optionalNumber(payload, 'limit');
+	const limit = rawLimit === undefined ? 100 : rawLimit;
+	if (!Number.isInteger(limit) || limit < 1 || limit > 2000) {
+		throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, `Field "limit" must be an integer in 1..2000 (got ${limit}).`);
+	}
+	const netFilter = optionalString(payload, 'net');
+	const docApi = (eda as unknown as {
+		pcb_Document?: {
+			getRatlines?: (opts?: { limit?: number }) => Promise<unknown>;
+		};
+	}).pcb_Document;
+	if (typeof docApi?.getRatlines !== 'function') {
+		throw new ActionError(
+			ErrorCodes.PRECONDITION_REFUSED,
+			'unsupported: eda.pcb_Document.getRatlines is not available on this EasyEDA host build (requires V4.1.103+ @beta).',
+		);
+	}
+	let raw: unknown;
+	try {
+		raw = await docApi.getRatlines({ limit });
+	}
+	catch (err) {
+		throw edaError(err, 'Failed to read PCB ratlines.');
+	}
+	const rec = (raw && typeof raw === 'object' && !Array.isArray(raw))
+		? raw as { items?: unknown; total?: unknown; hasMore?: unknown }
+		: null;
+	const rawItems: unknown[] = Array.isArray(raw)
+		? raw
+		: (Array.isArray(rec?.items) ? rec.items : []);
+	const total = (rec && typeof rec.total === 'number' && Number.isFinite(rec.total)) ? rec.total : rawItems.length;
+	const hasMore = rec ? Boolean(rec.hasMore) : false;
+
+	const serialized: Array<Record<string, unknown>> = [];
+	const byNet: Record<string, number> = {};
+	const netSet = new Set<string>();
+	for (const entry of rawItems) {
+		const obj = (entry && typeof entry === 'object') ? entry as Record<string, unknown> : {};
+		const net = typeof obj.net === 'string'
+			? obj.net
+			: (typeof obj.netName === 'string' ? obj.netName : '');
+		if (netFilter && net !== netFilter)
+			continue;
+		const plain: Record<string, unknown> = { net };
+		for (const [k, v] of Object.entries(obj)) {
+			if (k === 'net' || k === 'netName')
+				continue;
+			if (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')
+				plain[k] = v;
+			else if (Array.isArray(v))
+				plain[k] = v;
+			else if (v && typeof v === 'object') {
+				const sub: Record<string, unknown> = {};
+				for (const [sk, sv] of Object.entries(v as Record<string, unknown>)) {
+					if (sv === null || typeof sv === 'string' || typeof sv === 'number' || typeof sv === 'boolean')
+						sub[sk] = sv;
+				}
+				if (Object.keys(sub).length > 0)
+					plain[k] = sub;
+			}
+		}
+		serialized.push(plain);
+		if (net) {
+			netSet.add(net);
+			byNet[net] = (byNet[net] ?? 0) + 1;
+		}
+	}
+	const result: Record<string, unknown> = {
+		available: true,
+		total,
+		count: serialized.length,
+		hasMore,
+		nets: [...netSet].sort(),
+		byNet,
+		items: serialized,
+	};
+	if (netFilter) {
+		result.filteredByNet = netFilter;
+		result.filteredIncomplete = hasMore;
+	}
+	return { result };
 };
 
 // ─── PCB 走线美化 (拐角圆弧化) ────────────────────────────────────────
@@ -17921,6 +18057,7 @@ const HANDLERS: Record<string, Handler> = {
 	'pcb.poured.list': pcbPouredList,
 	'pcb.pour.delete': pcbPourDelete,
 	'pcb.pour.rebuild': pcbPourRebuild,
+	'pcb.ratlines.list': pcbRatlinesList,
 	'pcb.beautify': pcbBeautify,
 	'pcb.region.create': pcbRegionCreate,
 	'pcb.region.list': pcbRegionList,
