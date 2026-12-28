@@ -97,3 +97,59 @@ func TestSchReviewLintAndRunOffline_ExitCodesAndDigest(t *testing.T) {
 		t.Fatalf("unexpected degraded IR digest: %+v", dig)
 	}
 }
+
+func TestSchReviewPacketsAIDoneMergeCLI(t *testing.T) {
+	fixture := filepath.Join("..", "..", "pkg", "schreview", "testdata", "ne555.enet")
+	dir := t.TempDir()
+	var out, errBuf bytes.Buffer
+
+	cmdLint := newSchReviewCmd(&appConfig{}, new(string), &out, &errBuf)
+	cmdLint.SetArgs([]string{"lint", "--netlist", fixture, "--mode", "quick", "--out", dir, "--digest"})
+	if err := cmdLint.Execute(); err != nil {
+		t.Fatalf("lint: %v (stderr=%s)", err, errBuf.String())
+	}
+
+	out.Reset()
+	cmdPkt := newSchReviewCmd(&appConfig{}, new(string), &out, &errBuf)
+	cmdPkt.SetArgs([]string{"packets", "--netlist", fixture, "--mode", "quick", "--out", dir, "--max-packets", "3"})
+	if err := cmdPkt.Execute(); err != nil {
+		t.Fatalf("packets: %v (stderr=%s)", err, errBuf.String())
+	}
+	manifestData, err := os.ReadFile(filepath.Join(dir, "packets", "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Packets []struct {
+			FileKey string `json:"fileKey"`
+		} `json:"packets"`
+	}
+	if err := json.Unmarshal(manifestData, &manifest); err != nil || len(manifest.Packets) == 0 {
+		t.Fatalf("bad manifest: %s (%v)", string(manifestData), err)
+	}
+
+	// Merging with --full before marking packets done must exit 6.
+	out.Reset()
+	cmdMerge1 := newSchReviewCmd(&appConfig{}, new(string), &out, &errBuf)
+	cmdMerge1.SetArgs([]string{"merge", "--netlist", fixture, "--mode", "quick", "--out", dir, "--full", "--digest"})
+	err = cmdMerge1.Execute()
+	ec, ok := err.(exitCodeError)
+	if !ok || ec.code != schExitPartial {
+		t.Fatalf("expected exit 6 before ai-done, got %v", err)
+	}
+
+	// Mark all packets done, then merge --full exits 0.
+	for _, p := range manifest.Packets {
+		cmdDone := newSchReviewCmd(&appConfig{}, new(string), &out, &errBuf)
+		cmdDone.SetArgs([]string{"ai-done", "--out", dir, "--packet", p.FileKey})
+		if err := cmdDone.Execute(); err != nil {
+			t.Fatalf("ai-done %s: %v", p.FileKey, err)
+		}
+	}
+	out.Reset()
+	cmdMerge2 := newSchReviewCmd(&appConfig{}, new(string), &out, &errBuf)
+	cmdMerge2.SetArgs([]string{"merge", "--netlist", fixture, "--mode", "quick", "--out", dir, "--full", "--digest"})
+	if err := cmdMerge2.Execute(); err != nil {
+		t.Fatalf("merge after ai-done: %v (stderr=%s)", err, errBuf.String())
+	}
+}

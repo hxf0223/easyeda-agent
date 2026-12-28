@@ -237,12 +237,28 @@ func newBomCheckCmd(cfg *appConfig, window *string, stdout, stderr io.Writer) *c
 				}
 				model = m
 			default:
-				connDoc, err := collectSchConnectivityPages(cfg, *window, true, "")
+				netRes, err := requestActionTimed(cfg, "schematic.export.netlist", *window, map[string]any{
+					"fileName":    "design",
+					"netlistType": "JLCEDA",
+				}, schReviewCollectTimeout)
 				if err != nil {
-					fmt.Fprintf(stderr, "error: live connectivity read failed: %v\n", err)
+					fmt.Fprintf(stderr, "error: live netlist export failed: %v\n", err)
 					return exitCodeError{code: schExitConn}
 				}
-				m, err := schreview.FromConnectivityDocument(connDoc)
+				netBytes, err := readArtifactBytes(netRes)
+				if err != nil || len(netBytes) == 0 {
+					fmt.Fprintf(stderr, "error: live netlist export returned no file: %v\n", err)
+					return exitCodeError{code: schExitConn}
+				}
+				tmpFile, err := os.CreateTemp("", "easyeda-bom-check-*.enet")
+				if err != nil {
+					return exitCodeError{code: schExitGeneral}
+				}
+				tmpPath := tmpFile.Name()
+				_, _ = tmpFile.Write(netBytes)
+				_ = tmpFile.Close()
+				defer os.Remove(tmpPath)
+				m, err := schreview.ParseNetlistFile(tmpPath, schreview.ParseOptions{})
 				if err != nil {
 					fmt.Fprintf(stderr, "error: %v\n", err)
 					return exitCodeError{code: schReviewErrExitCode(err)}

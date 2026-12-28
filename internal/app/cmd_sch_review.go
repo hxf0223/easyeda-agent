@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/zhoushoujianwork/easyeda-agent/internal/connectivity"
@@ -118,10 +119,206 @@ func newSchReviewCmd(cfg *appConfig, window *string, stdout, stderr io.Writer) *
 		SilenceUsage: true,
 	}
 	root.AddCommand(
+		newSchReviewCollectCmd(cfg, window, stdout, stderr),
 		newSchReviewLintCmd(stdout, stderr),
+		newSchReviewPacketsCmd(stdout, stderr),
+		newSchReviewAIDoneCmd(stdout, stderr),
+		newSchReviewMergeCmd(stdout, stderr),
 		newSchReviewRunCmd(cfg, window, stdout, stderr),
 	)
 	return root
+}
+
+func defaultReviewRequester(cfg *appConfig) reviewActionRequester {
+	return func(action, window string, payload any) (*actionResult, error) {
+		return requestActionTimed(cfg, action, window, payload, schReviewCollectTimeout)
+	}
+}
+
+func newSchReviewCollectCmd(cfg *appConfig, window *string, stdout, stderr io.Writer) *cobra.Command {
+	var outDir string
+	var mapPages, noScreenshots bool
+	c := &cobra.Command{
+		Use:   "collect",
+		Short: "Collect read-only live schematic artifacts (.enet, BOM, DRC, pins, geometry, SVGs)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(outDir) == "" {
+				outDir = filepath.Join("artifacts", "sch-review-"+time.Now().Format("20060102-150405"))
+			}
+			res, err := collectSchReviewLive(defaultReviewRequester(cfg), schReviewCollectOptions{
+				OutDir:        outDir,
+				Window:        *window,
+				MapPages:      mapPages,
+				NoScreenshots: noScreenshots,
+			})
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: schExitConn}
+			}
+			b, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Fprintln(stdout, string(b))
+			return nil
+		},
+	}
+	c.Flags().StringVar(&outDir, "out", "", "output directory for collected artifacts")
+	c.Flags().BoolVar(&mapPages, "map-pages", false, "cycle all schematic pages (restores original page)")
+	c.Flags().BoolVar(&noScreenshots, "no-screenshots", false, "skip per-page SVG exports")
+	return c
+}
+
+func newSchReviewPacketsCmd(stdout, stderr io.Writer) *cobra.Command {
+	var f schReviewFlags
+	c := &cobra.Command{
+		Use:   "packets",
+		Short: "Slice schematic model and lint findings into token-budgeted AI review packets",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(f.outDir) == "" {
+				fmt.Fprintf(stderr, "error: --out is required\n")
+				return exitCodeError{code: schExitInput}
+			}
+			model, err := loadSchReviewModel(&f)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: schReviewErrExitCode(err)}
+			}
+			lintRes, code, err := loadOrRunLint(model, &f)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: code}
+			}
+			pOpts := schreview.PacketOptions{
+				MaxPackets:       f.maxPackets,
+				PacketTokenLimit: f.packetTokenLimit,
+				Focus:            f.focus,
+				Scope:            f.scope,
+			}
+			packets := schreview.BuildPackets(model, lintRes, pOpts)
+			manifest, err := schreview.WritePackets(f.outDir, packets, pOpts)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: schExitGeneral}
+			}
+			fmt.Fprintf(stdout, "packets written: %d -> %s\n", manifest.Count, filepath.Join(f.outDir, "packets"))
+			return nil
+		},
+	}
+	bindCommonSchReviewFlags(c, &f)
+	c.Flags().StringVar(&f.scope, "scope", "", "packet scope filter (e.g. page:MCU, ref:U1, net:+5V)")
+	c.Flags().StringVar(&f.focus, "focus", "", "packet focus filter")
+	c.Flags().IntVar(&f.maxPackets, "max-packets", 20, "maximum number of packets")
+	c.Flags().IntVar(&f.packetTokenLimit, "packet-token-limit", 6000, "approximate token budget per packet")
+	return c
+}
+
+func newSchReviewAIDoneCmd(stdout, stderr io.Writer) *cobra.Command {
+	var outDir, packetKey, status string
+	c := &cobra.Command{
+		Use:   "ai-done",
+		Short: "Mark an AI review packet as done (or failed/pending) in manifest.json",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(outDir) == "" || strings.TrimSpace(packetKey) == "" {
+				fmt.Fprintf(stderr, "error: --out and --packet are required\n")
+				return exitCodeError{code: schExitInput}
+			}
+			if status == "" {
+				status = "done"
+			}
+			if err := schreview.MarkPacketStatus(outDir, packetKey, status); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: schReviewErrExitCode(err)}
+			}
+			fmt.Fprintf(stdout, "packet %s marked %s\n", packetKey, status)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&outDir, "out", "", "review output directory")
+	c.Flags().StringVar(&packetKey, "packet", "", "packet fileKey or packet_id")
+	c.Flags().StringVar(&status, "status", "done", "status: done|failed|pending")
+	return c
+}
+
+func newSchReviewMergeCmd(stdout, stderr io.Writer) *cobra.Command {
+	var f schReviewFlags
+	var aiDir string
+	c := &cobra.Command{
+		Use:   "merge",
+		Short: "Validate AI packet outputs against real evidence and merge with lint findings",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(f.outDir) == "" {
+				fmt.Fprintf(stderr, "error: --out is required\n")
+				return exitCodeError{code: schExitInput}
+			}
+			model, err := loadSchReviewModel(&f)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: schReviewErrExitCode(err)}
+			}
+			lintRes, code, err := loadOrRunLint(model, &f)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: code}
+			}
+			manifest, err := schreview.LoadPacketManifest(f.outDir)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: schReviewErrExitCode(err)}
+			}
+			if aiDir == "" {
+				aiDir = filepath.Join(f.outDir, "ai")
+			}
+			merged, mErr := schreview.MergeFindings(model, lintRes, manifest, schreview.MergeOptions{
+				Lang:        f.lang,
+				AIDir:       aiDir,
+				Scope:       f.scope,
+				MaxFindings: f.maxFindings,
+				NoAI:        f.noAI,
+				Full:        f.full,
+				FailPartial: f.failPartial,
+			})
+			if wErr := writeReviewJSON(filepath.Join(f.outDir, "findings.final.json"), merged); wErr != nil {
+				fmt.Fprintf(stderr, "error: %v\n", wErr)
+				return exitCodeError{code: schExitGeneral}
+			}
+			emitSchReviewOutput(stdout, f, model, merged.Findings, merged.Coverage, merged.OpenQuestions, f.outDir)
+			var codes []int
+			if mErr != nil {
+				fmt.Fprintf(stderr, "error: %v\n", mErr)
+				codes = append(codes, schReviewErrExitCode(mErr))
+			}
+			if tc := checkThresholdExit(merged.Findings, f); tc != 0 {
+				codes = append(codes, tc)
+			}
+			if final := maxSchExitCode(codes...); final != 0 {
+				return exitCodeError{code: final}
+			}
+			return nil
+		},
+	}
+	bindCommonSchReviewFlags(c, &f)
+	c.Flags().StringVar(&aiDir, "ai-dir", "", "directory containing AI JSON outputs (default <out>/ai)")
+	c.Flags().StringVar(&f.scope, "scope", "", "scope filter")
+	c.Flags().IntVar(&f.maxFindings, "max-findings", 0, "optional cap for P2/P3 rule findings")
+	c.Flags().BoolVar(&f.noAI, "no-ai", false, "skip AI completion requirement")
+	c.Flags().BoolVar(&f.full, "full", false, "exit 6 unless all AI packets are complete")
+	c.Flags().BoolVar(&f.failPartial, "fail-partial", false, "exit 6 on partial coverage")
+	return c
+}
+
+func loadOrRunLint(model *schreview.Model, f *schReviewFlags) (schreview.LintResult, int, error) {
+	if f.outDir != "" {
+		lintPath := filepath.Join(f.outDir, "findings.lint.json")
+		if data, err := os.ReadFile(lintPath); err == nil {
+			var res schreview.LintResult
+			if json.Unmarshal(data, &res) == nil && res.SchemaVersion != "" && strings.EqualFold(res.Mode, f.mode) {
+				return res, schExitOK, nil
+			}
+		}
+	}
+	return runSchReviewLint(model, f)
 }
 
 func bindCommonSchReviewFlags(c *cobra.Command, f *schReviewFlags) {
@@ -188,27 +385,55 @@ func newSchReviewRunCmd(cfg *appConfig, window *string, stdout, stderr io.Writer
 		RunE: func(cmd *cobra.Command, args []string) error {
 			src := strings.ToLower(strings.TrimSpace(f.source))
 			if src == "" {
-				if f.netlist != "" || f.from != "" {
+				if f.netlist != "" || f.from != "" || f.resume {
 					src = "file"
 				} else {
 					src = "live"
 				}
 			}
+			outDir := f.outDir
 			if src == "live" {
-				fmt.Fprintf(stderr, "error: live collection is not yet wired in this stage; use --source file --netlist/--from\n")
-				return exitCodeError{code: schExitConn}
+				if strings.TrimSpace(outDir) == "" {
+					outDir = filepath.Join("artifacts", "sch-review-"+time.Now().Format("20060102-150405"))
+					f.outDir = outDir
+				}
+				cRes, err := collectSchReviewLive(defaultReviewRequester(cfg), schReviewCollectOptions{
+					OutDir:        outDir,
+					Window:        *window,
+					MapPages:      f.mapPages,
+					NoScreenshots: f.noScreenshots,
+				})
+				if err != nil {
+					fmt.Fprintf(stderr, "error: live collect failed: %v\n", err)
+					return exitCodeError{code: schExitConn}
+				}
+				if f.netlist == "" {
+					f.netlist = cRes.NetlistPath
+				}
+				if f.bom == "" && cRes.BomPath != "" {
+					f.bom = cRes.BomPath
+				}
+				if f.drc == "" && cRes.DrcPath != "" {
+					f.drc = cRes.DrcPath
+				}
 			}
 			model, err := loadSchReviewModel(&f)
 			if err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 				return exitCodeError{code: schReviewErrExitCode(err)}
 			}
-			res, code, err := runSchReviewLint(model, &f)
+			var res schreview.LintResult
+			var code int
+			if f.resume {
+				res, code, err = loadOrRunLint(model, &f)
+			} else {
+				res, code, err = runSchReviewLint(model, &f)
+			}
 			if err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 				return exitCodeError{code: code}
 			}
-			outDir := f.outDir
+			var manifest *schreview.PacketManifest
 			if outDir != "" {
 				if err := writeReviewJSON(filepath.Join(outDir, "model.json"), model); err != nil {
 					fmt.Fprintf(stderr, "error: %v\n", err)
@@ -218,17 +443,53 @@ func newSchReviewRunCmd(cfg *appConfig, window *string, stdout, stderr io.Writer
 					fmt.Fprintf(stderr, "error: %v\n", err)
 					return exitCodeError{code: schExitGeneral}
 				}
-				if err := writeReviewJSON(filepath.Join(outDir, "findings.final.json"), res); err != nil {
+				if !f.noAI {
+					if f.resume {
+						manifest, _ = schreview.LoadPacketManifest(outDir)
+					}
+					if manifest == nil {
+						pOpts := schreview.PacketOptions{
+							MaxPackets:       f.maxPackets,
+							PacketTokenLimit: f.packetTokenLimit,
+							Focus:            f.focus,
+							Scope:            f.scope,
+						}
+						pkts := schreview.BuildPackets(model, res, pOpts)
+						m, wErr := schreview.WritePackets(outDir, pkts, pOpts)
+						if wErr != nil {
+							fmt.Fprintf(stderr, "error: %v\n", wErr)
+							return exitCodeError{code: schExitGeneral}
+						}
+						manifest = &m
+					}
+				}
+			}
+			aiDir := ""
+			if outDir != "" {
+				aiDir = filepath.Join(outDir, "ai")
+			}
+			merged, mErr := schreview.MergeFindings(model, res, manifest, schreview.MergeOptions{
+				Lang:        f.lang,
+				AIDir:       aiDir,
+				Scope:       f.scope,
+				MaxFindings: f.maxFindings,
+				NoAI:        f.noAI,
+				Full:        f.full,
+				FailPartial: f.failPartial,
+			})
+			if outDir != "" {
+				if err := writeReviewJSON(filepath.Join(outDir, "findings.final.json"), merged); err != nil {
 					fmt.Fprintf(stderr, "error: %v\n", err)
 					return exitCodeError{code: schExitGeneral}
 				}
 			}
-			emitSchReviewOutput(stdout, f, model, res.Findings, res.Coverage, res.OpenQuestions, outDir)
+			emitSchReviewOutput(stdout, f, model, merged.Findings, merged.Coverage, merged.OpenQuestions, outDir)
 			var codes []int
-			if (f.full || f.failPartial) && !f.noAI {
-				codes = append(codes, schExitPartial)
+			if mErr != nil {
+				fmt.Fprintf(stderr, "error: %v\n", mErr)
+				codes = append(codes, schReviewErrExitCode(mErr))
 			}
-			if tc := checkThresholdExit(res.Findings, f); tc != 0 {
+			if tc := checkThresholdExit(merged.Findings, f); tc != 0 {
 				codes = append(codes, tc)
 			}
 			if final := maxSchExitCode(codes...); final != 0 {
