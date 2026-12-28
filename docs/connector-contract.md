@@ -11,6 +11,15 @@ The connector runs inside EasyEDA's webview, which shapes the transport:
 - **Permission gate.** The user must enable the extension's **Allow external interaction** (允许外部交互) permission, or every `eda.sys_WebSocket` call throws.
 - The connector cannot write to the daemon's filesystem; binary artifacts are sent inline (see [protocol.md](protocol.md)).
 
+### Extension Sandbox & Browser-Host Traps
+
+- **Disabled browser networking.** `fetch` and `XMLHttpRequest` are unusable for daemon control; all daemon traffic must go through `eda.sys_WebSocket`.
+- **Masked bare globals.** Web V4 extension sandboxes can shadow bare `URL`, `Blob`, `Worker`, and `MessageChannel` identifiers — read them from `globalThis` (with safe fallback when unavailable) instead of relying on bare globals.
+- **Browser IPCB getters and async pipeline.** On browser hosts (`eda.sys_Environment?.isClient?.() === false`), read primitive state exclusively via `getState_*()` accessors (do not assume plain object properties), cap bulk write concurrency low (e.g. `4`), and yield between batches.
+- **Macrotask yield without throttling.** Prefer `globalThis.MessageChannel` (`breathe()` in `extension/src/runtime-pace.ts`) over `setTimeout(0)` / `requestAnimationFrame` (throttled up to ~1s in background tabs) and over Electron's `scheduler.yield` (observed resolving immediately without releasing the event loop).
+- **CommandGroup contract.** Always feature-detect `beginCommandGroup`, `commitCommandGroup`, and `rollbackCommandGroup` together on `eda.pcb_Document`. Roll back on throw; when `commitCommandGroup()` returns `false` or throws, surface `committed: false` + warning and require a fresh readback instead of reporting success.
+- **Toast severity enum.** When invoking host toast/message helpers, verify the supported enum value (use `'warn'`, not `'warning'`, on builds whose enum rejects `'warning'`).
+
 ## Startup
 
 1. For each port in `127.0.0.1:60832-60841` (`0xEDA0`-`0xEDA9`), open a WebSocket to `ws://127.0.0.1:PORT/eda` via `eda.sys_WebSocket.register`.

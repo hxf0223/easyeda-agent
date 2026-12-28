@@ -329,6 +329,7 @@ easyeda doc reload "<doc-name-or-uuid>" --project "<project>"
 
 它先保存，再关闭并重开文档。PCB 若刷新了铜形或规则，之后运行 `pcb pour-rebuild`
 再验证；`doc switch` 只切前台，不等于 reload。文档重载也不等于停止旧连接器运行时。
+**单标签提示**：若当前编辑器只开了这一个文档标签，关闭时宿主可能瞬间退回空工作区或触发短暂加载；在复杂大板上做多轮 `doc reload` 前，先确认该工程其他已打开文档已保存，或保留一个无关的只读锚点页以减少反复重建工作区抖动。
 
 用户明确要求刷新**整个 Web 页面**时，先保存同一页面里其他打开的文档，再执行：
 
@@ -426,6 +427,18 @@ CLI 在统一派发入口为 `document.open` / `schematic.page.open` 提供至�
 
 大批量写入按包分批，在包边界保存并回读；出现上述停滞后再重启宿主。约 500 次的阈值
 来自单次现场观察，根因未定位，不作为固定预算。
+浏览器宿主（`eda.sys_Environment.isClient() === false`）的画布写入走 JS 异步管线，批量操作应使用低并发（如 4）并经 `globalThis.MessageChannel` 让出宏任务（避免后台 `setTimeout` 节流）；发生 `writeStall` 或 `commitCommandGroup() === false` 后一律禁止盲重放，先新鲜回读核实已落盘对象。
+
+### 大板脱敏摘要输出（`--digest` / `--out-full`）
+
+高密多层板（上千过孔/大量 H2H 提示）的全量 DRC 与 `pcb check` JSON 体积大且含成批十六进制图元 ID，易占满上下文或触发流式安全过滤。使用：
+
+```bash
+easyeda pcb drc --digest --out-full artifacts/drc-full.json --project <project>
+easyeda pcb check --digest --out-full artifacts/check-full.json --project <project>
+```
+
+`--out-full` 将完整明细落盘供脚本消费；`--digest` 的 stdout 输出 `<5KB` 的脱敏摘要（规则分类计数、十六进制 ID 替换为 `<ID>`、`Hole to Hole` 按板级过孔网零额外 RPC 拆分为 `sameNet`/`crossNet`/`unknown`、以及缺失 `passed` 时的 `INCOMPLETE_RESULT` 标记），同时保持原 `--strict` 退出码语义。
 
 ## 连续 PCB 批次的活动文档复用（#286）
 

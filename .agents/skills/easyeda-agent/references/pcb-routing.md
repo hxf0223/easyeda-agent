@@ -64,7 +64,9 @@
 - 任何无法精确测量的焊盘或孔逐项写入 `reasons` 并返回 `incomplete`，不再只报第一项拒绝整板。
 - 封装内部的槽孔区、禁布区和填充官方接口不暴露（快照 `unsupported.footprintNonPadPrimitives`），
   求解结果不覆盖它们，写回后必须以原生 DRC 为准。`pcb dump --include-copper` 从封装源读出的圆形
-  NPTH 孔只记在 `footprintHoles`（如 TYPE-C-31-M-12 的两个 Ø0.6 mm 定位孔），寻路与 `pcb check` 尚未使用。
+  NPTH 孔记在 `footprintHoles`（如 TYPE-C-31-M-12 的两个 Ø0.6 mm 定位孔）；`pcb route solve/check`、
+  `pcb route batch` 与 `pcb check` 现已纳入这些圆形 NPTH 封装钻孔的全层 `Hole↔Track` 净距检查（`offline-verified`）。
+  未知或未验证变换的封装孔会阻断 `route solve/check`（`incomplete`）并在 `pcb check` 的 `limitations` 中显式列出，绝不当成无孔。
 
 请求示例（mil、y-UP，端点使用唯一 `位号.焊盘号`）：
 
@@ -138,9 +140,32 @@ RECT/圆角 RECT/OVAL/圆焊盘、直线、实心多边形铜区、禁线区和�
 - 退出码非零表示没能证明板子与方案一致，此时不要保存，先看输出里的 `mismatches`。
 
 不能只按 ID 删线再看返回值：删掉一条线后，编辑器会把它旁边共线的线段合并成新 ID 的线，旧清单里没有它，
-于是残留；沿原路径按另一线宽重画的网络线长对得上、线宽不对。这两种情况都要靠带线宽的回读对账才能发现，
-`plan-apply` 已内置。验证范围：一块 4 层板上 42 个网络、约 600 个对象的替换，一轮对账一致，保存重载后复核一致，
-原生 DRC 无新增违例；批量写入仍是逐个对象调用。
+于是残留；沿原路径按另一线宽重画的网络线长对得上、线宽不对；平移到别处的同长同宽旧铜也瞒过总长求和。
+`plan-apply` 现已内置（新增部分 `offline-verified`）：
+
+- **写前直折线规范化（C-1，绝不插圆弧）**：端点吸附到 `0.1 mil`、剔除 `< 0.1 mil` 退化微段、仅对度为 2 且同网同层同宽、非同网过孔顶点、转角 `< 1.5°` 且弦偏离 `≤ 0.02 mil` 的顶点做预合并；
+- **写后双向连续几何覆盖校验**：除总长与宽加权总长外，按 `0.3 mil` 容差（1-Lipschitz 二分）验证每条目标线都被活铜覆盖且无多余旧铜（`coverage-missing` / `coverage-extra`），同时兼容宿主把直线拆分或合并成不同分段；
+- **验证范围**：历史 4 层板 42 网/约 600 对象替换验证了按网/层长度+宽加权对账（`live-verified`）；新增 C-1 规范化与双向连续覆盖为 `offline-verified`。批量写入仍是逐个对象调用。
+
+### 飞线读取与按层重铺（offline-verified）
+
+- `easyeda pcb ratlines [--limit 1..2000] [--net N]`（`pcb.ratlines.list`）：调用 V4.1.103+ `@beta`
+  `eda.pcb_Document.getRatlines({limit})`，返回 `total`、`hasMore`、按网计数与序列化条目；传 `--net`
+  且 `hasMore:true` 时附 `filteredIncomplete:true`。旧宿主无该接口时以 `PRECONDITION_REFUSED` 失败关闭。
+- `easyeda pcb pour-rebuild --layer 15,17`（`pcb.pour.rebuild`）：传 `--layer`（可重复或逗号分隔铜层 ID：1、2 或 15..44）
+  时调用 V4.1.103+ `@beta` `rebuildCopperRegionsByLayer`，**禁止**与 `--net` 合用，旧宿主缺少接口时
+  以 `PRECONDITION_REFUSED` 拒绝。省略 `--layer` 时沿用逐个 `rebuildCopperRegion()`（支持 `--net`）。
+
+### 存量板受控 45° 改线保护清单（offline-verified 方法论）
+
+对已经布通的高密多层存量板做局部去直角/规范重整时（不改变上文“电源与差分先行”硬顺序），先核对以下边界：
+
+1. **保护泪滴与冻结区域**：把带有泪滴进线的焊盘参考（`TEARDROP.refs`）、冻结参考面层（如完整 GND 内层）、芯片屏蔽地岛和禁止改动的高速差分段加入白名单，不在自动优化中重绘或挪孔。
+2. **禁止插圆弧（全 `45° LINE` 板）**：要求全线直线倒角的板子禁用 `pcb beautify` 和任何插圆弧的防合并策略（C-2），只做 C-1 直折线规范化与 `45°` 折角倒角。
+3. **不误删短 GND 桥接**：只清理明确可证明退化或重叠的铜段，保留连接电源芯片/焊盘与缝合孔的短 GND 桥接。
+4. **保存重载后清扫宿主双胞胎叠铜**：T-junction 删除/创建后宿主可能重新物化同几何新 ID 的叠铜；每批改动后执行 `pcb save → doc reload → fresh dump`，结合双向连续覆盖校验排查残留。
+5. **差分/等长组按网/按层收敛偏斜**：倒角会轻微改变路径长度，优化前后按网、按层比对 `pcb report` 的长度与 skew/spread，超上限立即回退该拐角。
+6. **浏览器宿主节流与命令组校验**：浏览器版 EDA（`isClient() === false`）画布写入走异步管线，需低并发 + `MessageChannel` 让出；调用 `CommandGroup` 时若 `commitCommandGroup()` 返回 `false`，视为画布状态未证实，必须新鲜回读，不得假报成功。
 
 ### 整板布线顺序（P7）与扇出、诊断（offline-verified，未现场复验）
 

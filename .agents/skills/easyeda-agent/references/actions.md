@@ -264,6 +264,15 @@ EasyEDA 交互界面兜底。能力边界与未来 typed 验收见 [project-impo
   nested contours 递归保留。每个 fill 返回单位字段和 `geometryKind`；`fill:false` 保留为带
   线宽的 `stroked-thermal-spoke-path`，不能按填充面解释。只有完整 inventory 返回真实 `[]` 才是 known-empty；fill、
   boundary、net、layer、polygon 或关联 ID 任一缺测均为 unknown/error。
+- `pcb.ratlines.list` / `pcb ratlines` — 只读调用 V4.1.103+ `@beta` `eda.pcb_Document.getRatlines({limit})`
+  读取未布飞线计数与样本（`limit` 1..2000，可选 `--net` 过滤并在 `hasMore:true` 时标 `filteredIncomplete:true`）；
+  旧宿主缺少接口时返回 `PRECONDITION_REFUSED`（`offline-verified`）。
+- `pcb.pour.rebuild` / `pcb pour-rebuild --layer` — 不传 `--layer` 维持逐个覆铜 `rebuildCopperRegion()`（可选 `--net`）；
+  传 `--layer`（铜层 ID：1、2 或 15..44）调用 V4.1.103+ `@beta` `rebuildCopperRegionsByLayer`，与 `--net` 互斥，
+  旧宿主不支持时返回 `PRECONDITION_REFUSED`（`offline-verified`）。
+- `pcb.beautify` / `pcb beautify` — 删旧线与 DRC 修复轮改为现读 `(net, layer)` 铜皮按几何匹配分批删除（防宿主重分配/合并 ID），
+  浏览器宿主经 `MessageChannel` 节拍让出，并支持 `CommandGroup` 事务包裹（`commitCommandGroup() === false` 时透出 `commandGroupCommitted:false` 与 `warnings`，不假报成功；`offline-verified`）。
+- `pcb drc --digest --out-full` / `pcb check --digest --out-full` — 输出 `<5KB` 脱敏摘要（剥离十六进制 ID、H2H 拆 `sameNet`/`crossNet`/`unknown`），全量明细静默写盘。
 - `pcb layout-plan` — schemaVersion 1 做纯布局；schemaVersion 2 保留历史模块；schemaVersion 3 的 `crystal-guard` 要求 `groundImplementation=tracks-vias`，在局部坐标完成器件、OSC、GND 护环/导线、双层 no-pours 和接地孔后整体平移，输出 `candidate-XX.svg`（整板）、`.local.svg`（局部组装）和
   `.compare.svg`（前后对比），三者与 apply 共用候选几何。`crystal-guard` 的 no-pours 包络
   包含最终 signal-main 的“线宽一半 + live 净距”stroke bbox，并保留 owner 侧信号入口；
