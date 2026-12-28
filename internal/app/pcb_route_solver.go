@@ -115,6 +115,7 @@ func newPCBRouteReport(board, request []byte) pcbRouteReport {
 		"offline single-layer endpoint-pair proof only; no editor writes or saved-state evidence",
 		"no global optimality, whole-board routing, differential-pair, impedance or return-path proof",
 		"footprint-internal non-pad primitives are unobservable: " + pcbFootprintNonPadReason,
+		"round Multi/Hole-layer footprint drills captured in footprintHoles are checked against Hole↔Track",
 	}}
 }
 
@@ -163,6 +164,33 @@ func pcbRouteGeometryIssues(snap *boardSnapshot, net string) (pcbRouteIssues, []
 			needHoleRule = true
 			holes = append(holes, *hole)
 		}
+	}
+	if snap.Availability != nil && snap.Availability["footprintHoles"] == "unknown" {
+		issues = append(issues, "footprint hole inventory is unknown; re-dump with a connector supporting pcb.footprint.holes")
+	}
+	for _, fh := range snap.FootprintHoles {
+		label := fh.Designator
+		if fh.SourceID != "" {
+			label += ":" + fh.SourceID
+		}
+		if fh.Status != "available" || fh.HoleGeometry == nil || fh.HoleGeometry.Status != "available" {
+			reason := fh.Reason
+			if reason == "" && fh.HoleGeometry != nil {
+				reason = fh.HoleGeometry.Reason
+			}
+			if reason == "" {
+				reason = "unreadable footprint drill geometry"
+			}
+			issues = append(issues, fmt.Sprintf("footprint %s drill geometry unknown: %s", label, reason))
+			continue
+		}
+		g := fh.HoleGeometry
+		if g.Kind != "ROUND" || g.DiameterMil <= 0 || !allFinite(g.CenterX, g.CenterY, g.DiameterMil) {
+			issues = append(issues, fmt.Sprintf("footprint %s drill geometry unsupported: %s", label, g.Kind))
+			continue
+		}
+		needHoleRule = true
+		holes = append(holes, *g)
 	}
 	if needHoleRule && (snap.Rules == nil || snap.Rules.HoleToTrackMil <= 0) {
 		issues = append(issues, "Hole↔Track spacing rule was not measured; re-dump with live rules")

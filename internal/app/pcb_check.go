@@ -1140,6 +1140,73 @@ func findHoleToTrackViolations(tracks []pcbTrack, pads []pcbPadP, holeToTrack fl
 	return out, limits
 }
 
+// findFootprintHoleViolations checks tracks (every layer) and vias against
+// circular non-plated drills drawn inside footprints (Multi/Hole-layer fills
+// from pcb.footprint.holes). Because these fills have no net and are non-plated,
+// they clash with every non-empty net on every layer.
+func findFootprintHoleViolations(tracks []pcbTrack, vias []pcbViaP, holes []boardFootprintHole, holeToTrack float64) ([]pcbCheckFinding, []string) {
+	var out []pcbCheckFinding
+	var limits []string
+	unknown := 0
+	hasAvailable := false
+	for _, fh := range holes {
+		if fh.Status != "available" || fh.HoleGeometry == nil || fh.HoleGeometry.Status != "available" {
+			unknown++
+			continue
+		}
+		g := fh.HoleGeometry
+		if g.Kind != "ROUND" || g.DiameterMil <= 0 || !allFinite(g.CenterX, g.CenterY, g.DiameterMil) {
+			unknown++
+			continue
+		}
+		hasAvailable = true
+		if holeToTrack <= 0 {
+			continue
+		}
+		ref := fh.Designator
+		if fh.SourceID != "" {
+			ref += ":" + fh.SourceID
+		}
+		for _, t := range tracks {
+			if strings.TrimSpace(t.Net) == "" {
+				continue
+			}
+			d := g.segmentGap([2]float64{t.X1, t.Y1}, [2]float64{t.X2, t.Y2}) - t.Width/2
+			if d+pcbRuleEps >= holeToTrack {
+				continue
+			}
+			out = append(out, pcbCheckFinding{
+				Type: "clearance", Level: "ERROR", Net: t.Net, Layer: t.Layer,
+				Designator: fh.Designator, Primitives: []string{t.ID},
+				At:      &pcbXY{round2(g.CenterX), round2(g.CenterY)},
+				Message: fmt.Sprintf("track (net %s) runs %smil from footprint NPTH drill %s — under the %smil hole-to-track rule", t.Net, fmtMil(math.Max(d, 0)), ref, fmtMil(holeToTrack)) + docRule("1.1", "最小间距"),
+			})
+		}
+		for _, v := range vias {
+			if strings.TrimSpace(v.Net) == "" {
+				continue
+			}
+			d := g.segmentGap([2]float64{v.X, v.Y}, [2]float64{v.X, v.Y}) - v.Dia/2
+			if d+pcbRuleEps >= holeToTrack {
+				continue
+			}
+			out = append(out, pcbCheckFinding{
+				Type: "clearance", Level: "ERROR", Net: v.Net,
+				Designator: fh.Designator, Primitives: []string{v.ID},
+				At:      &pcbXY{round2(g.CenterX), round2(g.CenterY)},
+				Message: fmt.Sprintf("via (net %s) sits %smil from footprint NPTH drill %s — under the %smil hole-to-track rule", v.Net, fmtMil(math.Max(d, 0)), ref, fmtMil(holeToTrack)) + docRule("1.1", "最小间距"),
+			})
+		}
+	}
+	if unknown > 0 {
+		limits = append(limits, fmt.Sprintf("Hole↔Track not judged for %d footprint drill(s) with unknown geometry", unknown))
+	}
+	if holeToTrack <= 0 && hasAvailable {
+		limits = append(limits, "Hole↔Track not judged for footprint drills: the hole-to-track rule was not measured")
+	}
+	return out, limits
+}
+
 // pcbCheckPadGap is the distance from segment a–z to the pad's copper edge.
 // A pad with known geometry uses its exact rotated shape (rounded RECT corners,
 // OVAL, round ELLIPSE, straight-edged POLYGON); an axis-aligned W×H box would
@@ -2096,7 +2163,7 @@ func gatherPcbCheckReportWithOptions(cfg *appConfig, window string, couplingW fl
 	if ruleErr != nil {
 		return nil, ruleErr
 	}
-	pads, coverage, err := fetchPcbPadsWithCoverage(cfg, window)
+	pads, comps, coverage, err := fetchPcbPadsAndCompsWithCoverage(cfg, window)
 	if err != nil {
 		return nil, fmt.Errorf("fetch PCB pads: %w", err)
 	}
@@ -2166,6 +2233,23 @@ func gatherPcbCheckReportWithOptions(cfg *appConfig, window string, couplingW fl
 		rep.Summary.Clearance++
 	}
 	rep.Limitations = append(rep.Limitations, holeLimits...)
+	// Footprint-drawn NPTH drills (e.g. USB-C locating pegs). Best-effort for
+	// older connectors lacking pcb.footprint.holes; unreadable entries stay in
+	// limitations and are never treated as clear.
+	if fpHoles, fpProblems, fpErr := fetchPcbFootprintHoles(cfg, window, comps); fpErr != nil {
+		fmt.Fprintf(stderr, "warning: footprint drill Hole↔Track check skipped (%v)\n", fpErr)
+		rep.Limitations = append(rep.Limitations, "footprint drill Hole↔Track check unavailable: "+fpErr.Error())
+	} else {
+		if len(fpProblems) > 0 {
+			rep.Limitations = append(rep.Limitations, "footprint drills incomplete: "+joinCapped(fpProblems, 8))
+		}
+		fpFindings, fpLimits := findFootprintHoleViolations(tracks, vias, fpHoles, rules.holeToTrackMil)
+		for _, f := range fpFindings {
+			rep.Findings = append(rep.Findings, f)
+			rep.Summary.Clearance++
+		}
+		rep.Limitations = append(rep.Limitations, fpLimits...)
+	}
 	// R15 (#118): netless embedded vias re-materialize on every reload, so this
 	// tripwire fires whenever a re-bond is due (fix: `pcb via-bond`).
 	for _, f := range findNetlessViaInPad(pads, vias) {
@@ -2437,13 +2521,28 @@ func fetchPcbPads(cfg *appConfig, window string) ([]pcbPadP, error) {
 }
 
 func fetchPcbPadsWithCoverage(cfg *appConfig, window string) ([]pcbPadP, pcbGeometryCoverage, error) {
+	pads, _, coverage, err := fetchPcbPadsAndCompsWithCoverage(cfg, window)
+	return pads, coverage, err
+}
+
+func fetchPcbPadsAndCompsWithCoverage(cfg *appConfig, window string) ([]pcbPadP, []boardComp, pcbGeometryCoverage, error) {
 	res, err := requestAction(cfg, "pcb.components.list", window, map[string]any{"includePads": true})
 	if err != nil {
-		return nil, pcbGeometryCoverage{}, err
+		return nil, nil, pcbGeometryCoverage{}, err
 	}
 	coverage := pcbReadbackCoverageFor(res.Result, false, true)
-	snapshot := &boardSnapshot{Components: parseBoardComponents(res.Result)}
-	return snapshot.toCheckPads(), coverage, nil
+	comps := parseBoardComponents(res.Result)
+	snapshot := &boardSnapshot{Components: comps}
+	return snapshot.toCheckPads(), comps, coverage, nil
+}
+
+func fetchPcbFootprintHoles(cfg *appConfig, window string, comps []boardComp) ([]boardFootprintHole, []string, error) {
+	res, err := requestAction(cfg, "pcb.footprint.holes", window, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	holes, problems := parseFootprintHoles(res.Result, comps)
+	return holes, problems, nil
 }
 
 func fetchPcbTracks(cfg *appConfig, window string) ([]pcbTrack, error) {

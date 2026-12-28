@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -53,6 +54,38 @@ func newClearanceCheckFixture(t *testing.T, foreignPadY float64, mutate ...func(
 			return
 		}
 		result, exists := results[request.Action]
+		if !exists && request.Action == "pcb.footprint.holes" {
+			// Default zero-hole available inventory for existing fixtures that do
+			// not specify footprint drills explicitly.
+			var fpComps, fpSrcs []any
+			if rawComps, ok := results["pcb.components.list"]["components"].([]any); ok {
+				for _, rc := range rawComps {
+					cm, ok := rc.(map[string]any)
+					if !ok {
+						continue
+					}
+					id, _ := cm["primitiveId"].(string)
+					des, _ := cm["designator"].(string)
+					key := "fp|" + id
+					var srcPads []any
+					if rawPads, ok := cm["pads"].([]any); ok {
+						for _, rp := range rawPads {
+							pm, ok := rp.(map[string]any)
+							if !ok {
+								continue
+							}
+							srcPads = append(srcPads, map[string]any{
+								"number": pm["padNumber"], "x": pm["x"], "y": pm["y"], "layer": pm["layer"],
+							})
+						}
+					}
+					fpComps = append(fpComps, map[string]any{"primitiveId": id, "designator": des, "footprintKey": key})
+					fpSrcs = append(fpSrcs, map[string]any{"key": key, "status": "available", "pads": srcPads, "fills": []any{}})
+				}
+			}
+			result = map[string]any{"components": fpComps, "footprints": fpSrcs}
+			exists = true
+		}
 		if !exists {
 			t.Errorf("unexpected action %s", request.Action)
 		}
@@ -285,5 +318,97 @@ func TestPcbCheckReportsUnknownStaticFillAndAnchorsKnownFill(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(report.Limitations, "\n"), "empty netName") {
 		t.Fatalf("unknown-net static FILL must be noted in limitations: %v", report.Limitations)
+	}
+}
+
+func TestPcbCheckFlagsTrackAndViaNearFootprintNPTHHole(t *testing.T) {
+	comp, src := usbcFootprintHoleFixture(t)
+	rawCompBytes, err := json.Marshal(map[string]any{
+		"primitiveId": comp.ID,
+		"designator":  comp.Designator,
+		"name":        comp.Name,
+		"layer":       comp.Layer,
+		"x":           comp.X,
+		"y":           comp.Y,
+		"rotation":    comp.Rotation,
+		"pads":        []any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawComp map[string]any
+	_ = json.Unmarshal(rawCompBytes, &rawComp)
+	// Reuse original captured pads verbatim from fixture file.
+	origRaw, err := os.ReadFile("testdata/pcb_polygon_pad/usb-c-component.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = json.Unmarshal(origRaw, &rawComp)
+
+	pegX, pegY := comp.X-114.17, comp.Y+47.465
+	cfg := newClearanceCheckFixture(t, 20, func(results map[string]map[string]any) {
+		results["pcb.outline.get"] = map[string]any{
+			"bbox": map[string]any{"minX": comp.X - 500, "minY": comp.Y - 500, "maxX": comp.X + 500, "maxY": comp.Y + 500},
+		}
+		results["pcb.drc.rules"] = map[string]any{
+			"rules": map[string]any{
+				"config": map[string]any{
+					"Physics": mnav(ceshiRuleResult(), "rules", "config", "Physics"),
+					"Spacing": map[string]any{
+						"Safe Spacing": map[string]any{
+							"copperThickness1oz": map[string]any{
+								"unit": "mm",
+								"row":  []any{"Track", "SMD Pad", "Copper/Plane Zone", "Board Outline", "Hole"},
+								"tables": map[string]any{
+									"1": map[string]any{
+										"content": []any{
+											[]any{0.10199878},
+											[]any{0.15200122, 0.15200122},
+											[]any{0.254, 0.254, 0.254},
+											[]any{0.29972, 0.29972, 0.254, 0.29972},
+											[]any{0.17526, 0.17526, 0.17526, 0.17526, 0.17526}, // Hole↔Track ≈ 6.9 mil
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		results["pcb.components.list"] = map[string]any{"components": []any{rawComp}}
+		results["pcb.footprint.holes"] = footprintHolesResult(comp, src)
+		results["pcb.line.list"] = map[string]any{
+			"lines": []any{
+				// Bottom track running 18 mil right of peg e55 center: 18 - 11.811 - 3 = 3.19 mil < 6.9 mil.
+				map[string]any{"primitiveId": "t-peg", "net": "DP", "layer": 2, "startX": pegX + 18, "startY": pegY - 40, "endX": pegX + 18, "endY": pegY + 40, "lineWidth": 6},
+			},
+			"arcs": []any{}, "arcsAvailable": true,
+		}
+		results["pcb.via.list"] = map[string]any{
+			"vias": []any{
+				// Via 26 mil left of peg e55 center: 26 - 11.811 - 12 = 2.19 mil < 6.9 mil.
+				map[string]any{"primitiveId": "v-peg", "net": "GND", "x": pegX - 26, "y": pegY, "holeDiameter": 12, "diameter": 24},
+			},
+		}
+	})
+	var stdout, stderr bytes.Buffer
+	err = runPcbCheck(cfg, "w1", 3, nil, true, true, &stdout, &stderr)
+	if err == nil {
+		t.Fatalf("expected strict pcb check failure for track+via near NPTH peg: stdout=%s", stdout.String())
+	}
+	var report pcbCheckReport
+	if decErr := json.Unmarshal(stdout.Bytes(), &report); decErr != nil {
+		t.Fatalf("decode report: %v", decErr)
+	}
+	if report.Summary.Clearance < 2 {
+		t.Fatalf("expected clearance findings for both track and via near NPTH peg, got summary=%+v findings=%+v", report.Summary, report.Findings)
+	}
+	joined := ""
+	for _, f := range report.Findings {
+		joined += f.Message + "\n"
+	}
+	if !strings.Contains(joined, "footprint NPTH drill") {
+		t.Fatalf("expected footprint NPTH drill finding message, got:\n%s", joined)
 	}
 }

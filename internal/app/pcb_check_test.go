@@ -799,3 +799,37 @@ func TestFindHoleToTrackViolations(t *testing.T) {
 		t.Fatalf("an unmeasured hole rule must be reported, got %v", limits)
 	}
 }
+
+func TestFindFootprintHoleViolations(t *testing.T) {
+	plated := false
+	hole := boardFootprintHole{
+		Designator: "J1",
+		SourceID:   "e55",
+		Status:     "available",
+		HoleGeometry: &pcbHoleGeometry{
+			Status: "available", Kind: "ROUND", DiameterMil: 24, CenterX: 0, CenterY: 0, Plated: &plated,
+		},
+	}
+	nearTrack := pcbTrack{ID: "t-near", Net: "SIG", Layer: 2, X1: 20, Y1: -40, X2: 20, Y2: 40, Width: 6} // gap = 20 - 12 - 3 = 5mil
+	farTrack := pcbTrack{ID: "t-far", Net: "SIG", Layer: 2, X1: 30, Y1: -40, X2: 30, Y2: 40, Width: 6}   // gap = 15mil
+	nearVia := pcbViaP{ID: "v-near", Net: "GND", X: 28, Y: 0, Dia: 24}                                   // gap = 28 - 12 - 12 = 4mil
+
+	out, limits := findFootprintHoleViolations([]pcbTrack{nearTrack, farTrack}, []pcbViaP{nearVia}, []boardFootprintHole{hole}, 6.9)
+	if len(out) != 2 || len(limits) != 0 {
+		t.Fatalf("expected 1 track + 1 via finding and no limits, got findings=%+v limits=%v", out, limits)
+	}
+	if !strings.Contains(out[0].Message, "J1:e55") || !strings.Contains(out[1].Message, "via (net GND)") {
+		t.Fatalf("unexpected messages: %+v", out)
+	}
+
+	unknown := boardFootprintHole{Designator: "J2", SourceID: "e56", Status: "unknown", Reason: "unreadable"}
+	out, limits = findFootprintHoleViolations([]pcbTrack{nearTrack}, nil, []boardFootprintHole{unknown}, 6.9)
+	if len(out) != 0 || len(limits) != 1 || !strings.Contains(limits[0], "1 footprint drill") {
+		t.Fatalf("expected limitation for unknown footprint drill, got %+v %v", out, limits)
+	}
+
+	out, limits = findFootprintHoleViolations([]pcbTrack{nearTrack}, nil, []boardFootprintHole{hole}, 0)
+	if len(out) != 0 || len(limits) != 1 || !strings.Contains(limits[0], "not measured") {
+		t.Fatalf("expected limitation for unmeasured rule, got %+v %v", out, limits)
+	}
+}

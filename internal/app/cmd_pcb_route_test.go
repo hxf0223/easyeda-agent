@@ -574,3 +574,125 @@ func TestPCBRouteDefaultOut(t *testing.T) {
 		}
 	}
 }
+
+func TestPCBRouteSolvesAroundFootprintNPTHHoleAndRejectsCrossing(t *testing.T) {
+	in, s := routeSolverFixture()
+	s.Rules.HoleToTrackMil = 6.9
+	plated := false
+	midX := (s.Components[0].Pads[0].X + s.Components[1].Pads[0].X) / 2
+	midY := (s.Components[0].Pads[0].Y + s.Components[1].Pads[0].Y) / 2
+	s.Availability = map[string]string{"footprintHoles": "available"}
+	s.FootprintHoles = []boardFootprintHole{{
+		ComponentPrimitiveID: "j-peg",
+		Designator:           "J9",
+		SourceID:             "e55",
+		SourceLayer:          12,
+		Status:               "available",
+		HoleGeometry: &pcbHoleGeometry{
+			Status:      "available",
+			Kind:        "ROUND",
+			Units:       "mil",
+			Plated:      &plated,
+			DiameterMil: 24,
+			CenterX:     midX,
+			CenterY:     midY,
+		},
+	}}
+
+	braw := routeJSON(t, s)
+	rraw := routeJSON(t, in)
+	rep := newPCBRouteReport(braw, rraw)
+	if err := solvePCBRoute(context.Background(), in, s, &rep); err != nil {
+		t.Fatalf("expected detour around NPTH footprint hole: %v reasons=%v", err, rep.Reasons)
+	}
+	if rep.Status != "pass" || rep.Candidate == nil {
+		t.Fatalf("unexpected solve report: %+v", rep)
+	}
+	for i := 0; i+1 < len(rep.Candidate.Points); i++ {
+		a, b := rep.Candidate.Points[i], rep.Candidate.Points[i+1]
+		gap := s.FootprintHoles[0].HoleGeometry.segmentGap(a, b) - in.WidthMil/2
+		if gap+netPathGeomEps < s.Rules.HoleToTrackMil {
+			t.Fatalf("route came too close to footprint NPTH hole: gap=%v < %v", gap, s.Rules.HoleToTrackMil)
+		}
+	}
+
+	// Independent checker must reject a forged straight line crossing the NPTH hole.
+	forged := rep
+	forged.Candidate = &pcbRouteCandidate{
+		Net:      in.Net,
+		Layer:    in.Layer,
+		WidthMil: in.WidthMil,
+		Points: [][2]float64{
+			{s.Components[0].Pads[0].X, s.Components[0].Pads[0].Y},
+			{s.Components[1].Pads[0].X, s.Components[1].Pads[0].Y},
+		},
+	}
+	checkRep := newPCBRouteReport(braw, rraw)
+	if err := checkPCBRoute(context.Background(), in, s, forged, &checkRep); err == nil {
+		t.Fatalf("checkPCBRoute accepted path crossing footprint NPTH hole: %+v", checkRep)
+	}
+}
+
+func TestPCBRouteLayersAvoidsViaNearFootprintHole(t *testing.T) {
+	in, s := routeSolverFixture()
+	in.MaxVias = 2
+	s.Rules.HoleToTrackMil = 6.9
+	s.Rules.ViaDrillMil = 12
+	s.Rules.ViaDiameterMil = 24
+	plated := false
+	s.Availability = map[string]string{"footprintHoles": "available"}
+	s.FootprintHoles = []boardFootprintHole{{
+		ComponentPrimitiveID: "j-peg",
+		Designator:           "J9",
+		SourceID:             "e55",
+		SourceLayer:          12,
+		Status:               "available",
+		HoleGeometry: &pcbHoleGeometry{
+			Status:      "available",
+			Kind:        "ROUND",
+			Units:       "mil",
+			Plated:      &plated,
+			DiameterMil: 24,
+			CenterX:     100,
+			CenterY:     0,
+		},
+	}}
+	_, _, viaOK, status, err := preparePCBRouteLayers(in, s)
+	if err != nil {
+		t.Fatalf("preparePCBRouteLayers failed: status=%s err=%v", status, err)
+	}
+	// Via center 25 mil from hole center: hole radius 12, via radius 12 -> 1 mil gap < 6.9 mil.
+	if viaOK(pcbrouting.Point{125, 0}) {
+		t.Fatal("expected via near footprint NPTH hole to be rejected")
+	}
+}
+
+func TestPCBRouteRejectsUnknownFootprintHoles(t *testing.T) {
+	in, s := routeSolverFixture()
+	s.Availability = map[string]string{"footprintHoles": "unknown"}
+	braw := routeJSON(t, s)
+	rraw := routeJSON(t, in)
+	rep := newPCBRouteReport(braw, rraw)
+	if err := solvePCBRoute(context.Background(), in, s, &rep); err == nil || rep.Status != "incomplete" {
+		t.Fatalf("expected incomplete on unknown footprintHoles inventory: status=%s err=%v", rep.Status, err)
+	}
+	if !strings.Contains(strings.Join(rep.Reasons, "\n"), "footprint hole inventory is unknown") {
+		t.Fatalf("missing unknown footprintHoles reason: %v", rep.Reasons)
+	}
+
+	s.Availability["footprintHoles"] = "available"
+	s.FootprintHoles = []boardFootprintHole{{
+		ComponentPrimitiveID: "j-peg",
+		Designator:           "J9",
+		SourceID:             "e56",
+		Status:               "unknown",
+		Reason:               "unverified transform",
+	}}
+	rep = newPCBRouteReport(braw, rraw)
+	if err := solvePCBRoute(context.Background(), in, s, &rep); err == nil || rep.Status != "incomplete" {
+		t.Fatalf("expected incomplete on unknown footprint hole geometry: status=%s err=%v", rep.Status, err)
+	}
+	if !strings.Contains(strings.Join(rep.Reasons, "\n"), "J9:e56") {
+		t.Fatalf("missing J9:e56 reason: %v", rep.Reasons)
+	}
+}
