@@ -131,6 +131,7 @@ func newSchCmd(cfg *appConfig, stdout, stderr io.Writer) *cobra.Command {
 	sch.AddCommand(newSchCbbProjectPlaceCmd(cfg, stdout, stderr, &window))
 	sch.AddCommand(newSchConnectivityCmd(cfg, &window, stdout, stderr))
 	sch.AddCommand(newSchNetAuditCmd(cfg, &window, stdout, stderr))
+	sch.AddCommand(newSchReviewCmd(cfg, &window, stdout, stderr))
 	sch.AddCommand(newSchConnectivityDiffCmd(stdout))
 	sch.AddCommand(newSchDesignDiffCmd(stdout, stderr))
 	sch.AddCommand(newSchPlanCmd(stdout))

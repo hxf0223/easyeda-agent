@@ -9,6 +9,8 @@ import (
 	"os/exec"
 
 	"github.com/spf13/cobra"
+	"github.com/zhoushoujianwork/easyeda-agent/internal/connectivity"
+	"github.com/zhoushoujianwork/easyeda-agent/pkg/schreview"
 )
 
 // newBomCmd returns the "bom" subcommand group.
@@ -17,13 +19,14 @@ func newBomCmd(cfg *appConfig, stdout, stderr io.Writer) *cobra.Command {
 
 	bom := &cobra.Command{
 		Use:   "bom",
-		Short: "BOM export and enrichment",
+		Short: "BOM export, enrichment, and netlist consistency check",
 	}
 	bom.PersistentFlags().StringVar(&window, "window", "", "EasyEDA window ID")
 
 	bom.AddCommand(
 		newBomExportCmd(cfg, &window, stdout, stderr),
 		newBomEnrichCmd(stdout, stderr),
+		newBomCheckCmd(cfg, &window, stdout, stderr),
 	)
 	return bom
 }
@@ -190,4 +193,157 @@ func newBomEnrichCmd(stdout, stderr io.Writer) *cobra.Command {
 // resolveEnrichScript for the probe order).
 func findBomEnrichScript(override string) (string, error) {
 	return resolveEnrichScript(override)
+}
+
+// ── bom check ─────────────────────────────────────────────────────────────
+
+func newBomCheckCmd(cfg *appConfig, window *string, stdout, stderr io.Writer) *cobra.Command {
+	var bomPath, netlistPath, fromPath string
+	var asJSON, digest, strict bool
+
+	c := &cobra.Command{
+		Use:          "check",
+		Short:        "Check BOM consistency against a schematic netlist (.enet) or Connectivity IR",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if bomPath == "" {
+				return fmt.Errorf("--bom is required")
+			}
+			var model *schreview.Model
+			switch {
+			case netlistPath != "":
+				m, err := schreview.ParseNetlistFile(netlistPath, schreview.ParseOptions{})
+				if err != nil {
+					fmt.Fprintf(stderr, "error: %v\n", err)
+					return exitCodeError{code: schReviewErrExitCode(err)}
+				}
+				model = m
+			case fromPath != "":
+				raw, err := os.ReadFile(fromPath)
+				if err != nil {
+					fmt.Fprintf(stderr, "error: read --from %s: %v\n", fromPath, err)
+					return exitCodeError{code: schExitInput}
+				}
+				var doc connectivity.Document
+				if err := json.Unmarshal(raw, &doc); err != nil {
+					fmt.Fprintf(stderr, "error: parse --from %s: %v\n", fromPath, err)
+					return exitCodeError{code: schExitParse}
+				}
+				m, err := schreview.FromConnectivityDocument(doc)
+				if err != nil {
+					fmt.Fprintf(stderr, "error: %v\n", err)
+					return exitCodeError{code: schReviewErrExitCode(err)}
+				}
+				model = m
+			default:
+				connDoc, err := collectSchConnectivityPages(cfg, *window, true, "")
+				if err != nil {
+					fmt.Fprintf(stderr, "error: live connectivity read failed: %v\n", err)
+					return exitCodeError{code: schExitConn}
+				}
+				m, err := schreview.FromConnectivityDocument(connDoc)
+				if err != nil {
+					fmt.Fprintf(stderr, "error: %v\n", err)
+					return exitCodeError{code: schReviewErrExitCode(err)}
+				}
+				model = m
+			}
+
+			bomData := schreview.ReadBomFile(bomPath)
+			res := schreview.CompareBOM(model, bomData)
+			if !res.Available {
+				fmt.Fprintf(stderr, "error: BOM unavailable (%s): %v\n", res.Reason, res.Warnings)
+				return exitCodeError{code: schExitInput}
+			}
+
+			if digest {
+				writeSchBomDigest(stdout, res)
+			} else if asJSON {
+				enc, err := json.MarshalIndent(res, "", "  ")
+				if err != nil {
+					return err
+				}
+				fmt.Fprintln(stdout, string(enc))
+			} else {
+				fmt.Fprintf(stdout, "bom check: %d issue(s), %d warning(s) (delimiter=%q, rows=%d)\n",
+					len(res.Issues), len(res.Warnings), bomData.Delimiter, len(bomData.Rows))
+				for _, w := range res.Warnings {
+					fmt.Fprintf(stdout, "  WARN  %s\n", w)
+				}
+				for _, is := range res.Issues {
+					fmt.Fprintf(stdout, "  %-18s %s\n", is.Kind, is.Detail)
+				}
+			}
+
+			if len(res.Issues) > 0 || (strict && len(res.Warnings) > 0) {
+				return exitCodeError{code: schExitThreshold}
+			}
+			return nil
+		},
+	}
+	c.Flags().StringVar(&bomPath, "bom", "", "BOM file path (TSV/CSV/semicolon; UTF-8/UTF-16/GBK)")
+	c.Flags().StringVar(&netlistPath, "netlist", "", "JLCEDA .enet netlist path")
+	c.Flags().StringVar(&fromPath, "from", "", "offline Connectivity IR v1.4 JSON path")
+	c.Flags().BoolVar(&asJSON, "json", false, "output structured JSON report")
+	c.Flags().BoolVar(&digest, "digest", false, "output <5KB sanitized summary without long hex IDs")
+	c.Flags().BoolVar(&strict, "strict", false, "treat warnings as failures")
+	return c
+}
+
+func writeSchBomDigest(w io.Writer, res schreview.BomCompareResult) {
+	counts := map[string]int{}
+	for _, is := range res.Issues {
+		counts[is.Kind]++
+	}
+	type sample struct {
+		Kind   string `json:"kind"`
+		Detail string `json:"detail"`
+	}
+	samples := make([]sample, 0, min(len(res.Issues), 10))
+	for _, is := range res.Issues {
+		if len(samples) >= 10 {
+			break
+		}
+		samples = append(samples, sample{
+			Kind:   is.Kind,
+			Detail: truncateDigestText(sanitizeHexIDs(is.Detail), 120),
+		})
+	}
+	build := func(lim int, compact bool) []byte {
+		s := samples
+		if lim < len(s) {
+			s = s[:lim]
+		}
+		payload := struct {
+			Available bool           `json:"available"`
+			Issues    int            `json:"issues"`
+			Warnings  int            `json:"warnings"`
+			ByKind    map[string]int `json:"byKind"`
+			Samples   []sample       `json:"samples,omitempty"`
+		}{
+			Available: res.Available,
+			Issues:    len(res.Issues),
+			Warnings:  len(res.Warnings),
+			ByKind:    counts,
+			Samples:   s,
+		}
+		if compact {
+			b, _ := json.Marshal(payload)
+			return b
+		}
+		b, _ := json.MarshalIndent(payload, "", "  ")
+		return b
+	}
+	var out []byte
+	for lim := len(samples); lim >= 0; lim-- {
+		out = build(lim, false)
+		if len(out) <= pcbDigestMaxBytes {
+			break
+		}
+	}
+	if len(out) > pcbDigestMaxBytes {
+		out = build(0, true)
+	}
+	fmt.Fprintln(w, sanitizeHexIDs(string(out)))
 }

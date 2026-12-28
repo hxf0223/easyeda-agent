@@ -1,0 +1,377 @@
+package schreview
+
+import (
+	"testing"
+)
+
+func strPtr(s string) *string { return &s }
+
+func buildTestModel(comps []Component, extraNets []string, drc []DrcItem, drcAvail bool) *Model {
+	for i := range comps {
+		cls := ClassifyComponent(comps[i])
+		comps[i].Category = cls.Category
+		comps[i].CategoryConfidence = cls.Confidence
+		comps[i].CategoryBasis = cls.Basis
+		comps[i].PinsAvailable = true
+		if comps[i].Footprint == "" {
+			comps[i].Footprint = "F0402"
+		}
+		if comps[i].RawValue == nil {
+			comps[i].RawValue = strPtr("10k")
+		}
+		if comps[i].DisplayValue == "" {
+			comps[i].DisplayValue = comps[i].RawValueString()
+		}
+		comps[i].ValuePlaceholder = IsPlaceholderValue(comps[i].RawValueString())
+		if !comps[i].AddIntoBom && !comps[i].ConvertToPcb && comps[i].Dnp == nil {
+			comps[i].AddIntoBom = true
+			comps[i].ConvertToPcb = true
+		}
+	}
+	dr := map[string]any{}
+	if len(extraNets) > 0 {
+		nr := map[string]any{}
+		for _, n := range extraNets {
+			nr[n] = map[string]any{"net": n}
+		}
+		dr["netRule"] = nr
+	}
+	nets := buildNets(comps, dr)
+	return &Model{
+		SchemaVersion: "1.0",
+		Capabilities: InputCapabilities{
+			HasRawValue:     true,
+			HasBomFlags:     true,
+			HasPartMetadata: true,
+			HasDiffPairs:    true,
+			HasNoConnect:    true,
+			HasDrc:          drcAvail,
+		},
+		Components:    comps,
+		Nets:          nets,
+		PinsAvailable: true,
+		DrcAvailable:  drcAvail,
+		Drc:           drc,
+	}
+}
+
+func ruleIDSet(res LintResult) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range res.Findings {
+		out[f.RuleID] = true
+	}
+	return out
+}
+
+func TestRulesCoverCoreAndStrictModes(t *testing.T) {
+	if len(quickRules) != 12 || len(standardRules) != 47 || len(strictRules) != 55 {
+		t.Fatalf("unexpected rule tier sizes: quick=%d standard=%d strict=%d", len(quickRules), len(standardRules), len(strictRules))
+	}
+	for _, removed := range []string{"R021", "R022", "R024", "R057", "R059"} {
+		if strictRules[removed] {
+			t.Fatalf("reserved rule %s must not be enabled", removed)
+		}
+	}
+}
+
+func TestRulesConnectivityAndSuppression(t *testing.T) {
+	drc := []DrcItem{{Type: "warn", Rule: "SHOWDANDLING", Primitives: []DrcPrimitive{{PrimitiveID: "d1", Sheet: "P1", Name: "ORPHAN"}}}}
+	comps := []Component{
+		{UID: "u1", Designator: "U1", Pins: []Pin{{Number: "1", Name: "VCC", Net: ""}, {Number: "2", Name: "IO1", Net: "ORPHAN"}, {Number: "3", Name: "NC_PIN", Net: ""}}},
+		{UID: "u2", Designator: "U2", Pins: []Pin{{Number: "1", Name: "A", Net: "SENSOR_DATA"}, {Number: "2", Name: "B", Net: "SENSOR_DAT"}}},
+		{UID: "u3", Designator: "R1", Pins: []Pin{{Number: "1", Name: "1", Net: "GND"}, {Number: "2", Name: "2", Net: "AGND"}}},
+		{UID: "u4", Designator: "R2", Pins: []Pin{{Number: "1", Name: "1", Net: "SIG_X"}, {Number: "2", Name: "2", Net: "PGND"}}},
+		{UID: "u5", Designator: "J1", Pins: []Pin{{Number: "1", Name: "1", Net: "$1N1"}, {Number: "2", Name: "2", Net: "$1N2"}, {Number: "3", Name: "VCC", Net: ""}}},
+		{UID: "u6", Designator: "R5", Pins: []Pin{{Number: "1", Name: "1", Net: "GND"}}},
+		{UID: "u7", Designator: "R5", Pins: []Pin{{Number: "1", Name: "1", Net: "GND"}}},
+	}
+	m := buildTestModel(comps, []string{"EMPTY_NET"}, drc, true)
+	res := LintModel(m, LintOptions{Mode: "strict"})
+	got := ruleIDSet(res)
+	for _, want := range []string{"R003", "R004", "R005", "R006", "R020", "R040", "R060"} {
+		if !got[want] {
+			t.Errorf("expected rule %s to trigger, got %v", want, got)
+		}
+	}
+	// R005 suppresses R001 on ORPHAN.
+	for _, f := range res.Findings {
+		if f.RuleID == "R001" && len(f.Location.Nets) > 0 && f.Location.Nets[0] == "ORPHAN" {
+			t.Fatalf("R001 must be suppressed by R005 on ORPHAN")
+		}
+		if f.RuleID == "R002" && len(f.Location.Designators) > 0 && f.Location.Designators[0] == "U1" && f.Params["pin"] == "1" {
+			t.Fatalf("R002 must be suppressed by R006 on U1.1")
+		}
+	}
+	if res.Coverage.SuppressedFindings == 0 {
+		t.Fatalf("expected non-zero suppressedFindings")
+	}
+}
+
+func TestRulesFlightControllerTopologyRefinements(t *testing.T) {
+	// 1. Active-low single-ended BEEPER- must NOT trigger R014, while USB_DP alone MUST trigger R014.
+	// 2. Milliohm current sense resistor 1mΩ between VBAT and VBAT_SENSE must NOT trigger R029, while 0R MUST trigger R029.
+	// 3. Bootstrap high-side gate drive (HO1 -> R_gate -> Q_HS.G, source on PHASE1) must NOT trigger R030.
+	// 4. Buck regulator FB via 1 series damping resistor to 2-resistor divider must NOT trigger R033.
+	// 5. Buck regulator SW -> L -> C_OUT must NOT trigger R036.
+	comps := []Component{
+		{UID: "u_mcu", Designator: "U1", Pins: []Pin{
+			{Number: "1", Name: "VDD", Net: "3V3"},
+			{Number: "2", Name: "GND", Net: "GND"},
+			{Number: "3", Name: "PA0", Net: "BEEPER-"},
+			{Number: "4", Name: "PA1", Net: "USB_DP"},
+		}},
+		{UID: "c_vdd", Designator: "C1", RawValue: strPtr("100nF"), Pins: []Pin{{Number: "1", Name: "1", Net: "3V3"}, {Number: "2", Name: "2", Net: "GND"}}},
+		{UID: "r_shunt", Designator: "R1", RawValue: strPtr("1mΩ"), Pins: []Pin{{Number: "1", Name: "1", Net: "VBAT"}, {Number: "2", Name: "2", Net: "VBAT_SENSE"}}},
+		{UID: "u_drv", Designator: "U2", Description: "半桥 MOSFET 栅极驱动", Pins: []Pin{{Number: "1", Name: "HO1", Net: "HO1_DRV"}, {Number: "2", Name: "VDD", Net: "3V3"}, {Number: "3", Name: "GND", Net: "GND"}}},
+		{UID: "r_gate", Designator: "R2", RawValue: strPtr("10R"), Pins: []Pin{{Number: "1", Name: "1", Net: "HO1_DRV"}, {Number: "2", Name: "2", Net: "HS_GATE"}}},
+		{UID: "q_hs", Designator: "Q1", Pins: []Pin{{Number: "1", Name: "G", Net: "HS_GATE"}, {Number: "2", Name: "D", Net: "VBAT"}, {Number: "3", Name: "S", Net: "PHASE1"}}},
+		{UID: "u_buck", Designator: "U3", Description: "DC-DC 降压稳压器", Pins: []Pin{
+			{Number: "1", Name: "VIN", Net: "VBAT"},
+			{Number: "2", Name: "EN", Net: "VBAT"},
+			{Number: "3", Name: "SW", Net: "BUCK_SW"},
+			{Number: "4", Name: "FB", Net: "BUCK_FB"},
+			{Number: "5", Name: "GND", Net: "GND"},
+		}},
+		{UID: "c_vin", Designator: "C2", RawValue: strPtr("10uF"), Pins: []Pin{{Number: "1", Name: "1", Net: "VBAT"}, {Number: "2", Name: "2", Net: "GND"}}},
+		{UID: "l_buck", Designator: "L1", RawValue: strPtr("4.7uH"), Pins: []Pin{{Number: "1", Name: "1", Net: "BUCK_SW"}, {Number: "2", Name: "2", Net: "5V"}}},
+		{UID: "c_out", Designator: "C3", RawValue: strPtr("22uF"), Pins: []Pin{{Number: "1", Name: "1", Net: "5V"}, {Number: "2", Name: "2", Net: "GND"}}},
+		{UID: "r_damp", Designator: "R3", RawValue: strPtr("100R"), Pins: []Pin{{Number: "1", Name: "1", Net: "BUCK_FB"}, {Number: "2", Name: "2", Net: "FB_MID"}}},
+		{UID: "r_top", Designator: "R4", RawValue: strPtr("10k"), Pins: []Pin{{Number: "1", Name: "1", Net: "5V"}, {Number: "2", Name: "2", Net: "FB_MID"}}},
+		{UID: "r_bot", Designator: "R5", RawValue: strPtr("2k"), Pins: []Pin{{Number: "1", Name: "1", Net: "FB_MID"}, {Number: "2", Name: "2", Net: "GND"}}},
+		{UID: "j_pwr", Designator: "J1", Pins: []Pin{{Number: "1", Name: "VBAT", Net: "VBAT"}, {Number: "2", Name: "GND", Net: "GND"}}},
+		{UID: "r_bad0", Designator: "R9", RawValue: strPtr("0R"), Pins: []Pin{{Number: "1", Name: "1", Net: "3V3"}, {Number: "2", Name: "2", Net: "5V"}}},
+	}
+	m := buildTestModel(comps, nil, nil, false)
+	res := LintModel(m, LintOptions{Mode: "standard"})
+	for _, f := range res.Findings {
+		switch f.RuleID {
+		case "R014":
+			if len(f.Location.Nets) > 0 && f.Location.Nets[0] == "BEEPER-" {
+				t.Fatalf("active-low BEEPER- must not trigger R014: %+v", f)
+			}
+		case "R029":
+			if len(f.Location.Designators) > 0 && f.Location.Designators[0] == "R1" {
+				t.Fatalf("milliohm shunt R1 must not trigger R029: %+v", f)
+			}
+		case "R030":
+			if len(f.Location.Designators) > 0 && f.Location.Designators[0] == "Q1" {
+				t.Fatalf("bootstrap high-side MOSFET Q1 must not trigger R030: %+v", f)
+			}
+		case "R033":
+			if len(f.Location.Designators) > 0 && f.Location.Designators[0] == "U3" {
+				t.Fatalf("Buck FB with series damping resistor must not trigger R033: %+v", f)
+			}
+		case "R036":
+			if len(f.Location.Designators) > 0 && f.Location.Designators[0] == "U3" {
+				t.Fatalf("Buck SW->L->C must not trigger R036: %+v", f)
+			}
+		}
+	}
+	got := ruleIDSet(res)
+	if !got["R014"] {
+		t.Fatal("expected USB_DP alone to trigger R014")
+	}
+	if !got["R029"] {
+		t.Fatal("expected 0R R9 between 3V3 and 5V to trigger R029")
+	}
+}
+
+func TestRulesIgnoreAndRemainingRulesSmoke(t *testing.T) {
+	comps := []Component{
+		{UID: "led1", Designator: "LED1", Pins: []Pin{{Number: "1", Name: "A", Net: "GND"}, {Number: "2", Name: "K", Net: "LED_N"}}},
+		{UID: "cpol", Designator: "C10", RawValue: strPtr("100uF"), Pins: []Pin{{Number: "1", Name: "+", Net: "GND"}, {Number: "2", Name: "-", Net: "5V"}}},
+		{UID: "y1", Designator: "Y1", RawValue: strPtr("8MHz"), Pins: []Pin{{Number: "1", Name: "1", Net: "XTAL_IN"}, {Number: "2", Name: "2", Net: "XTAL_OUT"}}},
+		{UID: "j2", Designator: "J2", Pins: []Pin{{Number: "1", Name: "1", Net: "XTAL_IN"}, {Number: "2", Name: "2", Net: "USB_D+"}}},
+		{UID: "q_bjt", Designator: "Q10", Pins: []Pin{{Number: "1", Name: "B", Net: "B_NET"}, {Number: "2", Name: "C", Net: "5V"}, {Number: "3", Name: "E", Net: "GND"}}},
+		{UID: "k1", Designator: "K1", Category: "relay", Description: "继电器", Pins: []Pin{{Number: "1", Name: "COIL1", Net: "5V"}, {Number: "2", Name: "COIL2", Net: "RLY_DRV"}}},
+		{UID: "r_same", Designator: "R10", RawValue: strPtr("10k"), Pins: []Pin{{Number: "1", Name: "1", Net: "SIG1"}, {Number: "2", Name: "2", Net: "SIG1"}}},
+		{UID: "r_dup1", Designator: "R20", RawValue: strPtr("10k"), SupplierPart: "C555", AddIntoBom: true, ConvertToPcb: true, Pins: []Pin{{Number: "1", Name: "1", Net: "N1"}, {Number: "2", Name: "2", Net: "N2"}}},
+		{UID: "r_dup2", Designator: "R21", RawValue: strPtr("22k"), SupplierPart: "C555", AddIntoBom: true, ConvertToPcb: true, Pins: []Pin{{Number: "1", Name: "1", Net: "N3"}, {Number: "2", Name: "2", Net: "N4"}}},
+		{UID: "u_rst", Designator: "U10", Pins: []Pin{{Number: "1", Name: "NRST", Net: "GND"}, {Number: "2", Name: "BOOT0", Net: ""}}},
+		{UID: "j_cc", Designator: "J_USB", Description: "TYPE-C 16PIN", Pins: []Pin{{Number: "A5", Name: "CC1", Net: ""}, {Number: "B5", Name: "CC2", Net: "CC2_NET"}}},
+		{UID: "u_uart1", Designator: "U11", Pins: []Pin{{Number: "1", Name: "TX1", Net: "UART_NET"}}},
+		{UID: "u_uart2", Designator: "U12", Pins: []Pin{{Number: "1", Name: "TX2", Net: "UART_NET"}}},
+		{UID: "u_i2c", Designator: "U13", Pins: []Pin{{Number: "1", Name: "SCL", Net: "I2C_SCL"}}},
+		{UID: "u_core", Designator: "U14", Pins: []Pin{{Number: "1", Name: "VCAP1", Net: "VCAP_NET"}, {Number: "2", Name: "VREFH", Net: "VREF_NET"}}},
+		{UID: "j_swd", Designator: "J_SWD", Pins: []Pin{{Number: "1", Name: "1", Net: "SWDIO"}, {Number: "2", Name: "2", Net: "SWCLK"}}},
+	}
+	m := buildTestModel(comps, nil, nil, false)
+	res := LintModel(m, LintOptions{
+		Mode:        "strict",
+		IgnoreRules: []string{"R058"},
+		IgnoreEntries: []IgnoreEntry{
+			{RuleID: "R035", Designator: "R10", Reason: "intentional test"},
+		},
+	})
+	got := ruleIDSet(res)
+	for _, want := range []string{"R009", "R011", "R012", "R013", "R031", "R032", "R037", "R038", "R041", "R046", "R048", "R049", "R050", "R052", "R054"} {
+		if !got[want] {
+			t.Errorf("expected rule %s to trigger, got %v", want, got)
+		}
+	}
+	if got["R058"] || got["R035"] {
+		t.Fatalf("expected R058 and R035 to be ignored, got %v", got)
+	}
+	if len(res.Coverage.IgnoredRules) != 2 {
+		t.Fatalf("expected 2 ignoredRules records, got %+v", res.Coverage.IgnoredRules)
+	}
+	foundR059 := false
+	for _, q := range res.OpenQuestions {
+		if q.Source == "R059" {
+			foundR059 = true
+		}
+	}
+	if !foundR059 {
+		t.Fatalf("expected R059 SWD open question")
+	}
+}
+
+func TestRulesExhaustive55Coverage(t *testing.T) {
+	emptyStr := ""
+	f := false
+	tr := true
+	comps := []Component{
+		// R001 (single-pin net), R002 (control pin P1 + NC/SBU open questions)
+		{UID: "c_ic1", Designator: "U1", Description: "双运放 op-amp", Pins: []Pin{
+			{Number: "1", Name: "SOLO_PIN", Net: "SOLO_NET"},
+			{Number: "2", Name: "EN", Net: ""},
+			{Number: "3", Name: "NC", Net: ""},
+			{Number: "4", Name: "SBU1", Net: ""},
+			{Number: "5", Name: "IN1+", Net: ""},
+			{Number: "6", Name: "IN", Net: ""},
+			{Number: "7", Name: "VDD", Net: "3V3"},
+			{Number: "8", Name: "VSS", Net: "GND"},
+			{Number: "9", Name: "PA5", Net: ""},
+		}},
+		// R007 (power net without source), R008 (decoupling missing on 3V3)
+		// R010 (reset pull-up missing on NRST -> RESET_NET)
+		{UID: "c_mcu", Designator: "U2", Pins: []Pin{
+			{Number: "1", Name: "VDD1", Net: "1V8"},
+			{Number: "2", Name: "VDD2", Net: "1V8"},
+			{Number: "3", Name: "NRST", Net: "RESET_NET"},
+			{Number: "4", Name: "VOUT", Net: "RAIL_DUAL"},
+			{Number: "5", Name: "GND", Net: "GND"},
+		}},
+		// R015 standalone: connector with power pin named via pinType (or non-R006 path): verify direct rule logic
+		{UID: "c_j1", Designator: "J1", Pins: []Pin{
+			{Number: "1", Name: "VIN", Net: ""},
+			{Number: "2", Name: "DATA", Net: "5V"},
+		}},
+		// R016 missing value (BOM provides valid value -> P3), R016 dnpCandidate -> open question
+		{UID: "c_r16a", Designator: "R16", RawValue: &emptyStr, AddIntoBom: true, ConvertToPcb: true, Pins: []Pin{{Number: "1", Name: "1", Net: "SIG_A"}, {Number: "2", Name: "2", Net: "GND"}}},
+		{UID: "c_r16b", Designator: "R17", RawValue: &emptyStr, AddIntoBom: false, ConvertToPcb: false, DnpCandidate: true, Props: map[string]string{"Add into BOM": "no"}, Pins: []Pin{{Number: "1", Name: "1", Net: "SIG_A"}, {Number: "2", Name: "2", Net: "GND"}}},
+		// R017 missing footprint (must construct explicitly with Footprint: " ")
+		{UID: "c_r17", Designator: "R18", Footprint: " ", AddIntoBom: true, ConvertToPcb: true, Pins: []Pin{{Number: "1", Name: "1", Net: "SIG_A"}, {Number: "2", Name: "2", Net: "GND"}}},
+		// R018 flags: addIntoBom=true & convertToPcb=false; false & true; false & false with connected pin
+		{UID: "c_r18a", Designator: "R19", AddIntoBom: true, ConvertToPcb: false, Pins: []Pin{{Number: "1", Name: "1", Net: "GND"}}},
+		{UID: "c_r18b", Designator: "R20", AddIntoBom: false, ConvertToPcb: true, Pins: []Pin{{Number: "1", Name: "1", Net: "GND"}}},
+		// R023 power rail on connector without fuse/TVS (5V on J1)
+		// R025 key rail without test point (3V3/5V/1V8)
+		// R030 normal MOSFET gate without pulldown
+		{UID: "c_q1", Designator: "Q1", Pins: []Pin{{Number: "1", Name: "G", Net: "GATE_NET"}, {Number: "2", Name: "D", Net: "LOAD"}, {Number: "3", Name: "S", Net: "GND"}}},
+		// R033, R034, R036, R042 on bare regulator
+		{UID: "c_reg1", Designator: "U3", Description: "LDO 稳压器", Pins: []Pin{
+			{Number: "1", Name: "VIN", Net: "RAW_PWR"},
+			{Number: "2", Name: "EN", Net: ""},
+			{Number: "3", Name: "FB", Net: "FB_NET"},
+			{Number: "4", Name: "VOUT", Net: "RAIL_DUAL"},
+			{Number: "5", Name: "GND", Net: "GND"},
+		}},
+		// R039 relay flyback diode reversed (anode on power rail)
+		{UID: "c_k1", Designator: "K1", Category: "relay", Description: "继电器", Pins: []Pin{{Number: "1", Name: "COIL1", Net: "5V"}, {Number: "2", Name: "COIL2", Net: "RLY_C"}}},
+		{UID: "c_d1", Designator: "D1", Pins: []Pin{{Number: "1", Name: "A", Net: "5V"}, {Number: "2", Name: "K", Net: "RLY_C"}}},
+		// R043 optocoupler with A/K missing series resistor + 4-pin numeric open question
+		{UID: "c_op1", Designator: "OC1", Description: "optocoupler 光耦", Pins: []Pin{{Number: "1", Name: "A", Net: "OPTO_IN"}, {Number: "2", Name: "K", Net: "GND"}}},
+		{UID: "c_op2", Designator: "OC2", Description: "optocoupler 光耦", Pins: []Pin{{Number: "1", Name: "1", Net: "OPTO_N1"}, {Number: "2", Name: "2", Net: "GND"}, {Number: "3", Name: "3", Net: "E1"}, {Number: "4", Name: "4", Net: "C1"}}},
+		// R044 CAN bus missing termination
+		{UID: "c_can", Designator: "U4", Pins: []Pin{{Number: "1", Name: "H", Net: "CAN_H"}, {Number: "2", Name: "L", Net: "CAN_L"}}},
+		// R045 SWD incomplete (only SWDIO)
+		{UID: "c_swd", Designator: "U5", Pins: []Pin{{Number: "1", Name: "IO", Net: "SWDIO"}}},
+		// R051 power select jumper
+		{UID: "c_jmp", Designator: "J2", Pins: []Pin{{Number: "1", Name: "1", Net: "3V3"}, {Number: "2", Name: "2", Net: "5V"}}},
+		// R053 1V8 has 2 power pins (U2.VDD1/VDD2) and only 1 cap
+		{UID: "c_c1v8", Designator: "C1", RawValue: strPtr("100nF"), Pins: []Pin{{Number: "1", Name: "1", Net: "1V8"}, {Number: "2", Name: "2", Net: "GND"}}},
+		// R055 cross-power-domain direct IC link (1V8 IC <-> 5V IC)
+		{UID: "c_ic5v", Designator: "U6", Pins: []Pin{{Number: "1", Name: "VDD", Net: "5V"}, {Number: "2", Name: "GND", Net: "GND"}, {Number: "3", Name: "IO", Net: "XDOM_SIG"}}},
+		{UID: "c_ic18", Designator: "U7", Pins: []Pin{{Number: "1", Name: "VDD", Net: "1V8"}, {Number: "2", Name: "GND", Net: "GND"}, {Number: "3", Name: "IO", Net: "XDOM_SIG"}}},
+		// R056 LED over-current (5V through 10R -> >170mA)
+		{UID: "c_led", Designator: "LED1", Pins: []Pin{{Number: "1", Name: "A", Net: "5V"}, {Number: "2", Name: "K", Net: "LED_LOW"}}},
+		{UID: "c_rled", Designator: "R_LED", RawValue: strPtr("10R"), Pins: []Pin{{Number: "1", Name: "1", Net: "LED_LOW"}, {Number: "2", Name: "2", Net: "GND"}}},
+		// R058 crystal routed to connector
+		{UID: "c_y1", Designator: "Y1", RawValue: strPtr("8MHz"), Pins: []Pin{{Number: "1", Name: "1", Net: "XTAL_X"}, {Number: "2", Name: "2", Net: "XTAL_Y"}}},
+		{UID: "c_jy", Designator: "J3", Pins: []Pin{{Number: "1", Name: "1", Net: "XTAL_X"}}},
+		// R029 reference net VREF tied via 0R to 3V3 must NOT trigger rail-to-rail short
+		{UID: "c_rvref", Designator: "R_REF", RawValue: strPtr("0R"), Pins: []Pin{{Number: "1", Name: "1", Net: "VREF"}, {Number: "2", Name: "2", Net: "3V3"}}},
+	}
+	// Preserve explicit false flags where set.
+	for i := range comps {
+		if comps[i].UID == "c_r18a" {
+			comps[i].AddIntoBom, comps[i].ConvertToPcb = tr, f
+		} else if comps[i].UID == "c_r18b" {
+			comps[i].AddIntoBom, comps[i].ConvertToPcb = f, tr
+		} else if comps[i].UID == "c_r16b" {
+			comps[i].AddIntoBom, comps[i].ConvertToPcb = f, f
+		} else if comps[i].UID != "c_r16a" && comps[i].UID != "c_r17" {
+			comps[i].AddIntoBom, comps[i].ConvertToPcb = true, true
+		}
+	}
+	m := buildTestModel(comps, nil, nil, false)
+	// Restore explicit empty/false fields that buildTestModel defaults.
+	for i := range m.Components {
+		switch m.Components[i].UID {
+		case "c_r17":
+			m.Components[i].Footprint = " "
+		case "c_r18a":
+			m.Components[i].AddIntoBom, m.Components[i].ConvertToPcb = true, false
+		case "c_r18b":
+			m.Components[i].AddIntoBom, m.Components[i].ConvertToPcb = false, true
+		case "c_r16b":
+			m.Components[i].AddIntoBom, m.Components[i].ConvertToPcb = false, false
+		}
+	}
+	bom := BomData{
+		Available: true,
+		Rows: []BomRow{
+			{Line: 2, Designators: []string{"R16"}, Value: "10k", SupplierPart: "C99999"},
+			{Line: 3, Designators: []string{"EXTRA_X"}, Value: "1k"},
+		},
+		ByDesignator: map[string][]BomRow{
+			"R16":     {{Line: 2, Designators: []string{"R16"}, Value: "10k", SupplierPart: "C99999"}},
+			"EXTRA_X": {{Line: 3, Designators: []string{"EXTRA_X"}, Value: "1k"}},
+		},
+	}
+	res := LintModel(m, LintOptions{Mode: "strict", Bom: &bom, MaxQuestions: 50})
+	got := ruleIDSet(res)
+	for _, want := range []string{
+		"R001", "R002", "R007", "R008", "R010", "R016", "R017", "R018", "R019",
+		"R023", "R025", "R026", "R027", "R028", "R030", "R033", "R034", "R036",
+		"R039", "R042", "R043", "R044", "R045", "R047", "R051", "R053", "R055",
+		"R056", "R058",
+	} {
+		if !got[want] {
+			t.Errorf("expected rule %s to fire, got %v", want, got)
+		}
+	}
+	// Verify R016 downgraded to P3 when BOM carries valid value.
+	for _, fd := range res.Findings {
+		if fd.RuleID == "R016" && fd.Severity != "P3" {
+			t.Fatalf("expected R016 with valid BOM value to downgrade to P3, got %+v", fd)
+		}
+		if fd.RuleID == "R029" && len(fd.Location.Designators) > 0 && fd.Location.Designators[0] == "R_REF" {
+			t.Fatalf("0R bridge to reference net VREF must not trigger R029: %+v", fd)
+		}
+	}
+	// Verify R015 emits directly when evaluated (outside R006 suppression).
+	mOnlyConn := buildTestModel([]Component{{UID: "cj", Designator: "J9", Pins: []Pin{{Number: "1", Name: "VCC", Net: ""}}}}, nil, nil, false)
+	ctx := &lintCtx{model: mOnlyConn, mode: "quick", enabled: quickRules, netByName: map[string]Net{}, compByUID: map[string]Component{"cj": mOnlyConn.Components[0]}}
+	evalConnectivityRules(ctx)
+	hasR015 := false
+	for _, fd := range ctx.findings {
+		if fd.RuleID == "R015" {
+			hasR015 = true
+		}
+	}
+	if !hasR015 {
+		t.Fatal("expected R015 to emit for floating connector power pin")
+	}
+}
