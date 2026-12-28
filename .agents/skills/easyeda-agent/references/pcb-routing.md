@@ -65,8 +65,10 @@
 - 封装内部的槽孔区、禁布区和填充官方接口不暴露（快照 `unsupported.footprintNonPadPrimitives`），
   求解结果不覆盖它们，写回后必须以原生 DRC 为准。`pcb dump --include-copper` 从封装源读出的圆形
   NPTH 孔记在 `footprintHoles`（如 TYPE-C-31-M-12 的两个 Ø0.6 mm 定位孔）；`pcb route solve/check`、
-  `pcb route batch` 与 `pcb check` 现已纳入这些圆形 NPTH 封装钻孔的全层 `Hole↔Track` 净距检查（`offline-verified`）。
-  未知或未验证变换的封装孔会阻断 `route solve/check`（`incomplete`）并在 `pcb check` 的 `limitations` 中显式列出，绝不当成无孔。
+  `pcb route batch` 与 `pcb check` 现已纳入这些圆形 NPTH 封装钻孔的全层净距检查（`offline-verified`）：
+  走线按 `Hole↔Track` 检查，过孔同时按 `Hole↔Via`（缺省回退 `Hole↔Track`）与 `Hole↔Hole`（钻孔壁距）检查，
+  且不跳过无网铜皮。未知或未验证变换的封装孔会阻断 `route solve/check`（`incomplete`），并在 `pcb check` 中
+  置 `incomplete:true` 与写入 `limitations`，绝不当成无孔。
 
 请求示例（mil、y-UP，端点使用唯一 `位号.焊盘号`）：
 

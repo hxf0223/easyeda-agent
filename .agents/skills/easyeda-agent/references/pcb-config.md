@@ -22,7 +22,7 @@ Windows EasyEDA Pro 4.1.60 原始回包与真实工程现场复验仍待补充�
 - `pcb.drc.rules` 会 best-effort 附加 `netRules`（来自 `eda.pcb_Drc.getNetRules()`）；旧宿主不支持或抛错时不阻断原 `rules` 返回，并把原因写入 `warnings`。
 - Go 规则解析（`parsePcbRules` / `pkg/pcbrouting/negotiated/board`）按 `isSetDefault == true` 动态定位 Track、Via Size、Safe Spacing 与 Other Spacing 的默认表，不再硬编码 `copperThickness1oz` / `viaSize`；无显式默认标记时才回退旧名称或首表。
 - `Spacing["Other Spacing"].hole2Hole` 按该条目自身声明的 `unit: mm|mil` 换算为 `holeToHoleMil`，缺或非法 `unit` 沿用 fail-closed 报错。
-- `netRules` 解析单网覆写与网络类 `sub` 继承（单网非 `"default"` 值优先，类规则兜底），生成 `netSizing` 供 `trackWidthForNet` / `viaSizeForNet` 使用。
+- `netRules` 解析单网覆写与网络类 `sub` 继承（单网非 `"default"` 值优先，类规则兜底），生成 `netSizing` 并已接入 `pcb check`（`width-under-spec` 优先以显式网络规则为准）、`pcb route solve/check`（最小线宽与过孔尺寸）、`pcb route-short`（逐网默认线宽与多层过孔尺寸）及 `pcb via-stitch` / `pcb via-fence`（默认过孔尺寸）（`offline-verified`）。
 
 ## 260919 考题参数化样例
 

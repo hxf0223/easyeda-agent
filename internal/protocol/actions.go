@@ -1494,7 +1494,7 @@ func AllActions() []ActionSpec {
 			Phase:       2,
 			NeedsWindow: true,
 			Description: "Read the active PCB's DRC rule configuration (clearances, track widths, via sizes, …) WITHOUT running a check — inspect what pcb.drc.check enforces, or feed real rule values into layout-lint / design-flow gates. Requires the PCB to be the active/foreground document.",
-			Outputs:     []string{"rules"},
+			Outputs:     []string{"rules", "netRules optional"},
 		},
 		{
 			Name: "pcb.drc.rules.set", Access: accessLayoutWrite,
@@ -1834,7 +1834,7 @@ func AllActions() []ActionSpec {
 			NeedsWindow: true,
 			Description: "Beautify already-routed copper tracks (走线美化): round sharp corners into arcs on the ACTIVE PCB — the routing-aesthetics post-process. Groups connected same-net/same-layer segments into polylines, fillets each interior corner (radius = max(width)*cornerRadiusRatio), then deletes the originals and creates the trimmed lines + arcs. Diff-pair/equal-length nets get concentric-arc protection (best-effort; falls back to straight if the diff-pair/equal-length API is absent on this build). Deleting+recreating tracks makes same-net pour bonding stale, so it runs a DRC binary-search repair (shrinks or straightens violating corners) then rebuilds copper pours. `dryRun` computes the plan WITHOUT mutating — safe to preview on any board. Copper layers only (TOP/BOTTOM/inner); never touches silkscreen/outline. Algorithm absorbed from Easy_EDA_PCB_Beautify (m-RNA, Apache-2.0). PCB must be the active/foreground tab. Save at a known-good checkpoint after.",
 			Inputs:      []string{"scope (all|selected, default all)", "net optional (single) OR nets optional ([]string — beautify only these nets)", "layer optional", "cornerRadiusRatio optional (default 3)", "forceArc optional (default false)", "mergeTransitionSegments optional (default false)", "protect optional (diff/equal-length, default true)", "drc optional (default true)", "drcRetryCount optional (default 4)", "rebuildPour optional (default true)", "dryRun optional (default false)"},
-			Outputs:     []string{"scope", "dryRun", "tracksConsidered", "paths", "cornersRounded", "linesCreated", "arcsCreated", "protectedGroups", "drcRounds", "pourRebuilt"},
+			Outputs:     []string{"scope", "dryRun", "tracksConsidered", "paths", "cornersRounded", "linesCreated", "arcsCreated", "protectedGroups", "drcRounds", "pourRebuilt", "commandGroupUsed optional", "commandGroupCommitted optional", "warnings optional"},
 			VerifyWith:  []string{"pcb.line.list", "pcb.drc.check", "pcb.snapshot"},
 		},
 		// ─── PCB region (禁止区域 / 规则区域 keep-out) ──────────────────────

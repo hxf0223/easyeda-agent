@@ -438,7 +438,7 @@ easyeda pcb drc --digest --out-full artifacts/drc-full.json --project <project>
 easyeda pcb check --digest --out-full artifacts/check-full.json --project <project>
 ```
 
-`--out-full` 将完整明细落盘供脚本消费；`--digest` 的 stdout 输出 `<5KB` 的脱敏摘要（规则分类计数、十六进制 ID 替换为 `<ID>`、`Hole to Hole` 按板级过孔网零额外 RPC 拆分为 `sameNet`/`crossNet`/`unknown`、以及缺失 `passed` 时的 `INCOMPLETE_RESULT` 标记），同时保持原 `--strict` 退出码语义。
+`--out-full` 将完整明细落盘供脚本消费；`--digest` 的 stdout 输出 `<5KB`（硬上限 `4800B`）的脱敏摘要（规则分类计数、十六进制 ID 与 UUID 替换为 `<ID>`、`Hole to Hole` 按 DRC 违例对象后缀中的网络标签零额外 RPC 拆分为 `sameNet`/`crossNet`/`unknown`，缺失网络标签的条目记入 `unknown`、以及缺失 `passed` 或非空 `error` 时的 `INCOMPLETE_RESULT` 标记），同时保持原 `--strict` 退出码语义。
 
 ## 连续 PCB 批次的活动文档复用（#286）
 

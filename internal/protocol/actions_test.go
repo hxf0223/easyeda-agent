@@ -244,4 +244,12 @@ func TestPcbRatlinesAndPourRebuildByLayerCatalog(t *testing.T) {
 	if !strings.Contains(strings.Join(pour.Inputs, " "), "layers") {
 		t.Fatalf("pcb.pour.rebuild missing layers input: %v", pour.Inputs)
 	}
+	drcRules, ok := byName["pcb.drc.rules"]
+	if !ok || !strings.Contains(strings.Join(drcRules.Outputs, " "), "netRules") {
+		t.Fatalf("pcb.drc.rules missing netRules output: %v", drcRules.Outputs)
+	}
+	beautify, ok := byName["pcb.beautify"]
+	if !ok || !strings.Contains(strings.Join(beautify.Outputs, " "), "commandGroupCommitted") || !strings.Contains(strings.Join(beautify.Outputs, " "), "warnings") {
+		t.Fatalf("pcb.beautify missing commandGroupCommitted/warnings outputs: %v", beautify.Outputs)
+	}
 }
