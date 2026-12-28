@@ -1722,6 +1722,10 @@ func findNetlessViaInPad(pads []pcbPadP, vias []pcbViaP) []pcbCheckFinding {
 // any net bound to a same-net pour or to an inner PLANE. Pass planes already run
 // through bindPlaneNets so their Nets are populated.
 func pouredNetSet(pours []pcbPourP, planes []pcbPlaneLayer) map[string]bool {
+	return pouredNetSetWithFills(pours, planes, nil)
+}
+
+func pouredNetSetWithFills(pours []pcbPourP, planes []pcbPlaneLayer, fills []pcbCopperArea) map[string]bool {
 	set := map[string]bool{}
 	for _, p := range pours {
 		if n := strings.TrimSpace(p.Net); n != "" {
@@ -1731,6 +1735,13 @@ func pouredNetSet(pours []pcbPourP, planes []pcbPlaneLayer) map[string]bool {
 	for _, pl := range planes {
 		for _, n := range pl.Nets {
 			set[n] = true
+		}
+	}
+	for _, f := range fills {
+		if netPathCopperLayer(f.Layer) && len(f.Contours) > 0 {
+			if n := strings.TrimSpace(f.Net); n != "" {
+				set[n] = true
+			}
 		}
 	}
 	return set
@@ -2253,6 +2264,21 @@ func gatherPcbCheckReportWithOptions(cfg *appConfig, window string, couplingW fl
 		}
 	}
 
+	// Static copper-layer FILL polygons bond tracks/vias/pads and carry power
+	// rails on multi-layer boards; unknown net/geometry entries are counted in
+	// limitations and never guessed.
+	copperFills, fillUnknownNet, fillUnknownGeom, ferr := fetchPcbCopperFills(cfg, window)
+	if ferr != nil {
+		fmt.Fprintf(stderr, "warning: static FILL connectivity check skipped (%v)\n", ferr)
+	} else {
+		if fillUnknownNet > 0 {
+			rep.Limitations = append(rep.Limitations, fmt.Sprintf("%d copper-layer static FILL(s) have empty netName — excluded from connectivity/power-area anchoring", fillUnknownNet))
+		}
+		if fillUnknownGeom > 0 {
+			rep.Limitations = append(rep.Limitations, fmt.Sprintf("%d copper-layer static FILL(s) have unreadable geometry — excluded from connectivity/power-area anchoring", fillUnknownGeom))
+		}
+	}
+
 	// Netless-pour + via-crosses-plane + floating-track-island + power-not-poured
 	// + width-under-spec are LIVE-only rules (they need the pour lists / the
 	// stackup / the live width ladder, which the pure copper core doesn't take).
@@ -2260,12 +2286,33 @@ func gatherPcbCheckReportWithOptions(cfg *appConfig, window string, couplingW fl
 	var prePours []pcbPourP
 	var prePlanes []pcbPlaneLayer
 	var preStackup pcbStackupInfo
+	var copperAreas []pcbCopperArea
+	copperAreas = append(copperAreas, copperFills...)
 	poursKnown := false
 	if pours, perr := fetchPcbPours(cfg, window); perr != nil {
 		fmt.Fprintf(stderr, "warning: pour/plane + power-distribution checks skipped (%v)\n", perr)
+		if len(copperAreas) > 0 {
+			var removed int
+			rep.Findings, removed = filterDanglingEndsAnchoredByCopper(rep.Findings, tracks, copperAreas)
+			rep.Summary.DanglingEnds -= removed
+		}
 	} else {
 		prePours = pours
 		poursKnown = true
+		// Only fetch materialized poured polygons when the board actually has
+		// pours (avoids unnecessary RPCs on empty boards and keeps minimal fixtures green).
+		if len(pours) > 0 {
+			if pouredAreas, paErr := fetchPcbMaterializedPoured(cfg, window); paErr != nil {
+				fmt.Fprintf(stderr, "warning: materialized poured connectivity check skipped (%v)\n", paErr)
+			} else {
+				copperAreas = append(copperAreas, pouredAreas...)
+			}
+		}
+		if len(copperAreas) > 0 {
+			var removed int
+			rep.Findings, removed = filterDanglingEndsAnchoredByCopper(rep.Findings, tracks, copperAreas)
+			rep.Summary.DanglingEnds -= removed
+		}
 		// Planes (bound to their nets) feed both via-crosses-plane and the
 		// poured-net set that power-not-poured / width-under-spec share.
 		stackup, lerr := fetchPcbStackupInfo(cfg, window)
@@ -2280,7 +2327,7 @@ func gatherPcbCheckReportWithOptions(cfg *appConfig, window string, couplingW fl
 		stackup.Planes = planes
 		prePlanes = planes
 		preStackup = stackup
-		pouredNets := pouredNetSet(pours, planes)
+		pouredNets := pouredNetSetWithFills(pours, planes, copperFills)
 
 		for _, f := range findNetlessPours(pours) {
 			rep.Findings = append(rep.Findings, f)
@@ -2295,7 +2342,7 @@ func gatherPcbCheckReportWithOptions(cfg *appConfig, window string, couplingW fl
 				// --strict, which gates on Summary.Warnings.
 			}
 		}
-		for _, f := range findFloatingTrackIslands(tracks, vias, pads, pours, arcs) {
+		for _, f := range findFloatingTrackIslandsWithAreas(tracks, vias, pads, pours, arcs, copperAreas) {
 			rep.Findings = append(rep.Findings, f)
 			rep.Summary.FloatingIslands++
 		}
@@ -2504,6 +2551,111 @@ func fetchPcbSlots(cfg *appConfig, window string) ([]pcbSlotP, error) {
 		}
 	}
 	return slots, nil
+}
+
+// fetchPcbCopperFills reads copper-layer static FILL polygons for connectivity
+// and power-area anchoring. Unknown net names or unreadable geometries are
+// counted and reported in limitations instead of guessing.
+func fetchPcbCopperFills(cfg *appConfig, window string) (areas []pcbCopperArea, unknownNetCount, unknownGeomCount int, err error) {
+	res, err := requestAction(cfg, "pcb.fill.list", window, nil)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	rawFills, ok := res.Result["fills"].([]any)
+	if !ok {
+		return nil, 0, 0, fmt.Errorf("pcb.fill.list returned no fills array")
+	}
+	for i, rf := range rawFills {
+		fm, ok := rf.(map[string]any)
+		if !ok {
+			unknownGeomCount++
+			continue
+		}
+		layerN, ok := asFloatOK(fm["layer"])
+		if !ok || layerN != math.Trunc(layerN) {
+			continue
+		}
+		layer := int(layerN)
+		if !netPathCopperLayer(layer) {
+			continue
+		}
+		net := strings.TrimSpace(asString(fm["net"]))
+		if net == "" {
+			unknownNetCount++
+			continue
+		}
+		if fm["geometryAvailable"] != true {
+			unknownGeomCount++
+			continue
+		}
+		contours, cerr := polygonSourceContours(fm["source"])
+		if cerr != nil || len(contours) == 0 {
+			unknownGeomCount++
+			continue
+		}
+		id := strings.TrimSpace(asString(fm["primitiveId"]))
+		if id == "" {
+			id = fmt.Sprintf("fill-%d", i)
+		}
+		areas = append(areas, pcbCopperArea{ID: id, Kind: "static fill", Net: net, Layer: layer, Contours: contours})
+	}
+	return areas, unknownNetCount, unknownGeomCount, nil
+}
+
+// fetchPcbMaterializedPoured reads materialized poured copper polygons (fill=true)
+// for endpoint and island anchoring; unfilled thermal-spoke strokes are skipped.
+func fetchPcbMaterializedPoured(cfg *appConfig, window string) ([]pcbCopperArea, error) {
+	res, err := requestAction(cfg, "pcb.poured.list", window, nil)
+	if err != nil {
+		return nil, err
+	}
+	rawPoured, ok := res.Result["poured"].([]any)
+	if !ok {
+		return nil, fmt.Errorf("pcb.poured.list returned no poured array")
+	}
+	var out []pcbCopperArea
+	for i, raw := range rawPoured {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		layerN, ok := asFloatOK(m["layer"])
+		if !ok || layerN != math.Trunc(layerN) || !netPathCopperLayer(int(layerN)) {
+			continue
+		}
+		net := strings.TrimSpace(asString(m["net"]))
+		if net == "" {
+			continue
+		}
+		fills, ok := m["fills"].([]any)
+		if !ok {
+			continue
+		}
+		pid := strings.TrimSpace(asString(m["primitiveId"]))
+		if pid == "" {
+			pid = fmt.Sprintf("poured-%d", i)
+		}
+		for j, rawFill := range fills {
+			fill, ok := rawFill.(map[string]any)
+			if !ok {
+				continue
+			}
+			filled, ok := fill["fill"].(bool)
+			if !ok || !filled {
+				continue
+			}
+			contours, cerr := polygonSourceContours(fill["source"])
+			if cerr != nil || len(contours) == 0 {
+				continue
+			}
+			fid := strings.TrimSpace(asString(fill["id"]))
+			if fid == "" {
+				fid = fmt.Sprintf("%s:%d", pid, j)
+			}
+			out = append(out, pcbCopperArea{ID: fid, Kind: "poured copper", Net: net, Layer: int(layerN), Contours: contours})
+		}
+	}
+	return out, nil
 }
 
 func fetchPcbSilk(cfg *appConfig, window string) ([]pcbSilkText, error) {

@@ -205,3 +205,81 @@ func TestDanglingEndArcAnchor(t *testing.T) {
 		t.Errorf("arc on another layer must not anchor: got %d, want 2", len(got))
 	}
 }
+
+func TestFindFloatingTrackIslands_POFVViaAndTrackBodyAndStaticFill(t *testing.T) {
+	// 1) POFV via-in-pad anchors inner-layer tracks (same net silent, foreign net flagged).
+	innerTracks := []pcbTrack{
+		{ID: "i1", Net: "3V3", Layer: 15, X1: 0, Y1: 0, X2: 50, Y2: 0, Width: 6},
+		{ID: "i2", Net: "3V3", Layer: 15, X1: 50, Y1: 0, X2: 100, Y2: 0, Width: 6},
+	}
+	pofvVia := []pcbViaP{{ID: "v1", Net: "3V3", X: 50, Y: 0, Dia: 12, Hole: 8}}
+	sameNetPad := []pcbPadP{netPathRectPad("p1", "U1", "1", "3V3", 1, 50, 0, 20, 20)}
+	if got := findFloatingTrackIslandsWithAreas(innerTracks, pofvVia, sameNetPad, nil, nil, nil); len(got) != 0 {
+		t.Fatalf("POFV same-net via-in-pad must anchor inner-layer island: %+v", got)
+	}
+	foreignPad := []pcbPadP{netPathRectPad("p2", "U1", "2", "GND", 1, 50, 0, 20, 20)}
+	if got := findFloatingTrackIslandsWithAreas(innerTracks, pofvVia, foreignPad, nil, nil, nil); len(got) != 1 {
+		t.Fatalf("foreign pad must not anchor inner-layer island: %+v", got)
+	}
+
+	// 2) Track body passing through a same-net pad anchors (foreign pad does not).
+	passTracks := []pcbTrack{
+		{ID: "t1", Net: "+5V", Layer: 1, X1: 0, Y1: 0, X2: 100, Y2: 0, Width: 6},
+		{ID: "t2", Net: "+5V", Layer: 1, X1: 100, Y1: 0, X2: 150, Y2: 0, Width: 6},
+	}
+	midPad := []pcbPadP{netPathRectPad("pm", "C1", "1", "+5V", 1, 50, 0, 16, 16)}
+	if got := findFloatingTrackIslandsWithAreas(passTracks, nil, midPad, nil, nil, nil); len(got) != 0 {
+		t.Fatalf("track body passing through same-net pad must anchor: %+v", got)
+	}
+	foreignMidPad := []pcbPadP{netPathRectPad("pmf", "C1", "2", "GND", 1, 50, 0, 16, 16)}
+	if got := findFloatingTrackIslandsWithAreas(passTracks, nil, foreignMidPad, nil, nil, nil); len(got) != 1 {
+		t.Fatalf("track body crossing foreign pad must not anchor: %+v", got)
+	}
+
+	// 3) Static FILL bridging a track group to a same-net pad anchors; dead FILL does not.
+	fillArea := pcbCopperArea{
+		ID:    "f1",
+		Kind:  "static fill",
+		Net:   "+5V",
+		Layer: 1,
+		Contours: [][][2]float64{
+			{{80, -20}, {160, -20}, {160, 20}, {80, 20}},
+		},
+	}
+	farPad := []pcbPadP{netPathRectPad("pf", "U2", "1", "+5V", 1, 140, 0, 20, 20)}
+	if got := findFloatingTrackIslandsWithAreas(passTracks, nil, farPad, nil, nil, []pcbCopperArea{fillArea}); len(got) != 0 {
+		t.Fatalf("static FILL bridging tracks to same-net pad must anchor: %+v", got)
+	}
+	if got := findFloatingTrackIslandsWithAreas(passTracks, nil, nil, nil, nil, []pcbCopperArea{fillArea}); len(got) != 1 {
+		t.Fatalf("dead static FILL with no pad must still report floating island: %+v", got)
+	}
+}
+
+func TestFilterDanglingEndsAnchoredByCopper(t *testing.T) {
+	tracks := []pcbTrack{
+		{ID: "t1", Net: "GND", Layer: 1, X1: 0, Y1: 0, X2: 50, Y2: 0, Width: 6},
+		{ID: "t2", Net: "GND", Layer: 1, X1: 100, Y1: 0, X2: 200, Y2: 0, Width: 6},
+		{ID: "t3", Net: "SIG", Layer: 1, X1: 0, Y1: 0, X2: 50, Y2: 0, Width: 6},
+	}
+	findings := []pcbCheckFinding{
+		{Type: "dangling-end", Level: "WARN", Net: "GND", Layer: 1, Primitives: []string{"t1"}, At: &pcbXY{50, 0}},
+		{Type: "dangling-end", Level: "WARN", Net: "GND", Layer: 1, Primitives: []string{"t2"}, At: &pcbXY{200, 0}},
+		{Type: "dangling-end", Level: "WARN", Net: "SIG", Layer: 1, Primitives: []string{"t3"}, At: &pcbXY{50, 0}},
+	}
+	area := pcbCopperArea{
+		ID:    "gnd-fill",
+		Kind:  "static fill",
+		Net:   "GND",
+		Layer: 1,
+		Contours: [][][2]float64{
+			{{20, -20}, {80, -20}, {80, 20}, {20, 20}},
+		},
+	}
+	got, removed := filterDanglingEndsAnchoredByCopper(findings, tracks, []pcbCopperArea{area})
+	if removed != 1 || len(got) != 2 {
+		t.Fatalf("removed=%d got=%+v, want only GND t1 removed", removed, got)
+	}
+	if got[0].Primitives[0] != "t2" || got[1].Primitives[0] != "t3" {
+		t.Fatalf("unexpected remaining dangling findings: %+v", got)
+	}
+}

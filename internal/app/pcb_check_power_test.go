@@ -136,6 +136,29 @@ func TestTrackIsStitchStub(t *testing.T) {
 	}
 }
 
+func TestPouredNetSetWithFills(t *testing.T) {
+	fills := []pcbCopperArea{
+		{ID: "f1", Net: "+5V", Layer: 15, Contours: [][][2]float64{{{0, 0}, {100, 0}, {100, 100}, {0, 100}}}},
+		{ID: "f2", Net: "", Layer: 15, Contours: [][][2]float64{{{0, 0}, {10, 0}, {10, 10}, {0, 10}}}},
+		{ID: "f3", Net: "VBAT", Layer: 12, Contours: [][][2]float64{{{0, 0}, {10, 0}, {10, 10}, {0, 10}}}}, // non-copper/multi slot layer
+	}
+	set := pouredNetSetWithFills(nil, nil, fills)
+	if !set["+5V"] {
+		t.Fatalf("named copper-layer static FILL must satisfy pouredNetSet: %+v", set)
+	}
+	if set[""] || set["VBAT"] {
+		t.Fatalf("empty-net or non-copper-layer fill leaked into pouredNetSet: %+v", set)
+	}
+	pads := []pcbPadP{
+		{Designator: "U1", Number: "1", Net: "+5V"}, {Designator: "C1", Number: "1", Net: "+5V"},
+		{Designator: "J1", Number: "1", Net: "VBAT"}, {Designator: "C2", Number: "1", Net: "VBAT"},
+	}
+	out := findPowerNotPoured(pads, set, 0)
+	if len(out) != 1 || out[0].Net != "VBAT" {
+		t.Fatalf("expected only VBAT power-not-poured, got %+v", out)
+	}
+}
+
 func keys(m map[string]bool) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

@@ -31,12 +31,111 @@ import (
 // member. Islands under a same-net pour are skipped (the pour bonds them);
 // single tracks are left to dangling-end (they'd double-report).
 func findFloatingTrackIslands(tracks []pcbTrack, vias []pcbViaP, pads []pcbPadP, pours []pcbPourP, arcs []pcbArc) []pcbCheckFinding {
-	n := len(tracks)
-	if n < 2 {
+	return findFloatingTrackIslandsWithAreas(tracks, vias, pads, pours, arcs, nil)
+}
+
+func closestPointOnSeg(px, py, ax, ay, bx, by float64) (float64, float64) {
+	dx, dy := bx-ax, by-ay
+	lenSq := dx*dx + dy*dy
+	if lenSq == 0 {
+		return ax, ay
+	}
+	t := ((px-ax)*dx + (py-ay)*dy) / lenSq
+	if t < 0 {
+		t = 0
+	} else if t > 1 {
+		t = 1
+	}
+	return ax + t*dx, ay + t*dy
+}
+
+func pcbPadAnchorsTrack(p pcbPadP, t pcbTrack) bool {
+	if !padLayerMatches(p.Layer, t.Layer) || t.Net == "" || p.Net != t.Net {
+		return false
+	}
+	contactRadius := pcbCoincEps
+	if t.Width > 0 {
+		contactRadius += t.Width / 2
+	}
+	if p.exactClearanceKnown() {
+		d, err := pcbExactPadSegmentGap(p, [2]float64{t.X1, t.Y1}, [2]float64{t.X2, t.Y2})
+		if err == nil {
+			return d <= contactRadius
+		}
+	}
+	qx, qy := closestPointOnSeg(p.X, p.Y, t.X1, t.Y1, t.X2, t.Y2)
+	return pcbPadAnchorsPoint(p, qx, qy, t.Layer, t.Net, contactRadius)
+}
+
+func pcbPadTouchesArea(p pcbPadP, area pcbCopperArea) bool {
+	areaNet := strings.TrimSpace(area.Net)
+	if areaNet == "" || p.Net != areaNet || !padLayerMatches(p.Layer, area.Layer) || len(area.Contours) == 0 {
+		return false
+	}
+	if copperAreaPointDistance(area, [2]float64{p.X, p.Y}) <= pcbCoincEps {
+		return true
+	}
+	if p.exactPolygon() {
+		padArea := pcbCopperArea{Contours: p.Contours}
+		for _, contour := range p.Contours {
+			for _, pt := range contour {
+				if copperAreaPointDistance(area, pt) <= pcbCoincEps {
+					return true
+				}
+			}
+		}
+		for _, contour := range area.Contours {
+			for i, a := range contour {
+				b := contour[(i+1)%len(contour)]
+				if copperAreaSegmentDistance(padArea, a, b) <= pcbCoincEps {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if p.ShapeOK {
+		for _, contour := range area.Contours {
+			for i, a := range contour {
+				b := contour[(i+1)%len(contour)]
+				if d, err := pcbExactPadSegmentGap(p, a, b); err == nil && d <= pcbCoincEps {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, contour := range area.Contours {
+		for i, a := range contour {
+			b := contour[(i+1)%len(contour)]
+			qx, qy := closestPointOnSeg(p.X, p.Y, a[0], a[1], b[0], b[1])
+			if pcbPadAnchorsPoint(p, qx, qy, area.Layer, areaNet, pcbCoincEps) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// findFloatingTrackIslandsWithAreas extends findFloatingTrackIslands with static
+// FILL and materialized POURED copper areas, full track-body-to-pad contact,
+// and POFV via-in-pad anchoring.
+func findFloatingTrackIslandsWithAreas(tracks []pcbTrack, vias []pcbViaP, pads []pcbPadP, pours []pcbPourP, arcs []pcbArc, copperAreas []pcbCopperArea) []pcbCheckFinding {
+	nt := len(tracks)
+	if nt < 2 {
 		return nil
 	}
 
-	parent := make([]int, n)
+	var areas []pcbCopperArea
+	for _, a := range copperAreas {
+		if netPathCopperLayer(a.Layer) && strings.TrimSpace(a.Net) != "" && len(a.Contours) > 0 {
+			areas = append(areas, a)
+		}
+	}
+	na := len(areas)
+	total := nt + na
+
+	parent := make([]int, total)
 	for i := range parent {
 		parent[i] = i
 	}
@@ -73,17 +172,35 @@ func findFloatingTrackIslands(tracks []pcbTrack, vias []pcbViaP, pads []pcbPadP,
 			segPtDist(v.X, v.Y, t.X1, t.Y1, t.X2, t.Y2) <= v.Dia/2
 	}
 
-	for i := range n {
-		for j := i + 1; j < n; j++ {
+	for i := range nt {
+		for j := i + 1; j < nt; j++ {
 			if touchesTrack(tracks[i], tracks[j]) {
 				union(i, j)
 			}
 		}
 	}
-	// Via bridges: all tracks touching the same via join one component — the via
-	// conducts across layers (pro-api-sdk#31), so this is both the geometric
-	// intent and the electrical reality.
-	for _, v := range vias {
+	// Track ↔ same-net same-layer copper area (static FILL / materialized POURED).
+	for i, t := range tracks {
+		net := strings.TrimSpace(t.Net)
+		if net == "" {
+			continue
+		}
+		tol := t.Width/2 + pcbCoincEps
+		aPt := [2]float64{t.X1, t.Y1}
+		bPt := [2]float64{t.X2, t.Y2}
+		for j, area := range areas {
+			if area.Layer != t.Layer || strings.TrimSpace(area.Net) != net {
+				continue
+			}
+			if copperAreaSegmentDistance(area, aPt, bPt) <= tol {
+				union(i, nt+j)
+			}
+		}
+	}
+	// Via bridges: all tracks and same-net copper areas touching the same via
+	// join one component — the via conducts across layers (pro-api-sdk#31).
+	viaNodes := make([]int, len(vias))
+	for vi, v := range vias {
 		first := -1
 		for i, t := range tracks {
 			if !touchesVia(t, v) {
@@ -95,11 +212,27 @@ func findFloatingTrackIslands(tracks []pcbTrack, vias []pcbViaP, pads []pcbPadP,
 				union(first, i)
 			}
 		}
+		vNet := strings.TrimSpace(v.Net)
+		if vNet != "" {
+			vr := v.Dia/2 + pcbCoincEps
+			vp := [2]float64{v.X, v.Y}
+			for j, area := range areas {
+				if strings.TrimSpace(area.Net) != vNet {
+					continue
+				}
+				if copperAreaPointDistance(area, vp) <= vr {
+					if first < 0 {
+						first = nt + j
+					} else {
+						union(first, nt+j)
+					}
+				}
+			}
+		}
+		viaNodes[vi] = first
 	}
 	// Arc bridges: beautify (走线美化) rounds a corner into track→arc→track, so the
-	// two tracks meeting an arc's endpoints are one electrical group. Without this
-	// every rounded corner fragments a net into free-floating segments that report
-	// as islands (DRC sees them connected). Same-layer only.
+	// two tracks meeting an arc's endpoints are one electrical group. Same-layer only.
 	touchesArcEnd := func(t pcbTrack, a pcbArc) bool {
 		if t.Layer != a.Layer {
 			return false
@@ -138,14 +271,27 @@ func findFloatingTrackIslands(tracks []pcbTrack, vias []pcbViaP, pads []pcbPadP,
 		pourNetLayer[net][p.Layer] = true
 	}
 
-	groups := map[int][]int{}
-	for i := range tracks {
+	groupTracks := map[int][]int{}
+	for i := range nt {
 		root := find(i)
-		groups[root] = append(groups[root], i)
+		groupTracks[root] = append(groupTracks[root], i)
+	}
+	groupAreas := map[int][]int{}
+	for j := range na {
+		root := find(nt + j)
+		groupAreas[root] = append(groupAreas[root], j)
+	}
+	groupVias := map[int][]int{}
+	for vi, node := range viaNodes {
+		if node < 0 {
+			continue
+		}
+		root := find(node)
+		groupVias[root] = append(groupVias[root], vi)
 	}
 
 	var out []pcbCheckFinding
-	for _, idxs := range groups {
+	for root, idxs := range groupTracks {
 		if len(idxs) < 2 {
 			continue // single floating track = dangling-end territory
 		}
@@ -166,8 +312,60 @@ func findFloatingTrackIslands(tracks []pcbTrack, vias []pcbViaP, pads []pcbPadP,
 					}
 				}
 			}
+			if !anchoredToPad {
+				for _, p := range pads {
+					if pcbPadAnchorsTrack(p, t) {
+						anchoredToPad = true
+						break
+					}
+				}
+			}
 			if t.Net != "" && pourNetLayer[t.Net][t.Layer] {
 				underPour = true
+			}
+		}
+		// POFV via-in-pad anchor: a through via belonging to this component that
+		// lands inside a same-net pad anchors the entire group.
+		if !anchoredToPad && !underPour {
+			for _, vi := range groupVias[root] {
+				v := vias[vi]
+				vNet := strings.TrimSpace(v.Net)
+				if vNet == "" {
+					continue
+				}
+				vr := v.Dia/2 + pcbCoincEps
+				for _, p := range pads {
+					if p.Net != vNet {
+						continue
+					}
+					if pcbPadAnchorsPoint(p, v.X, v.Y, p.Layer, vNet, vr) {
+						anchoredToPad = true
+						break
+					}
+				}
+				if anchoredToPad {
+					break
+				}
+			}
+		}
+		// Copper area anchor (static FILL / materialized POURED touching a pad
+		// or sitting under a same-net pour).
+		if !anchoredToPad && !underPour {
+			for _, aj := range groupAreas[root] {
+				area := areas[aj]
+				if area.Net != "" && pourNetLayer[area.Net][area.Layer] {
+					underPour = true
+					break
+				}
+				for _, p := range pads {
+					if pcbPadTouchesArea(p, area) {
+						anchoredToPad = true
+						break
+					}
+				}
+				if anchoredToPad {
+					break
+				}
 			}
 		}
 		if anchoredToPad || underPour {
@@ -190,4 +388,55 @@ func findFloatingTrackIslands(tracks []pcbTrack, vias []pcbViaP, pads []pcbPadP,
 		return out[i].Primitives[0] < out[j].Primitives[0]
 	})
 	return out
+}
+
+// filterDanglingEndsAnchoredByCopper drops dangling-end findings whose free
+// track endpoint actually lands inside/on a same-net same-layer copper area
+// (static FILL or materialized POURED).
+func filterDanglingEndsAnchoredByCopper(findings []pcbCheckFinding, tracks []pcbTrack, areas []pcbCopperArea) ([]pcbCheckFinding, int) {
+	if len(findings) == 0 || len(areas) == 0 {
+		return findings, 0
+	}
+	trackByID := make(map[string]pcbTrack, len(tracks))
+	for _, t := range tracks {
+		if t.ID != "" {
+			trackByID[t.ID] = t
+		}
+	}
+	var validAreas []pcbCopperArea
+	for _, a := range areas {
+		if netPathCopperLayer(a.Layer) && strings.TrimSpace(a.Net) != "" && len(a.Contours) > 0 {
+			validAreas = append(validAreas, a)
+		}
+	}
+	if len(validAreas) == 0 {
+		return findings, 0
+	}
+	out := make([]pcbCheckFinding, 0, len(findings))
+	removed := 0
+	for _, f := range findings {
+		if f.Type == "dangling-end" && f.At != nil && strings.TrimSpace(f.Net) != "" {
+			tol := pcbCoincEps
+			if len(f.Primitives) > 0 {
+				if t, ok := trackByID[f.Primitives[0]]; ok && t.Width > 0 {
+					tol += t.Width / 2
+				}
+			}
+			pt := [2]float64{f.At.X, f.At.Y}
+			fNet := strings.TrimSpace(f.Net)
+			anchored := false
+			for _, a := range validAreas {
+				if a.Layer == f.Layer && strings.TrimSpace(a.Net) == fNet && copperAreaPointDistance(a, pt) <= tol {
+					anchored = true
+					break
+				}
+			}
+			if anchored {
+				removed++
+				continue
+			}
+		}
+		out = append(out, f)
+	}
+	return out, removed
 }

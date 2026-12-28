@@ -239,3 +239,51 @@ func TestPcbCheckCopperNearEdgeUsesOutlineCenterline(t *testing.T) {
 		t.Fatalf("11 mil gap to the center line must be flagged under the 11.8 mil rule: summary=%+v findings=%+v", report.Summary, report.Findings)
 	}
 }
+
+func TestPcbCheckReportsUnknownStaticFillAndAnchorsKnownFill(t *testing.T) {
+	cfg := newClearanceCheckFixture(t, 20, func(results map[string]map[string]any) {
+		results["pcb.components.list"] = map[string]any{
+			"components": []any{
+				map[string]any{
+					"primitiveId": "u1", "designator": "U1", "name": "ic", "layer": 1, "x": 0, "y": 0, "rotation": 0,
+					"pads": []any{
+						map[string]any{"primitiveId": "p1", "padNumber": "1", "net": "+5V", "layer": 1, "x": 0, "y": 0, "shape": []any{"RECT", 20, 20, 0}, "rotation": 0, "width": 20, "height": 20},
+						map[string]any{"primitiveId": "p2", "padNumber": "2", "net": "+5V", "layer": 1, "x": 200, "y": 0, "shape": []any{"RECT", 20, 20, 0}, "rotation": 0, "width": 20, "height": 20},
+					},
+				},
+			},
+		}
+		results["pcb.line.list"] = map[string]any{
+			"lines": []any{
+				map[string]any{"primitiveId": "t1", "net": "+5V", "layer": 1, "startX": 0, "startY": 0, "endX": 60, "endY": 0, "lineWidth": 6},
+			},
+			"arcs": []any{}, "arcsAvailable": true,
+		}
+		results["pcb.fill.list"] = map[string]any{
+			"fills": []any{
+				map[string]any{
+					"primitiveId": "f1", "net": "+5V", "layer": 1, "geometryAvailable": true,
+					"source": []any{40.0, -20.0, "L", 220.0, -20.0, 220.0, 20.0, 40.0, 20.0},
+				},
+				map[string]any{
+					"primitiveId": "f-unknown", "net": "", "layer": 1, "geometryAvailable": true,
+					"source": []any{300.0, 0.0, "L", 320.0, 0.0, 320.0, 20.0, 300.0, 20.0},
+				},
+			},
+		}
+	})
+	var stdout, stderr bytes.Buffer
+	if err := runPcbCheck(cfg, "w1", 3, nil, false, true, &stdout, &stderr); err != nil {
+		t.Fatalf("check: %v stderr=%s", err, stderr.String())
+	}
+	var report pcbCheckReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if report.Summary.DanglingEnds != 0 || report.Summary.PowerNotPoured != 0 {
+		t.Fatalf("known static FILL should clear dangling-end and power-not-poured: summary=%+v findings=%+v", report.Summary, report.Findings)
+	}
+	if !strings.Contains(strings.Join(report.Limitations, "\n"), "empty netName") {
+		t.Fatalf("unknown-net static FILL must be noted in limitations: %v", report.Limitations)
+	}
+}
