@@ -12,12 +12,12 @@ easyeda <domain> <action> [flags]
 
 | 顶级子命令 | 职责 |
 |---|---|
-| `easyeda sch` | 原理图操作（connectivity / net-audit / review(planned) / plan / apply / place / wire / drc / save / export …） |
+| `easyeda sch` | 原理图操作（connectivity / net-audit / review / plan / apply / place / wire / drc / save / export …） |
 | `easyeda pcb` | PCB 操作（layout / line / via / import / align …） |
 | `easyeda pcb layout eval` | 离线求解案例统一评价：同一输入/预算下输出 solve 状态、独立 `pcbsolve.Check` 结果、不调用生产 `Solve` 的 witness 判定、质量向量和代价；不连接 EDA，不替代现场验收 |
 | `easyeda pcb config` | 当前 PCB 配置：get / clearance / track / via / bind；局部参数修改、单位换算、dry-run 和真实回读 |
 | `easyeda selection` | 只读读取用户在当前原理图/PCB 画布上的选区（`selection.get`）；选区只用于定位，写入命令仍须显式传 id |
-| `easyeda bom` | BOM 导出、补全与一致性核对（`check` 为 `planned`） |
+| `easyeda bom` | BOM 导出、补全与一致性核对（`check` 为 `offline-verified`） |
 | `easyeda lib` | 器件库搜索、符号/封装/Device 资产创建与选型；`cbb search/get` 只读检索原生复用块身份与变体，`cbb export-source` 导出原生归档 |
 | `easyeda daemon` | 守护进程管理（start / stop / restart / health；restart 与 start 同为前台阻塞） |
 | `easyeda daemon serve-isolated --port <端口> --state-dir <新绝对目录>` | 临时验收服务；不替换既有实例，不写共享 PID/审计，不自动保存或同步 Skill；端口占用直接失败 |
@@ -177,9 +177,9 @@ PCB 保持在 `pcb` 域。CLI → daemon → connector 是唯一运行链路，�
 
 CLI 目录只描述本二进制能力，不证明运行 daemon/连接器同版本、不代表普通人工门禁已批准，也不替代现场动作与保存重载证据。
 
-## 原理图语义审查与 BOM 核对接口（planned）
+## 原理图语义审查与 BOM 核对接口（offline-verified）
 
-与现有 `easyeda sch net-audit` 并列分工，当前状态为 `planned`（全部子命令只读；在线采集严格复用或最小扩展 typed actions，禁止 `debug.exec_js` 或桌面 CLI 兜底）：
+与现有 `easyeda sch net-audit` 并列分工，当前状态为 `offline-verified`（全部离线自动测试与合成夹具冒烟通过；在线采集待现场 Web EDA 复验后升级为 `live-verified`。全部子命令只读；在线采集严格复用或最小扩展 typed actions，禁止 `debug.exec_js` 或桌面 CLI 兜底）：
 
 - **`easyeda sch review`**：原理图语义设计审查子命令族，含 `run` / `collect` / `lint` / `packets` / `ai-done` / `merge` / `capture` / `report`。
   - 主要参数：`--source live|file`、`--netlist <design.enet>`、`--from <connectivity.json>`、`--bom <bom>`、`--drc <drc.json>`、`--mode quick|standard|strict`、`--no-ai`、`--resume`、`--scope <expr>`、`--focus <expr>`、`--lang zh|en`、`--map-pages`、`--no-screenshots`、`--self-contained`、`--full`、`--max-p0 N`、`--max-p1 N`、`--strict-exit`、`--fail-partial`、`--digest`、`--ignore-rules <list>`、`--ignore-file <json>`。

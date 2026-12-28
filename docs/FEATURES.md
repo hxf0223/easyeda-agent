@@ -56,6 +56,7 @@
   path、fresh pad geometry、实际长度/转折、capture PID 与 polygon/holes/ARC。LED/MCU/LDO 的 260919 样例已离线复算，
   晶振策略已自动测试、尚待本轮现场保存重载后升级为 live-verified。
 - PCB Layout 复核图：`pcb snapshot/stage-snapshot --fit-mode board` 用公开板框适配加视口 PNG，记录实际 fit API、降级和 `objectLevelExport:false`；右键菜单的对象级 PNG/SVG 导出尚无公开 `eda.*`，未接入内部 message bus。[能力边界](pcb-image-export.md)。
+- **原理图语义设计审查与 BOM 核对（`offline-verified`）**：纯 Go 包 `pkg/schreview` + `easyeda sch review`（`run`/`collect`/`lint`/`packets`/`ai-done`/`merge`/`capture`/`report`）+ `easyeda bom check`。内置 55 条电路语义规则、可解释器件/网络/引脚分类器（含立创中文库描述与飞控通用拓扑修正）、降级 Connectivity IR 能力守卫、AI 分包证据强校验合并、防错框 SVG 裁剪、全自动转义单文件离线 HTML 交互报告、`--digest` `<5KB` 脱敏摘要与 `--ignore-rules`/`--ignore-file`。在线 typed 采集（`netlistType: "JLCEDA"`、`componentType: "part"` + `includePinNets: false`、`scope: "page"` 导图、`defer` 恢复原页）与连接器 V4.1.99 `sch_Drc.check` `primitives[]`/`pinType` 已通过离线单测与构建，待现场 Web EDA 实测后升级为 `live-verified`。
 - 样例驱动：Agent 选择相近样例，理解理由并替换参数，执行后根据实际回读修正。260919 AT32F415 考试资料已整理为 69 个器件、233 个端子、13 处明确 NC、46 个网络、15 个功能区和 36 个技术点；代表性原理图、机械、LDO 与模块 Layout 已有 `live-verified` 证据，其余项目继续保留 `source-only` / `offline-verified` 边界，不能外推成整板完成。
 - typed actions 的精确清单始终以 `make actions` 为准，不单独维护数量。
 - 真实回归输入、事实检查和运行步骤见 [`e2e-automation-acceptance.md`](e2e-automation-acceptance.md)。

@@ -124,6 +124,8 @@ func newSchReviewCmd(cfg *appConfig, window *string, stdout, stderr io.Writer) *
 		newSchReviewPacketsCmd(stdout, stderr),
 		newSchReviewAIDoneCmd(stdout, stderr),
 		newSchReviewMergeCmd(stdout, stderr),
+		newSchReviewCaptureCmd(stdout, stderr),
+		newSchReviewReportCmd(stdout, stderr),
 		newSchReviewRunCmd(cfg, window, stdout, stderr),
 	)
 	return root
@@ -308,6 +310,130 @@ func newSchReviewMergeCmd(stdout, stderr io.Writer) *cobra.Command {
 	return c
 }
 
+func newSchReviewCaptureCmd(stdout, stderr io.Writer) *cobra.Command {
+	var outDir string
+	var maxShots int
+	c := &cobra.Command{
+		Use:   "capture",
+		Short: "Crop per-finding local SVGs with strict UID/designator and viewBox verification",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(outDir) == "" {
+				fmt.Fprintf(stderr, "error: --out is required\n")
+				return exitCodeError{code: schExitInput}
+			}
+			model, err := readModelJSON(filepath.Join(outDir, "model.json"))
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: schReviewErrExitCode(err)}
+			}
+			merged, err := readMergeJSON(filepath.Join(outDir, "findings.final.json"))
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: schReviewErrExitCode(err)}
+			}
+			updated, sum := schreview.CaptureScreenshots(model, merged.Findings, schreview.CaptureOptions{
+				OutDir:         outDir,
+				MaxScreenshots: maxShots,
+			})
+			merged.Findings = updated
+			merged.Coverage.ScreenshotsOK = sum.Generated
+			merged.Coverage.ScreenshotsFailed = sum.Failed
+			if err := writeReviewJSON(filepath.Join(outDir, "findings.final.json"), merged); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: schExitGeneral}
+			}
+			fmt.Fprintf(stdout, "screenshots: generated=%d failed=%d skipped=%d\n", sum.Generated, sum.Failed, sum.Skipped)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&outDir, "out", "", "review output directory containing model.json and findings.final.json")
+	c.Flags().IntVar(&maxShots, "max-screenshots", 40, "max P2/P3 screenshots to crop (P0/P1 exempt)")
+	return c
+}
+
+func newSchReviewReportCmd(stdout, stderr io.Writer) *cobra.Command {
+	var outDir, lang, modelName string
+	var selfContained bool
+	var tokensIn, tokensOut int
+	c := &cobra.Command{
+		Use:   "report",
+		Short: "Render offline single-file HTML interactive report and report.json",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(outDir) == "" {
+				fmt.Fprintf(stderr, "error: --out is required\n")
+				return exitCodeError{code: schExitInput}
+			}
+			model, err := readModelJSON(filepath.Join(outDir, "model.json"))
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: schReviewErrExitCode(err)}
+			}
+			merged, err := readMergeJSON(filepath.Join(outDir, "findings.final.json"))
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: schReviewErrExitCode(err)}
+			}
+			var shots schreview.CaptureSummary
+			if data, rErr := os.ReadFile(filepath.Join(outDir, "screenshots", "index.json")); rErr == nil {
+				_ = json.Unmarshal(data, &shots)
+			}
+			htmlPath, _, err := schreview.RenderReport(model, merged, shots, schreview.ReportOptions{
+				OutDir:        outDir,
+				Lang:          lang,
+				SelfContained: selfContained,
+				ModelName:     modelName,
+				TokensIn:      tokensIn,
+				TokensOut:     tokensOut,
+			})
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return exitCodeError{code: schExitGeneral}
+			}
+			fmt.Fprintf(stdout, "report written: %s\n", htmlPath)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&outDir, "out", "", "review output directory")
+	c.Flags().StringVar(&lang, "lang", "zh", "report language: zh|en")
+	c.Flags().BoolVar(&selfContained, "self-contained", false, "inline SVG screenshots as base64 data URIs")
+	c.Flags().StringVar(&modelName, "model", "", "model identifier recorded in report header")
+	c.Flags().IntVar(&tokensIn, "tokens-in", 0, "input token count")
+	c.Flags().IntVar(&tokensOut, "tokens-out", 0, "output token count")
+	return c
+}
+
+func readModelJSON(path string) (*schreview.Model, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %s", schreview.ErrInputMissing, path)
+		}
+		return nil, fmt.Errorf("%w: %v", schreview.ErrParseFailed, err)
+	}
+	var m schreview.Model
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, fmt.Errorf("%w: parse %s: %v", schreview.ErrParseFailed, path, err)
+	}
+	return &m, nil
+}
+
+func readMergeJSON(path string) (schreview.MergeResult, error) {
+	var m schreview.MergeResult
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return m, fmt.Errorf("%w: %s", schreview.ErrInputMissing, path)
+		}
+		return m, fmt.Errorf("%w: %v", schreview.ErrParseFailed, err)
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return m, fmt.Errorf("%w: parse %s: %v", schreview.ErrParseFailed, path, err)
+	}
+	return m, nil
+}
+
 func loadOrRunLint(model *schreview.Model, f *schReviewFlags) (schreview.LintResult, int, error) {
 	if f.outDir != "" {
 		lintPath := filepath.Join(f.outDir, "findings.lint.json")
@@ -478,8 +604,28 @@ func newSchReviewRunCmd(cfg *appConfig, window *string, stdout, stderr io.Writer
 				FailPartial: f.failPartial,
 			})
 			if outDir != "" {
+				var shots schreview.CaptureSummary
+				if !f.noScreenshots {
+					merged.Findings, shots = schreview.CaptureScreenshots(model, merged.Findings, schreview.CaptureOptions{
+						OutDir:         outDir,
+						MaxScreenshots: f.maxScreenshots,
+					})
+					merged.Coverage.ScreenshotsOK = shots.Generated
+					merged.Coverage.ScreenshotsFailed = shots.Failed
+				}
 				if err := writeReviewJSON(filepath.Join(outDir, "findings.final.json"), merged); err != nil {
 					fmt.Fprintf(stderr, "error: %v\n", err)
+					return exitCodeError{code: schExitGeneral}
+				}
+				if _, _, rErr := schreview.RenderReport(model, merged, shots, schreview.ReportOptions{
+					OutDir:        outDir,
+					Lang:          f.lang,
+					SelfContained: f.selfContained,
+					ModelName:     f.model,
+					TokensIn:      f.tokensIn,
+					TokensOut:     f.tokensOut,
+				}); rErr != nil {
+					fmt.Fprintf(stderr, "error: render report failed: %v\n", rErr)
 					return exitCodeError{code: schExitGeneral}
 				}
 			}
