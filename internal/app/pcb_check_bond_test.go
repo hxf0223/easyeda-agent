@@ -283,3 +283,46 @@ func TestFilterDanglingEndsAnchoredByCopper(t *testing.T) {
 		t.Fatalf("unexpected remaining dangling findings: %+v", got)
 	}
 }
+
+func TestFindFloatingTrackIslands_BoundInnerPlaneAnchorsVia(t *testing.T) {
+	tracks := []pcbTrack{
+		{ID: "t1", Net: "GND", Layer: 1, X1: 0, Y1: 0, X2: 40, Y2: 0, Width: 6},
+		{ID: "t2", Net: "GND", Layer: 1, X1: 40, Y1: 0, X2: 80, Y2: 0, Width: 6},
+	}
+	vias := []pcbViaP{{ID: "v1", Net: "GND", X: 40, Y: 0, Dia: 12, Hole: 8}}
+	bound := []pcbPlaneLayer{{Layer: 16, Name: "GND_PLANE", Nets: []string{"GND"}}}
+	blind := []pcbPlaneLayer{{Layer: 16, Name: "PLANE_UNBOUND"}}
+
+	if got := findFloatingTrackIslandsWithPlanes(tracks, vias, nil, nil, bound, nil, nil); len(got) != 0 {
+		t.Fatalf("via touching bound inner PLANE must anchor island: %+v", got)
+	}
+	if got := findFloatingTrackIslandsWithPlanes(tracks, vias, nil, nil, blind, nil, nil); len(got) != 1 {
+		t.Fatalf("blind/unbound inner PLANE must NOT anchor island: %+v", got)
+	}
+}
+
+func TestCopperAreaBondEvenOddHandlesSameWindingHole(t *testing.T) {
+	// Outer square [0,100]x[0,100] CCW + inner hole [30,70]x[30,70] ALSO CCW.
+	sameWinding := pcbCopperArea{
+		ID:    "fill-with-hole",
+		Kind:  "static fill",
+		Net:   "GND",
+		Layer: 1,
+		Contours: [][][2]float64{
+			{{0, 0}, {100, 0}, {100, 100}, {0, 100}},
+			{{30, 30}, {70, 30}, {70, 70}, {30, 70}},
+		},
+	}
+	if d := copperAreaBondPointDistance(sameWinding, [2]float64{50, 50}); d <= 0 {
+		t.Fatalf("point inside same-winding hole must be outside copper, got dist=%.3f", d)
+	}
+	if d := copperAreaBondPointDistance(sameWinding, [2]float64{15, 15}); d != 0 {
+		t.Fatalf("point in solid ring must be inside copper, got dist=%.3f", d)
+	}
+	tracks := []pcbTrack{{ID: "t-hole", Net: "GND", Layer: 1, X1: 45, Y1: 50, X2: 55, Y2: 50, Width: 4}}
+	findings := []pcbCheckFinding{{Type: "dangling-end", Level: "WARN", Net: "GND", Layer: 1, Primitives: []string{"t-hole"}, At: &pcbXY{50, 50}}}
+	got, removed := filterDanglingEndsAnchoredByCopper(findings, tracks, []pcbCopperArea{sameWinding})
+	if removed != 0 || len(got) != 1 {
+		t.Fatalf("dangling end inside same-winding hole must NOT be cleared: removed=%d got=%+v", removed, got)
+	}
+}

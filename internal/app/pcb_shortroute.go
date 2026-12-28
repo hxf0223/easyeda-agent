@@ -67,15 +67,20 @@ type rtOptions struct {
 	// widthFor consults it (signal / power-branch / power-trunk / high-current / gnd)
 	// instead of the two-bucket signalWidth/powerWidth split.
 	netClassWidths map[string]float64
-	skipPower      bool    // skip power+ground nets (isGlobalNet) — they belong in a pour, not thin tracks
-	corner         string  // corner style: "90" (L), "45" (chamfer), "round" (chord fillet)
-	roundRadius    float64 // max fillet radius for corner=="round" (mil)
-	avoid          bool    // obstacle-aware L-orientation selection (#23)
-	clearance      float64 // safe-spacing clearance (mil) — a track must stay this far from other-net pads
-	multilayer     bool    // route the hops a single-layer L can't clear (too long / cross-layer) with a via detour on the alternate copper layer instead of deferring to the maze tier
-	stub           float64 // via setback from each pad on a multilayer hop (mil) — keeps vias OFF pads
-	viaDia         float64 // multilayer-hop via outer diameter (mil)
-	viaHole        float64 // multilayer-hop via hole/drill diameter (mil)
+	// netSizing holds per-net DRC Track rule overrides (mil); consulted before
+	// netClassWidths unless --width or the role's explicit CLI override flag is set.
+	netSizing    map[string]pcbNetSizing
+	signalForced bool
+	powerForced  bool
+	skipPower    bool    // skip power+ground nets (isGlobalNet) — they belong in a pour, not thin tracks
+	corner       string  // corner style: "90" (L), "45" (chamfer), "round" (chord fillet)
+	roundRadius  float64 // max fillet radius for corner=="round" (mil)
+	avoid        bool    // obstacle-aware L-orientation selection (#23)
+	clearance    float64 // safe-spacing clearance (mil) — a track must stay this far from other-net pads
+	multilayer   bool    // route the hops a single-layer L can't clear (too long / cross-layer) with a via detour on the alternate copper layer instead of deferring to the maze tier
+	stub         float64 // via setback from each pad on a multilayer hop (mil) — keeps vias OFF pads
+	viaDia       float64 // multilayer-hop via outer diameter (mil)
+	viaHole      float64 // multilayer-hop via hole/drill diameter (mil)
 
 	// Pre-existing board copper the plan must stay clear of (routing on a board
 	// that already carries tracks/vias — without these the planner only avoids
@@ -115,8 +120,19 @@ func (o rtOptions) widthFor(net string) float64 {
 	if o.width > 0 {
 		return o.width
 	}
+	role := netRole(net)
+	forced := (role == roleSignal && o.signalForced) || (role != roleSignal && o.powerForced)
+	if !forced && len(o.netSizing) > 0 {
+		if s, ok := o.netSizing[strings.TrimSpace(net)]; ok && s.TrackWidthMil > 0 {
+			w := s.TrackWidthMil
+			if o.minWidth > 0 && w < o.minWidth {
+				w = o.minWidth
+			}
+			return w
+		}
+	}
 	if o.netClassWidths != nil {
-		if w, ok := o.netClassWidths[netRole(net)]; ok && w > 0 {
+		if w, ok := o.netClassWidths[role]; ok && w > 0 {
 			return w
 		}
 	}

@@ -159,6 +159,28 @@ func TestPouredNetSetWithFills(t *testing.T) {
 	}
 }
 
+func TestFindWidthUnderSpecWithNetSizing(t *testing.T) {
+	tracks := []pcbTrack{
+		// Signal net with explicit net rule min width 12 mil, routed at 6 mil -> must fire.
+		{ID: "t-sig", Net: "HS_CLK", Layer: 1, X1: 0, Y1: 0, X2: 100, Y2: 0, Width: 6},
+		// Power net whose net rule overrides the heuristic 15.75 mil trunk ladder down to 8 mil -> silent at 9 mil.
+		{ID: "t-pwr", Net: "+5V", Layer: 1, X1: 0, Y1: 50, X2: 100, Y2: 50, Width: 9},
+		// Unlisted signal net remains exempt.
+		{ID: "t-free", Net: "GPIO1", Layer: 1, X1: 0, Y1: 100, X2: 100, Y2: 100, Width: 5},
+	}
+	netSizing := map[string]pcbNetSizing{
+		"HS_CLK": {TrackWidthMinMil: 12, TrackWidthMil: 15},
+		"+5V":    {TrackWidthMinMil: 8, TrackWidthMil: 10},
+	}
+	out := findWidthUnderSpecWithNetSizing(tracks, nil, nil, netClassWidthTable(defaultPcbRules()), netSizing)
+	if len(out) != 1 || out[0].Net != "HS_CLK" {
+		t.Fatalf("expected only HS_CLK width-under-spec via netSizing, got %+v", out)
+	}
+	if out[0].Evidence["specSource"] != "net-rule" {
+		t.Fatalf("expected specSource=net-rule, got %+v", out[0].Evidence)
+	}
+}
+
 func keys(m map[string]bool) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

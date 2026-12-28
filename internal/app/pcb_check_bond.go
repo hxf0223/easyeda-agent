@@ -67,19 +67,68 @@ func pcbPadAnchorsTrack(p pcbPadP, t pcbTrack) bool {
 	return pcbPadAnchorsPoint(p, qx, qy, t.Layer, t.Net, contactRadius)
 }
 
+// copperAreaContainsPointEvenOdd uses the even-odd ray-casting rule so holes
+// wound in the same direction as the outer ring are still recognized as voids
+// (unlike non-zero winding, which treats a same-winding hole as w=±2 inside).
+func copperAreaContainsPointEvenOdd(contours [][][2]float64, pt [2]float64) bool {
+	inside := false
+	px, py := pt[0], pt[1]
+	for _, c := range contours {
+		n := len(c)
+		for i := 0; i < n; i++ {
+			a, b := c[i], c[(i+1)%n]
+			if (a[1] > py) != (b[1] > py) {
+				xCross := a[0] + (py-a[1])*(b[0]-a[0])/(b[1]-a[1])
+				if px < xCross {
+					inside = !inside
+				}
+			}
+		}
+	}
+	return inside
+}
+
+func copperAreaBondPointDistance(area pcbCopperArea, point [2]float64) float64 {
+	if copperAreaContainsPointEvenOdd(area.Contours, point) {
+		return 0
+	}
+	best := math.Inf(1)
+	for _, contour := range area.Contours {
+		for i, a := range contour {
+			b := contour[(i+1)%len(contour)]
+			best = math.Min(best, segPtDist(point[0], point[1], a[0], a[1], b[0], b[1]))
+		}
+	}
+	return best
+}
+
+func copperAreaBondSegmentDistance(area pcbCopperArea, a, b [2]float64) float64 {
+	if copperAreaContainsPointEvenOdd(area.Contours, a) || copperAreaContainsPointEvenOdd(area.Contours, b) {
+		return 0
+	}
+	best := math.Inf(1)
+	for _, contour := range area.Contours {
+		for i, p := range contour {
+			q := contour[(i+1)%len(contour)]
+			best = math.Min(best, segSegDist(a[0], a[1], b[0], b[1], p[0], p[1], q[0], q[1]))
+		}
+	}
+	return best
+}
+
 func pcbPadTouchesArea(p pcbPadP, area pcbCopperArea) bool {
 	areaNet := strings.TrimSpace(area.Net)
 	if areaNet == "" || p.Net != areaNet || !padLayerMatches(p.Layer, area.Layer) || len(area.Contours) == 0 {
 		return false
 	}
-	if copperAreaPointDistance(area, [2]float64{p.X, p.Y}) <= pcbCoincEps {
+	if copperAreaBondPointDistance(area, [2]float64{p.X, p.Y}) <= pcbCoincEps {
 		return true
 	}
 	if p.exactPolygon() {
 		padArea := pcbCopperArea{Contours: p.Contours}
 		for _, contour := range p.Contours {
 			for _, pt := range contour {
-				if copperAreaPointDistance(area, pt) <= pcbCoincEps {
+				if copperAreaBondPointDistance(area, pt) <= pcbCoincEps {
 					return true
 				}
 			}
@@ -87,7 +136,7 @@ func pcbPadTouchesArea(p pcbPadP, area pcbCopperArea) bool {
 		for _, contour := range area.Contours {
 			for i, a := range contour {
 				b := contour[(i+1)%len(contour)]
-				if copperAreaSegmentDistance(padArea, a, b) <= pcbCoincEps {
+				if copperAreaBondSegmentDistance(padArea, a, b) <= pcbCoincEps {
 					return true
 				}
 			}
@@ -121,6 +170,12 @@ func pcbPadTouchesArea(p pcbPadP, area pcbCopperArea) bool {
 // FILL and materialized POURED copper areas, full track-body-to-pad contact,
 // and POFV via-in-pad anchoring.
 func findFloatingTrackIslandsWithAreas(tracks []pcbTrack, vias []pcbViaP, pads []pcbPadP, pours []pcbPourP, arcs []pcbArc, copperAreas []pcbCopperArea) []pcbCheckFinding {
+	return findFloatingTrackIslandsWithPlanes(tracks, vias, pads, pours, nil, arcs, copperAreas)
+}
+
+// findFloatingTrackIslandsWithPlanes additionally treats groups connected to a
+// bound inner PLANE layer (directly or through a same-net via) as anchored.
+func findFloatingTrackIslandsWithPlanes(tracks []pcbTrack, vias []pcbViaP, pads []pcbPadP, pours []pcbPourP, planes []pcbPlaneLayer, arcs []pcbArc, copperAreas []pcbCopperArea) []pcbCheckFinding {
 	nt := len(tracks)
 	if nt < 2 {
 		return nil
@@ -192,7 +247,7 @@ func findFloatingTrackIslandsWithAreas(tracks []pcbTrack, vias []pcbViaP, pads [
 			if area.Layer != t.Layer || strings.TrimSpace(area.Net) != net {
 				continue
 			}
-			if copperAreaSegmentDistance(area, aPt, bPt) <= tol {
+			if copperAreaBondSegmentDistance(area, aPt, bPt) <= tol {
 				union(i, nt+j)
 			}
 		}
@@ -220,7 +275,7 @@ func findFloatingTrackIslandsWithAreas(tracks []pcbTrack, vias []pcbViaP, pads [
 				if strings.TrimSpace(area.Net) != vNet {
 					continue
 				}
-				if copperAreaPointDistance(area, vp) <= vr {
+				if copperAreaBondPointDistance(area, vp) <= vr {
 					if first < 0 {
 						first = nt + j
 					} else {
@@ -269,6 +324,23 @@ func findFloatingTrackIslandsWithAreas(tracks []pcbTrack, vias []pcbViaP, pads [
 			pourNetLayer[net] = map[int]bool{}
 		}
 		pourNetLayer[net][p.Layer] = true
+	}
+
+	// bound inner PLANE nets (only explicitly bound nets — blind planes stay unknown).
+	planeNets := map[string]bool{}
+	planeNetLayer := map[string]map[int]bool{}
+	for _, pl := range planes {
+		for _, n := range pl.Nets {
+			net := strings.TrimSpace(n)
+			if net == "" {
+				continue
+			}
+			planeNets[net] = true
+			if planeNetLayer[net] == nil {
+				planeNetLayer[net] = map[int]bool{}
+			}
+			planeNetLayer[net][pl.Layer] = true
+		}
 	}
 
 	groupTracks := map[int][]int{}
@@ -320,8 +392,17 @@ func findFloatingTrackIslandsWithAreas(tracks []pcbTrack, vias []pcbViaP, pads [
 					}
 				}
 			}
-			if t.Net != "" && pourNetLayer[t.Net][t.Layer] {
+			if t.Net != "" && (pourNetLayer[t.Net][t.Layer] || planeNetLayer[t.Net][t.Layer]) {
 				underPour = true
+			}
+		}
+		// Inner PLANE anchor via a same-net through via belonging to this group.
+		if !anchoredToPad && !underPour && len(planeNets) > 0 {
+			for _, vi := range groupVias[root] {
+				if vNet := strings.TrimSpace(vias[vi].Net); vNet != "" && planeNets[vNet] {
+					underPour = true
+					break
+				}
 			}
 		}
 		// POFV via-in-pad anchor: a through via belonging to this component that
@@ -426,7 +507,7 @@ func filterDanglingEndsAnchoredByCopper(findings []pcbCheckFinding, tracks []pcb
 			fNet := strings.TrimSpace(f.Net)
 			anchored := false
 			for _, a := range validAreas {
-				if a.Layer == f.Layer && strings.TrimSpace(a.Net) == fNet && copperAreaPointDistance(a, pt) <= tol {
+				if a.Layer == f.Layer && strings.TrimSpace(a.Net) == fNet && copperAreaBondPointDistance(a, pt) <= tol {
 					anchored = true
 					break
 				}

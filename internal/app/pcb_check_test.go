@@ -833,3 +833,51 @@ func TestFindFootprintHoleViolations(t *testing.T) {
 		t.Fatalf("expected limitation for unmeasured rule, got %+v %v", out, limits)
 	}
 }
+
+func TestFindFootprintHoleViolationsWithRulesAndNetless(t *testing.T) {
+	plated := false
+	hole := boardFootprintHole{
+		Designator: "J1",
+		SourceID:   "e55",
+		Status:     "available",
+		HoleGeometry: &pcbHoleGeometry{
+			Status: "available", Kind: "ROUND", DiameterMil: 24, CenterX: 0, CenterY: 0, Plated: &plated,
+		},
+	}
+	// Netless track at 20 mil: gap = 20 - 12 - 3 = 5 mil < 6.9 mil.
+	netlessTrack := pcbTrack{ID: "t-nl", Net: "", Layer: 1, X1: 20, Y1: -40, X2: 20, Y2: 40, Width: 6}
+	// Netless via at 25 mil: gapToWall = 25 - 12 = 13 mil; copper gap = 13 - 6 = 7 mil (>= 6.9 Track rule, < 8.0 Hole↔Via);
+	// drill-to-drill gap = 13 - 4 = 9 mil (< 11.8 Hole↔Hole).
+	netlessVia := pcbViaP{ID: "v-nl", Net: "", X: 25, Y: 0, Dia: 12, Hole: 8}
+
+	out, _ := findFootprintHoleViolationsWithRules([]pcbTrack{netlessTrack}, []pcbViaP{netlessVia}, []boardFootprintHole{hole}, 6.9, 8.0, 11.8)
+	if len(out) != 3 {
+		t.Fatalf("expected 1 track + 1 hole-to-via + 1 hole-to-hole finding, got %+v", out)
+	}
+	var joined strings.Builder
+	for _, f := range out {
+		joined.WriteString(f.Message)
+		joined.WriteByte('\n')
+	}
+	for _, want := range []string{"netless", "hole-to-via", "hole-to-hole"} {
+		if !strings.Contains(joined.String(), want) {
+			t.Fatalf("missing %q in findings:\n%s", want, joined.String())
+		}
+	}
+}
+
+func TestFindClearanceViolationsWithSpacingUsesPadKind(t *testing.T) {
+	smd := pcbPadP{ID: "ps", Designator: "R1", Number: "1", Net: "B", Layer: 1, X: 0, Y: 0, W: 10, H: 10}
+	th := pcbPadP{ID: "pt", Designator: "J1", Number: "1", Net: "B", Layer: pcbLayerMulti, X: 100, Y: 0, W: 10, H: 10}
+	// Both tracks have exact 6.0 mil edge gap to their adjacent pad (center 14 - 5 - 3 = 6).
+	tSMD := pcbTrack{ID: "t1", Net: "A", Layer: 1, X1: 14, Y1: -30, X2: 14, Y2: 30, Width: 6}
+	tTH := pcbTrack{ID: "t2", Net: "A", Layer: 1, X1: 114, Y1: -30, X2: 114, Y2: 30, Width: 6}
+	spacing := map[string]float64{
+		"Track↔SMD Pad": 5.0,
+		"Track↔TH Pad":  8.0,
+	}
+	out := findClearanceViolationsWithSpacing([]pcbTrack{tSMD, tTH}, []pcbPadP{smd, th}, nil, nil, 8.0, 4.5, spacing)
+	if len(out) != 1 || out[0].Designator != "J1" {
+		t.Fatalf("SMD pad (6 >= 5) must stay clear while TH pad (6 < 8) flags: %+v", out)
+	}
+}

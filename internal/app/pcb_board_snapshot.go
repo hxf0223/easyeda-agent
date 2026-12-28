@@ -666,6 +666,28 @@ func (b *boardRules) toPcbRules() pcbRules {
 	}
 }
 
+func (b *boardRules) trackWidthMinForNet(net string) float64 {
+	if b == nil {
+		return defaultPcbRules().trackWidthMinMil
+	}
+	return b.toPcbRules().trackWidthMinForNet(net)
+}
+
+func (b *boardRules) trackWidthForNet(net string) float64 {
+	if b == nil {
+		return defaultPcbRules().trackWidthMil
+	}
+	return b.toPcbRules().trackWidthForNet(net)
+}
+
+func (b *boardRules) viaSizeForNet(net string) (diameterMil, drillMil float64) {
+	if b == nil {
+		d := defaultPcbRules()
+		return d.viaDiameterMil, d.viaDrillMil
+	}
+	return b.toPcbRules().viaSizeForNet(net)
+}
+
 // ---------------------------------------------------------------------------
 // 派生视图 —— 投影给既有纯核，避免把 overlap/short/ratsnest 再实现一遍
 // ---------------------------------------------------------------------------

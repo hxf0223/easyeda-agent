@@ -2915,17 +2915,18 @@ Use --dry-run to preview that same geometry check without placing any vias.`,
 					if snapshot.Rules == nil {
 						return fmt.Errorf("--avoid-copper requires measured via rules")
 					}
+					defDia, defHole := snapshot.Rules.viaSizeForNet(net)
 					if vHole == 0 {
-						if !containsString(snapshot.Rules.Measured, pcbRuleFieldViaDrill) {
+						if !containsString(snapshot.Rules.Measured, pcbRuleFieldViaDrill) && defHole == snapshot.Rules.ViaDrillMil {
 							return fmt.Errorf("--avoid-copper requires a measured default drill or --hole")
 						}
-						vHole = snapshot.Rules.ViaDrillMil
+						vHole = defHole
 					}
 					if vDia == 0 {
-						if !containsString(snapshot.Rules.Measured, pcbRuleFieldViaDiameter) {
+						if !containsString(snapshot.Rules.Measured, pcbRuleFieldViaDiameter) && defDia == snapshot.Rules.ViaDiameterMil {
 							return fmt.Errorf("--avoid-copper requires a measured default outer diameter or --diameter")
 						}
-						vDia = snapshot.Rules.ViaDiameterMil
+						vDia = defDia
 					}
 					pts, err = filterViaStitchSites(snapshot, net, pts, pitch, vHole, vDia)
 					if err != nil {
@@ -2949,11 +2950,12 @@ Use --dry-run to preview that same geometry check without placing any vias.`,
 					if err != nil {
 						return err
 					}
+					defDia, defHole := rules.viaSizeForNet(net)
 					if vHole == 0 {
-						vHole = rules.viaDrillMil
+						vHole = defHole
 					}
 					if vDia == 0 {
-						vDia = rules.viaDiameterMil
+						vDia = defDia
 					}
 				}
 				placed, failed := 0, 0
@@ -3042,12 +3044,13 @@ read back the vias and run pcb pour-rebuild plus the official DRC.`,
 				if ruleErr != nil {
 					return ruleErr
 				}
+				vfDia, vfHole := vfRules.viaSizeForNet(net)
 				vHole, vDia := hole, diameter
 				if vHole == 0 {
-					vHole = vfRules.viaDrillMil
+					vHole = vfHole
 				}
 				if vDia == 0 {
-					vDia = vfRules.viaDiameterMil
+					vDia = vfDia
 				}
 				if !allFinite(vHole, vDia) || vHole <= 0 || vDia <= vHole {
 					return fmt.Errorf("via dimensions must be finite and diameter (%.3fmil) must exceed hole (%.3fmil)", vDia, vHole)
@@ -3926,6 +3929,7 @@ emits a chord-approximated fillet (native arcs do not commit on this build).
 				// signal / power-branch / power-trunk / high-current each get a spec
 				// width instead of one flat power bucket.
 				opt.netClassWidths = netClassWidthTable(rules)
+				opt.netSizing = rules.netSizing
 				if maxLen > 0 {
 					opt.maxLen = maxLen
 				}
@@ -3933,11 +3937,13 @@ emits a chord-approximated fillet (native arcs do not commit on this build).
 				if signalWidth > 0 {
 					opt.signalWidth = signalWidth
 					opt.netClassWidths[roleSignal] = signalWidth
+					opt.signalForced = true
 				}
 				if powerWidth > 0 {
 					// --width-power forces ONE width across every power role (legacy
 					// single-power-width behavior), overriding the ladder steps.
 					opt.powerWidth = powerWidth
+					opt.powerForced = true
 					for _, role := range []string{rolePowerBranch, rolePowerTrunk, roleHighCurrent, roleGnd} {
 						opt.netClassWidths[role] = powerWidth
 					}
@@ -3984,7 +3990,14 @@ emits a chord-approximated fillet (native arcs do not commit on this build).
 						drawn++
 					}
 					for _, v := range vias {
-						payload := map[string]any{"x": v.X, "y": v.Y, "net": v.Net, "holeDiameter": opt.viaHole, "diameter": opt.viaDia}
+						viaDia, viaHole := rules.viaSizeForNet(v.Net)
+						if viaDia <= 0 {
+							viaDia = opt.viaDia
+						}
+						if viaHole <= 0 {
+							viaHole = opt.viaHole
+						}
+						payload := map[string]any{"x": v.X, "y": v.Y, "net": v.Net, "holeDiameter": viaHole, "diameter": viaDia}
 						if _, err := requestAction(cfg, "pcb.via.create", window, payload); err != nil {
 							failures = append(failures, map[string]any{"net": v.Net, "via": true, "error": err.Error()})
 							continue

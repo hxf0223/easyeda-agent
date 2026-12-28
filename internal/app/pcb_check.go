@@ -915,8 +915,26 @@ func findTrackOverPad(tracks []pcbTrack, pads []pcbPadP) []pcbCheckFinding {
 // drown the report: `pcb check` lists the first pcbCheckClearanceListCap and
 // counts the rest. This function itself returns every violation.
 func findClearanceViolations(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, slots []pcbSlotP, clearance, trackTrackClearance float64) []pcbCheckFinding {
+	return findClearanceViolationsWithSpacing(tracks, pads, vias, slots, clearance, trackTrackClearance, nil)
+}
+
+func findClearanceViolationsWithSpacing(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, slots []pcbSlotP, clearance, trackTrackClearance float64, spacing map[string]float64) []pcbCheckFinding {
 	if trackTrackClearance <= 0 {
 		trackTrackClearance = clearance // compatibility for callers without a pair-specific rule
+	}
+	pairClr := func(a, b string, fallback float64) float64 {
+		if spacing != nil {
+			if v, ok := spacing[a+"↔"+b]; ok && v > 0 {
+				return v
+			}
+		}
+		return fallback
+	}
+	padKind := func(p pcbPadP) string {
+		if p.Layer == pcbLayerMulti {
+			return "TH Pad"
+		}
+		return "SMD Pad"
 	}
 	var out []pcbCheckFinding
 	add := func(f pcbCheckFinding) { out = append(out, f) }
@@ -939,11 +957,11 @@ func findClearanceViolations(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, 
 			if centerD <= pcbOverPadEps {
 				continue // over-pad short is track-over-pad's
 			}
-			// Copper to copper, as native DRC measures it ("SMD Pad to Track"):
-			// pad edge to the track's edge, not its centerline (#310). route-short's
-			// hopFeasible gates on the same measure.
+			// Copper to copper, as native DRC measures it ("SMD Pad to Track" /
+			// "TH Pad to Track"): pad edge to the track's edge, not its centerline (#310).
+			req := pairClr("Track", padKind(p), clearance)
 			edgeD := pcbCheckPadGap(p, [2]float64{t.X1, t.Y1}, [2]float64{t.X2, t.Y2}, centerD) - t.Width/2
-			if edgeD+pcbRuleEps >= clearance {
+			if edgeD+pcbRuleEps >= req {
 				continue
 			}
 			ref := p.Designator
@@ -954,7 +972,7 @@ func findClearanceViolations(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, 
 				Type: "clearance", Level: "ERROR", Net: t.Net, Layer: t.Layer,
 				Designator: p.Designator, Primitives: []string{t.ID},
 				At:      &pcbXY{round2(p.X), round2(p.Y)},
-				Message: fmt.Sprintf("track (net %s) runs %smil from pad %s (net %s) — under the %smil spacing rule", t.Net, fmtMil(math.Max(edgeD, 0)), ref, p.Net, fmtMil(clearance)) + docRule("1.1", "最小间距"),
+				Message: fmt.Sprintf("track (net %s) runs %smil from pad %s (net %s) — under the %smil spacing rule", t.Net, fmtMil(math.Max(edgeD, 0)), ref, p.Net, fmtMil(req)) + docRule("1.1", "最小间距"),
 			})
 		}
 		for _, v := range vias {
@@ -964,19 +982,15 @@ func findClearanceViolations(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, 
 			if isEnd(v.X, v.Y, t.X1, t.Y1, t.X2, t.Y2) {
 				continue
 			}
-			// EDGE distance (copper-to-copper): center distance minus the via's
-			// outer radius AND the track's half-width. Printing the CENTER
-			// distance made the message self-contradictory ("runs 16.9mil …
-			// under the 6mil rule" — #43 regression); the gap a human/agent
-			// must widen is the edge gap.
+			req := pairClr("Track", "Via", clearance)
 			edgeD := segPtDist(v.X, v.Y, t.X1, t.Y1, t.X2, t.Y2) - v.Dia/2 - t.Width/2
-			if edgeD+pcbRuleEps >= clearance {
+			if edgeD+pcbRuleEps >= req {
 				continue
 			}
 			add(pcbCheckFinding{
 				Type: "clearance", Level: "ERROR", Net: t.Net, Layer: t.Layer,
 				Primitives: []string{t.ID, v.ID}, At: &pcbXY{round2(v.X), round2(v.Y)},
-				Message: fmt.Sprintf("track (net %s) runs %smil from via (net %s) — under the %smil spacing rule", t.Net, fmtMil(math.Max(edgeD, 0)), v.Net, fmtMil(clearance)) + docRule("1.1", "最小间距"),
+				Message: fmt.Sprintf("track (net %s) runs %smil from via (net %s) — under the %smil spacing rule", t.Net, fmtMil(math.Max(edgeD, 0)), v.Net, fmtMil(req)) + docRule("1.1", "最小间距"),
 			})
 		}
 	}
@@ -1018,9 +1032,10 @@ func findClearanceViolations(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, 
 			if p.Net == v.Net || strings.TrimSpace(p.Net) == "" {
 				continue
 			}
+			req := pairClr("Via", padKind(p), clearance)
 			c := [2]float64{v.X, v.Y}
 			d := pcbCheckPadGap(p, c, c, math.Hypot(v.X-p.X, v.Y-p.Y)) - v.Dia/2
-			if d+pcbRuleEps < clearance {
+			if d+pcbRuleEps < req {
 				ref := p.Designator
 				if p.Number != "" {
 					ref += "." + p.Number
@@ -1029,7 +1044,7 @@ func findClearanceViolations(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, 
 					Type: "clearance", Level: "ERROR", Nets: uniqStr([]string{v.Net, p.Net}),
 					Designator: p.Designator, Primitives: []string{v.ID},
 					At:      &pcbXY{round2(v.X), round2(v.Y)},
-					Message: fmt.Sprintf("via (net %s) sits ~%smil from pad %s (net %s) — under the %smil spacing rule", v.Net, fmtMil(math.Max(d, 0)), ref, p.Net, fmtMil(clearance)) + docRule("1.1", "最小间距"),
+					Message: fmt.Sprintf("via (net %s) sits ~%smil from pad %s (net %s) — under the %smil spacing rule", v.Net, fmtMil(math.Max(d, 0)), ref, p.Net, fmtMil(req)) + docRule("1.1", "最小间距"),
 				})
 			}
 		}
@@ -1040,11 +1055,12 @@ func findClearanceViolations(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, 
 			if a.Net == b.Net {
 				continue
 			}
-			if d := math.Hypot(a.X-b.X, a.Y-b.Y) - a.Dia/2 - b.Dia/2; d+pcbRuleEps < clearance {
+			req := pairClr("Via", "Via", clearance)
+			if d := math.Hypot(a.X-b.X, a.Y-b.Y) - a.Dia/2 - b.Dia/2; d+pcbRuleEps < req {
 				add(pcbCheckFinding{
 					Type: "clearance", Level: "ERROR", Nets: uniqStr([]string{a.Net, b.Net}),
 					Primitives: []string{a.ID, b.ID}, At: &pcbXY{round2(a.X), round2(a.Y)},
-					Message: fmt.Sprintf("vias (net %s / %s) sit ~%smil apart — under the %smil spacing rule", a.Net, b.Net, fmtMil(math.Max(d, 0)), fmtMil(clearance)) + docRule("1.1", "最小间距"),
+					Message: fmt.Sprintf("vias (net %s / %s) sit ~%smil apart — under the %smil spacing rule", a.Net, b.Net, fmtMil(math.Max(d, 0)), fmtMil(req)) + docRule("1.1", "最小间距"),
 				})
 			}
 		}
@@ -1143,12 +1159,28 @@ func findHoleToTrackViolations(tracks []pcbTrack, pads []pcbPadP, holeToTrack fl
 // findFootprintHoleViolations checks tracks (every layer) and vias against
 // circular non-plated drills drawn inside footprints (Multi/Hole-layer fills
 // from pcb.footprint.holes). Because these fills have no net and are non-plated,
-// they clash with every non-empty net on every layer.
+// they clash with every track/via (including netless copper) on every layer.
 func findFootprintHoleViolations(tracks []pcbTrack, vias []pcbViaP, holes []boardFootprintHole, holeToTrack float64) ([]pcbCheckFinding, []string) {
+	return findFootprintHoleViolationsWithRules(tracks, vias, holes, holeToTrack, 0, 0)
+}
+
+func findFootprintHoleViolationsWithRules(tracks []pcbTrack, vias []pcbViaP, holes []boardFootprintHole, holeToTrack, holeToVia, holeToHole float64) ([]pcbCheckFinding, []string) {
 	var out []pcbCheckFinding
 	var limits []string
 	unknown := 0
 	hasAvailable := false
+	viaClr := holeToVia
+	viaRuleName := "hole-to-via"
+	if viaClr <= 0 {
+		viaClr = holeToTrack
+		viaRuleName = "hole-to-track"
+	}
+	netLabel := func(net string) string {
+		if n := strings.TrimSpace(net); n != "" {
+			return "net " + n
+		}
+		return "netless"
+	}
 	for _, fh := range holes {
 		if fh.Status != "available" || fh.HoleGeometry == nil || fh.HoleGeometry.Status != "available" {
 			unknown++
@@ -1160,42 +1192,47 @@ func findFootprintHoleViolations(tracks []pcbTrack, vias []pcbViaP, holes []boar
 			continue
 		}
 		hasAvailable = true
-		if holeToTrack <= 0 {
-			continue
-		}
 		ref := fh.Designator
 		if fh.SourceID != "" {
 			ref += ":" + fh.SourceID
 		}
-		for _, t := range tracks {
-			if strings.TrimSpace(t.Net) == "" {
-				continue
+		if holeToTrack > 0 {
+			for _, t := range tracks {
+				d := g.segmentGap([2]float64{t.X1, t.Y1}, [2]float64{t.X2, t.Y2}) - t.Width/2
+				if d+pcbRuleEps >= holeToTrack {
+					continue
+				}
+				out = append(out, pcbCheckFinding{
+					Type: "clearance", Level: "ERROR", Net: t.Net, Layer: t.Layer,
+					Designator: fh.Designator, Primitives: []string{t.ID},
+					At:      &pcbXY{round2(g.CenterX), round2(g.CenterY)},
+					Message: fmt.Sprintf("track (%s) runs %smil from footprint NPTH drill %s — under the %smil hole-to-track rule", netLabel(t.Net), fmtMil(math.Max(d, 0)), ref, fmtMil(holeToTrack)) + docRule("1.1", "最小间距"),
+				})
 			}
-			d := g.segmentGap([2]float64{t.X1, t.Y1}, [2]float64{t.X2, t.Y2}) - t.Width/2
-			if d+pcbRuleEps >= holeToTrack {
-				continue
-			}
-			out = append(out, pcbCheckFinding{
-				Type: "clearance", Level: "ERROR", Net: t.Net, Layer: t.Layer,
-				Designator: fh.Designator, Primitives: []string{t.ID},
-				At:      &pcbXY{round2(g.CenterX), round2(g.CenterY)},
-				Message: fmt.Sprintf("track (net %s) runs %smil from footprint NPTH drill %s — under the %smil hole-to-track rule", t.Net, fmtMil(math.Max(d, 0)), ref, fmtMil(holeToTrack)) + docRule("1.1", "最小间距"),
-			})
 		}
 		for _, v := range vias {
-			if strings.TrimSpace(v.Net) == "" {
-				continue
+			vp := [2]float64{v.X, v.Y}
+			gapToWall := g.segmentGap(vp, vp)
+			if viaClr > 0 {
+				if d := gapToWall - v.Dia/2; d+pcbRuleEps < viaClr {
+					out = append(out, pcbCheckFinding{
+						Type: "clearance", Level: "ERROR", Net: v.Net,
+						Designator: fh.Designator, Primitives: []string{v.ID},
+						At:      &pcbXY{round2(g.CenterX), round2(g.CenterY)},
+						Message: fmt.Sprintf("via (%s) sits %smil from footprint NPTH drill %s — under the %smil %s rule", netLabel(v.Net), fmtMil(math.Max(d, 0)), ref, fmtMil(viaClr), viaRuleName) + docRule("1.1", "最小间距"),
+					})
+				}
 			}
-			d := g.segmentGap([2]float64{v.X, v.Y}, [2]float64{v.X, v.Y}) - v.Dia/2
-			if d+pcbRuleEps >= holeToTrack {
-				continue
+			if holeToHole > 0 && v.Hole > 0 {
+				if d := gapToWall - v.Hole/2; d+pcbRuleEps < holeToHole {
+					out = append(out, pcbCheckFinding{
+						Type: "clearance", Level: "ERROR", Net: v.Net,
+						Designator: fh.Designator, Primitives: []string{v.ID},
+						At:      &pcbXY{round2(g.CenterX), round2(g.CenterY)},
+						Message: fmt.Sprintf("via (%s) drill sits %smil from footprint NPTH drill %s — under the %smil hole-to-hole rule", netLabel(v.Net), fmtMil(math.Max(d, 0)), ref, fmtMil(holeToHole)) + docRule("1.1", "最小间距"),
+					})
+				}
 			}
-			out = append(out, pcbCheckFinding{
-				Type: "clearance", Level: "ERROR", Net: v.Net,
-				Designator: fh.Designator, Primitives: []string{v.ID},
-				At:      &pcbXY{round2(g.CenterX), round2(g.CenterY)},
-				Message: fmt.Sprintf("via (net %s) sits %smil from footprint NPTH drill %s — under the %smil hole-to-track rule", v.Net, fmtMil(math.Max(d, 0)), ref, fmtMil(holeToTrack)) + docRule("1.1", "最小间距"),
-			})
 		}
 	}
 	if unknown > 0 {
@@ -1823,7 +1860,11 @@ func pouredNetSetWithFills(pours []pcbPourP, planes []pcbPlaneLayer, fills []pcb
 // via-stitch escape stubs. Signal nets are NOT checked (their spec is the live
 // default and fine-pitch narrowing is legitimate). `widths` is netClassWidthTable.
 func findWidthUnderSpec(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, widths map[string]float64) []pcbCheckFinding {
-	if len(widths) == 0 {
+	return findWidthUnderSpecWithNetSizing(tracks, pads, vias, widths, nil)
+}
+
+func findWidthUnderSpecWithNetSizing(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, widths map[string]float64, netSizing map[string]pcbNetSizing) []pcbCheckFinding {
+	if len(widths) == 0 && len(netSizing) == 0 {
 		return nil
 	}
 	obPads := make([]obPad, 0, len(pads))
@@ -1831,22 +1872,38 @@ func findWidthUnderSpec(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, width
 		obPads = append(obPads, obPad{net: strings.TrimSpace(p.Net), x: p.X, y: p.Y, layer: p.Layer, half: math.Max(p.W, p.H) / 2})
 	}
 	type offender struct {
-		count    int
-		thinnest float64
-		spec     float64
-		at       pcbXY
-		prim     string
+		count      int
+		thinnest   float64
+		spec       float64
+		specSource string
+		at         pcbXY
+		prim       string
 	}
 	byNet := map[string]*offender{}
 	var order []string
 	for _, t := range tracks {
 		net := strings.TrimSpace(t.Net)
 		role := netRole(net)
-		if role == roleSignal { // signals exempt (spec == live default; fine-pitch legit)
-			continue
+		var spec float64
+		specSource := "net-class"
+		if s, ok := netSizing[net]; ok && (s.TrackWidthMinMil > 0 || s.TrackWidthMil > 0) {
+			if s.TrackWidthMinMil > 0 {
+				spec = s.TrackWidthMinMil
+			} else {
+				spec = s.TrackWidthMil
+			}
+			specSource = "net-rule"
+		} else {
+			if role == roleSignal { // signals exempt (spec == live default; fine-pitch legit)
+				continue
+			}
+			var ok bool
+			spec, ok = widths[role]
+			if !ok {
+				continue
+			}
 		}
-		spec, ok := widths[role]
-		if !ok || spec <= 0 || t.Width >= spec-pcbWidthTolMil {
+		if spec <= 0 || t.Width >= spec-pcbWidthTolMil {
 			continue
 		}
 		// Legitimately-narrow exemptions.
@@ -1858,7 +1915,7 @@ func findWidthUnderSpec(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, width
 		}
 		o := byNet[net]
 		if o == nil {
-			o = &offender{thinnest: math.Inf(1), spec: spec}
+			o = &offender{thinnest: math.Inf(1), spec: spec, specSource: specSource}
 			byNet[net] = o
 			order = append(order, net)
 		}
@@ -1873,17 +1930,22 @@ func findWidthUnderSpec(tracks []pcbTrack, pads []pcbPadP, vias []pcbViaP, width
 	var out []pcbCheckFinding
 	for _, n := range order {
 		o := byNet[n]
+		label := netRole(n) + " spec"
+		if o.specSource == "net-rule" {
+			label = "net rule"
+		}
 		f := pcbCheckFinding{
 			Type: "width-under-spec", Level: "WARN", Category: "power-noise", Net: n,
 			Widths: []float64{round2(o.thinnest), round2(o.spec)},
 			At:     &pcbXY{o.at.X, o.at.Y},
 			Source: "geometry", Confidence: "high",
-			Message: fmt.Sprintf("power net %s: %d track(s) below the %s spec width %.3g mil (thinnest %.3g mil) — widen for current capacity (route-short sizes by role; pour it instead, or --width-power to override)",
-				n, o.count, netRole(n), o.spec, o.thinnest) + docRule("1.2", "推荐线宽"),
+			Message: fmt.Sprintf("net %s: %d track(s) below the %s width %.3g mil (thinnest %.3g mil) — widen for current capacity (route-short sizes by role; pour it instead, or --width-power to override)",
+				n, o.count, label, o.spec, o.thinnest) + docRule("1.2", "推荐线宽"),
 			Suggestion: fmt.Sprintf("把 %s 细于 %.1fmil 的 %d 段走线加宽到 %.1fmil 或改为铺铜供电（需按实际电流复核）；修改后重跑 pcb check 与 pcb drc", n, o.spec, o.count, o.spec),
 			Evidence: map[string]any{
 				"thinnestWidthMil": o.thinnest,
 				"specWidthMil":     o.spec,
+				"specSource":       o.specSource,
 				"offendingTracks":  o.count,
 				"role":             netRole(n),
 			},
@@ -2226,7 +2288,7 @@ func gatherPcbCheckReportWithOptions(cfg *appConfig, window string, couplingW fl
 		fmt.Fprintf(stderr, "warning: clearance check runs without slot/cutout data (%v)\n", serr)
 		slots = nil
 	}
-	addClearanceFindings(&rep, findClearanceViolations(tracks, pads, vias, slots, clearance, rules.clearanceTrackTrackMil))
+	addClearanceFindings(&rep, findClearanceViolationsWithSpacing(tracks, pads, vias, slots, clearance, rules.clearanceTrackTrackMil, rules.spacingMil))
 	holeFindings, holeLimits := findHoleToTrackViolations(tracks, pads, rules.holeToTrackMil)
 	for _, f := range holeFindings {
 		rep.Findings = append(rep.Findings, f)
@@ -2234,16 +2296,23 @@ func gatherPcbCheckReportWithOptions(cfg *appConfig, window string, couplingW fl
 	}
 	rep.Limitations = append(rep.Limitations, holeLimits...)
 	// Footprint-drawn NPTH drills (e.g. USB-C locating pegs). Best-effort for
-	// older connectors lacking pcb.footprint.holes; unreadable entries stay in
-	// limitations and are never treated as clear.
+	// older connectors lacking pcb.footprint.holes; when the action succeeds
+	// but reports unreadable/unknown drills, mark the audit incomplete.
 	if fpHoles, fpProblems, fpErr := fetchPcbFootprintHoles(cfg, window, comps); fpErr != nil {
 		fmt.Fprintf(stderr, "warning: footprint drill Hole↔Track check skipped (%v)\n", fpErr)
 		rep.Limitations = append(rep.Limitations, "footprint drill Hole↔Track check unavailable: "+fpErr.Error())
 	} else {
 		if len(fpProblems) > 0 {
+			rep.Incomplete = true
 			rep.Limitations = append(rep.Limitations, "footprint drills incomplete: "+joinCapped(fpProblems, 8))
 		}
-		fpFindings, fpLimits := findFootprintHoleViolations(tracks, vias, fpHoles, rules.holeToTrackMil)
+		for _, fh := range fpHoles {
+			if fh.Status != "available" || fh.HoleGeometry == nil || fh.HoleGeometry.Status != "available" {
+				rep.Incomplete = true
+				break
+			}
+		}
+		fpFindings, fpLimits := findFootprintHoleViolationsWithRules(tracks, vias, fpHoles, rules.holeToTrackMil, rules.spacingMil["Hole↔Via"], rules.holeToHoleMil)
 		for _, f := range fpFindings {
 			rep.Findings = append(rep.Findings, f)
 			rep.Summary.Clearance++
@@ -2399,6 +2468,7 @@ func gatherPcbCheckReportWithOptions(cfg *appConfig, window string, couplingW fl
 		if len(pours) > 0 {
 			if pouredAreas, paErr := fetchPcbMaterializedPoured(cfg, window); paErr != nil {
 				fmt.Fprintf(stderr, "warning: materialized poured connectivity check skipped (%v)\n", paErr)
+				rep.Limitations = append(rep.Limitations, "materialized poured connectivity check unavailable: "+paErr.Error())
 			} else {
 				copperAreas = append(copperAreas, pouredAreas...)
 			}
@@ -2437,7 +2507,7 @@ func gatherPcbCheckReportWithOptions(cfg *appConfig, window string, couplingW fl
 				// --strict, which gates on Summary.Warnings.
 			}
 		}
-		for _, f := range findFloatingTrackIslandsWithAreas(tracks, vias, pads, pours, arcs, copperAreas) {
+		for _, f := range findFloatingTrackIslandsWithPlanes(tracks, vias, pads, pours, planes, arcs, copperAreas) {
 			rep.Findings = append(rep.Findings, f)
 			rep.Summary.FloatingIslands++
 		}
@@ -2456,7 +2526,7 @@ func gatherPcbCheckReportWithOptions(cfg *appConfig, window string, couplingW fl
 			rep.Findings = append(rep.Findings, f)
 			rep.Summary.PowerNotPoured++
 		}
-		for _, f := range findWidthUnderSpec(tracks, pads, vias, netClassWidthTable(rules)) {
+		for _, f := range findWidthUnderSpecWithNetSizing(tracks, pads, vias, netClassWidthTable(rules), rules.netSizing) {
 			rep.Findings = append(rep.Findings, f)
 			rep.Summary.WidthUnderSpec++
 		}
@@ -2683,6 +2753,7 @@ func fetchPcbCopperFills(cfg *appConfig, window string) (areas []pcbCopperArea, 
 		}
 		layerN, ok := asFloatOK(fm["layer"])
 		if !ok || layerN != math.Trunc(layerN) {
+			unknownGeomCount++
 			continue
 		}
 		layer := int(layerN)

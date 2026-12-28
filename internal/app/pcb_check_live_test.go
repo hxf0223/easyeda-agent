@@ -57,7 +57,7 @@ func newClearanceCheckFixture(t *testing.T, foreignPadY float64, mutate ...func(
 		if !exists && request.Action == "pcb.footprint.holes" {
 			// Default zero-hole available inventory for existing fixtures that do
 			// not specify footprint drills explicitly.
-			var fpComps, fpSrcs []any
+			fpComps, fpSrcs := []any{}, []any{}
 			if rawComps, ok := results["pcb.components.list"]["components"].([]any); ok {
 				for _, rc := range rawComps {
 					cm, ok := rc.(map[string]any)
@@ -67,7 +67,7 @@ func newClearanceCheckFixture(t *testing.T, foreignPadY float64, mutate ...func(
 					id, _ := cm["primitiveId"].(string)
 					des, _ := cm["designator"].(string)
 					key := "fp|" + id
-					var srcPads []any
+					srcPads := []any{}
 					if rawPads, ok := cm["pads"].([]any); ok {
 						for _, rp := range rawPads {
 							pm, ok := rp.(map[string]any)
@@ -410,5 +410,39 @@ func TestPcbCheckFlagsTrackAndViaNearFootprintNPTHHole(t *testing.T) {
 	}
 	if !strings.Contains(joined, "footprint NPTH drill") {
 		t.Fatalf("expected footprint NPTH drill finding message, got:\n%s", joined)
+	}
+}
+
+func TestPcbCheckMarksIncompleteOnUnknownFootprintHole(t *testing.T) {
+	comp, src := usbcFootprintHoleFixture(t)
+	origRaw, err := os.ReadFile("testdata/pcb_polygon_pad/usb-c-component.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawComp map[string]any
+	_ = json.Unmarshal(origRaw, &rawComp)
+	// Break source transform verification by marking the footprint source unknown.
+	badSrc := map[string]any{
+		"key":    src["key"],
+		"status": "unknown",
+		"reason": "unreadable footprint source",
+	}
+	cfg := newClearanceCheckFixture(t, 20, func(results map[string]map[string]any) {
+		results["pcb.components.list"] = map[string]any{"components": []any{rawComp}}
+		results["pcb.footprint.holes"] = map[string]any{
+			"components": []any{map[string]any{"primitiveId": comp.ID, "designator": comp.Designator, "footprintKey": src["key"]}},
+			"footprints": []any{badSrc},
+		}
+	})
+	var stdout, stderr bytes.Buffer
+	if err := runPcbCheck(cfg, "w1", 3, nil, false, true, &stdout, &stderr); err != nil {
+		t.Fatalf("check failed unexpectedly: %v stderr=%s", err, stderr.String())
+	}
+	var report pcbCheckReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !report.Incomplete {
+		t.Fatalf("expected incomplete=true when pcb.footprint.holes reports unreadable source: %+v", report)
 	}
 }

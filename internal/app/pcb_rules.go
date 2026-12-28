@@ -94,6 +94,15 @@ func (r pcbRules) clampWidth(w float64) float64 {
 	return w
 }
 
+// trackWidthMinForNet returns the net's Track rule minimum width if overridden,
+// otherwise the board default minimum track width.
+func (r pcbRules) trackWidthMinForNet(net string) float64 {
+	if s, ok := r.netSizing[strings.TrimSpace(net)]; ok && s.TrackWidthMinMil > 0 {
+		return s.TrackWidthMinMil
+	}
+	return r.trackWidthMinMil
+}
+
 // trackWidthForNet returns the net's Track rule default width if overridden,
 // otherwise the board default track width.
 func (r pcbRules) trackWidthForNet(net string) float64 {
@@ -233,8 +242,13 @@ func firstDataEntry(v any) map[string]any {
 		if e, ok := d["1"].(map[string]any); ok {
 			return e
 		}
-		for _, e := range d { // any first entry
-			if m, ok := e.(map[string]any); ok {
+		keys := make([]string, 0, len(d))
+		for k := range d {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if m, ok := d[k].(map[string]any); ok {
 				return m
 			}
 		}

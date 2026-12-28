@@ -581,6 +581,24 @@ func TestPlanShortRoutes_RuleUnitEquivalence(t *testing.T) {
 	}
 }
 
+func TestRtOptionsWidthForUsesNetSizing(t *testing.T) {
+	opt := defaultRtOptions()
+	opt.netSizing = map[string]pcbNetSizing{
+		"RF_50": {TrackWidthMil: 14},
+		"TINY":  {TrackWidthMil: 3},
+	}
+	if got := opt.widthFor("RF_50"); got != 14 {
+		t.Fatalf("RF_50 width=%.2f want 14", got)
+	}
+	if got := opt.widthFor("TINY"); got != opt.minWidth {
+		t.Fatalf("TINY width=%.2f want clamped minWidth %.2f", got, opt.minWidth)
+	}
+	opt.signalForced = true
+	if got := opt.widthFor("RF_50"); got != opt.netClassWidths[roleSignal] {
+		t.Fatalf("signalForced should override netSizing, got %.2f", got)
+	}
+}
+
 func sized(pd apPad) apPad {
 	pd.w, pd.h = 10, 10
 	return pd

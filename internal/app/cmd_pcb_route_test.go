@@ -696,3 +696,53 @@ func TestPCBRouteRejectsUnknownFootprintHoles(t *testing.T) {
 		t.Fatalf("missing J9:e56 reason: %v", rep.Reasons)
 	}
 }
+
+func TestPCBRouteEnforcesHoleToViaHoleToHoleAndNetSizing(t *testing.T) {
+	in, s := routeSolverFixture()
+	in.MaxVias = 2
+	s.Rules.NetSizing = map[string]pcbNetSizing{
+		in.Net: {TrackWidthMinMil: 10, TrackWidthMil: 12, ViaDiameterMil: 16, ViaDrillMil: 8},
+	}
+	// Request width 6 mil < netSizing TrackWidthMinMil 10 mil -> rejected.
+	in.WidthMil = 6
+	braw := routeJSON(t, s)
+	rraw := routeJSON(t, in)
+	if _, _, _, status, err := preparePCBRouteLayers(in, s); err == nil || status != "fail" {
+		t.Fatalf("expected fail for width below netSizing min: status=%s err=%v", status, err)
+	}
+
+	// Satisfy netSizing width, then check Hole↔Via and Hole↔Hole on via site.
+	in.WidthMil = 10
+	s.Rules.HoleToTrackMil = 4.0
+	s.Rules.HoleToHoleMil = 11.8
+	s.Rules.SpacingMil = map[string]float64{"Hole↔Via": 9.0}
+	plated := false
+	s.Availability = map[string]string{"footprintHoles": "available"}
+	s.FootprintHoles = []boardFootprintHole{{
+		ComponentPrimitiveID: "j-peg",
+		Designator:           "J9",
+		SourceID:             "e55",
+		SourceLayer:          12,
+		Status:               "available",
+		HoleGeometry: &pcbHoleGeometry{
+			Status: "available", Kind: "ROUND", Units: "mil", Plated: &plated,
+			DiameterMil: 24, CenterX: 100, CenterY: 0,
+		},
+	}}
+	_, _, viaOK, status, err := preparePCBRouteLayers(in, s)
+	if err != nil {
+		t.Fatalf("preparePCBRouteLayers failed: status=%s err=%v", status, err)
+	}
+	// Via center at (126,0): gapToWall = 26-12 = 14 mil.
+	// Using netSizing via 16/8: copper gap = 14-8 = 6 mil (>= 4.0 Hole↔Track, < 9.0 Hole↔Via);
+	// drill gap = 14-4 = 10 mil (< 11.8 Hole↔Hole) -> must reject.
+	if viaOK(pcbrouting.Point{126, 0}) {
+		t.Fatal("expected via rejected by Hole↔Via / Hole↔Hole rules")
+	}
+	cand := pcbRouteLayeredCandidate(in, s, nil, []pcbrouting.Point{{126, 0}})
+	if len(cand.Vias) != 1 || cand.Vias[0].DiameterMil != 16 || cand.Vias[0].DrillMil != 8 {
+		t.Fatalf("expected layered candidate to use netSizing via 16/8, got %+v", cand.Vias)
+	}
+	_ = braw
+	_ = rraw
+}

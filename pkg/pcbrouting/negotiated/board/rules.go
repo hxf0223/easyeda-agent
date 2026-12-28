@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -131,19 +132,45 @@ func LoadEasyEDARules(drcPath, classPath string) (*RuleSet, error) {
 	if len(tracks) == 0 {
 		return nil, fmt.Errorf("%s: no track rules found", drcPath)
 	}
-	for name, t := range tracks {
-		if t.IsSetDefault {
-			mv, err := minOf(name, t)
-			if err != nil {
-				return nil, err
-			}
-			rs.MinWidth = mv
+	trackKeys := make([]string, 0, len(tracks))
+	for name := range tracks {
+		trackKeys = append(trackKeys, name)
+	}
+	sort.Strings(trackKeys)
+	defaultTrackKey := ""
+	for _, name := range trackKeys {
+		if tracks[name].IsSetDefault {
+			defaultTrackKey = name
+			break
 		}
 	}
-	for name, s := range d.Rules.Config.Spacing.Safe {
-		if !s.IsSetDefault {
-			continue
+	if defaultTrackKey == "" {
+		defaultTrackKey = trackKeys[0]
+	}
+	mv, err := minOf(defaultTrackKey, tracks[defaultTrackKey])
+	if err != nil {
+		return nil, err
+	}
+	rs.MinWidth = mv
+
+	safe := d.Rules.Config.Spacing.Safe
+	if len(safe) > 0 {
+		safeKeys := make([]string, 0, len(safe))
+		for name := range safe {
+			safeKeys = append(safeKeys, name)
 		}
+		sort.Strings(safeKeys)
+		defaultSafeKey := ""
+		for _, name := range safeKeys {
+			if safe[name].IsSetDefault {
+				defaultSafeKey = name
+				break
+			}
+		}
+		if defaultSafeKey == "" {
+			defaultSafeKey = safeKeys[0]
+		}
+		s := safe[defaultSafeKey]
 		for i, rowName := range s.Row {
 			if rowName != "Copper/Plane Zone" {
 				continue
@@ -151,7 +178,7 @@ func LoadEasyEDARules(drcPath, classPath string) (*RuleSet, error) {
 			for _, tb := range s.Tables {
 				if i < len(tb.Content) {
 					for _, v := range tb.Content[i] {
-						mv, err := toMil(v, s.Unit, "rules.config.Spacing.Safe Spacing."+name)
+						mv, err := toMil(v, s.Unit, "rules.config.Spacing.Safe Spacing."+defaultSafeKey)
 						if err != nil {
 							return nil, err
 						}
@@ -182,7 +209,9 @@ func LoadEasyEDARules(drcPath, classPath string) (*RuleSet, error) {
 		for _, cl := range c.Classes {
 			members[cl.Name] = cl.Nets
 		}
-		netRules = c.NetRules
+		if len(c.NetRules) > 0 {
+			netRules = c.NetRules
+		}
 	}
 	if len(netRules) == 0 {
 		return rs, nil

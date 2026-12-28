@@ -251,7 +251,7 @@ func preparePCBRouteSetup(in pcbRouteRequest, snap *boardSnapshot) (*pcbRouteSet
 	if len(g.arcs) != 0 {
 		return fail("incomplete", "exact arc-track clearance is unsupported by route solve/check")
 	}
-	if in.WidthMil < snap.Rules.TrackWidthMinMil {
+	if in.WidthMil < snap.Rules.trackWidthMinForNet(in.Net) {
 		return fail("fail", "requested widthMil is below the measured minimum")
 	}
 	a, aok := g.pads[in.From]
@@ -360,13 +360,14 @@ func preparePCBRouteLayers(in pcbRouteRequest, snap *boardSnapshot) (pcbrouting.
 		return lr, nil, nil, status, err
 	}
 	rules := snap.Rules
-	if !allFinite(rules.ViaDrillMil, rules.ViaDiameterMil) || rules.ViaDrillMil <= 0 || rules.ViaDiameterMil <= rules.ViaDrillMil {
+	viaDia, viaDrill := rules.viaSizeForNet(in.Net)
+	if !allFinite(viaDrill, viaDia) || viaDrill <= 0 || viaDia <= viaDrill {
 		return lr, nil, nil, "incomplete", fmt.Errorf("via drill/diameter rule was not measured; re-dump with live rules")
 	}
 	layers := []int{in.Layer, 3 - in.Layer}
 	lr = pcbrouting.LayerRequest{From: s.r.From, To: s.r.To, FromLayers: pcbRoutePadLayers(s.from), ToLayers: pcbRoutePadLayers(s.to), Layers: layers,
 		Step: in.StepMil, MaxDetour: in.MaxDetourMil, MaxStates: in.MaxStates, MaxVias: in.MaxVias,
-		ViaCost: pcbRouteViaCostMil(rules), ViaSpacing: rules.ViaDiameterMil + rules.ClearanceMil}
+		ViaCost: pcbRouteViaCostMil(viaDia), ViaSpacing: viaDia + rules.ClearanceMil}
 	if err := lr.Validate(); err != nil {
 		return lr, nil, nil, "fail", err
 	}
@@ -376,11 +377,16 @@ func preparePCBRouteLayers(in pcbRouteRequest, snap *boardSnapshot) (pcbrouting.
 			return lr, nil, nil, "incomplete", err
 		}
 	}
-	site, err := s.g.viaSiteChecker(in.Net, rules.ViaDiameterMil, nil, nil)
+	site, err := s.g.viaSiteChecker(in.Net, viaDia, nil, nil)
 	if err != nil {
 		return lr, nil, nil, "incomplete", err
 	}
-	radius := rules.ViaDiameterMil / 2
+	radius := viaDia / 2
+	drillRadius := viaDrill / 2
+	viaHoleClr := rules.HoleToTrackMil
+	if hv := rules.SpacingMil["Hole↔Via"]; hv > viaHoleClr {
+		viaHoleClr = hv
+	}
 	return lr, func(layer int, a, z pcbrouting.Point) bool {
 			clear := clears[layer]
 			return clear != nil && clear(a, z)
@@ -389,7 +395,11 @@ func preparePCBRouteLayers(in pcbRouteRequest, snap *boardSnapshot) (pcbrouting.
 				return false
 			}
 			for _, hole := range s.holes {
-				if hole.segmentGap(p, p) < radius+rules.HoleToTrackMil-netPathGeomEps {
+				gap := hole.segmentGap(p, p)
+				if gap < radius+viaHoleClr-netPathGeomEps {
+					return false
+				}
+				if rules.HoleToHoleMil > 0 && drillRadius > 0 && gap < drillRadius+rules.HoleToHoleMil-netPathGeomEps {
 					return false
 				}
 			}
@@ -399,8 +409,8 @@ func preparePCBRouteLayers(in pcbRouteRequest, snap *boardSnapshot) (pcbrouting.
 
 // pcbRouteViaCostMil is the detour length one new via is worth: a via costs
 // board area on every layer and a drill, so a short same-layer detour wins.
-func pcbRouteViaCostMil(r *boardRules) float64 {
-	return math.Max(50, 4*r.ViaDiameterMil)
+func pcbRouteViaCostMil(viaDia float64) float64 {
+	return math.Max(50, 4*viaDia)
 }
 
 // pcbStrokedArea is materialized copper drawn with a stroke: copper extends
@@ -712,8 +722,9 @@ func pcbRouteLayeredCandidate(in pcbRouteRequest, snap *boardSnapshot, legs []pc
 	if len(legs) > 0 {
 		c.Layer = legs[0].Layer
 	}
+	viaDia, viaDrill := snap.Rules.viaSizeForNet(in.Net)
 	for _, v := range vias {
-		c.Vias = append(c.Vias, pcbRouteVia{X: v[0], Y: v[1], DiameterMil: snap.Rules.ViaDiameterMil, DrillMil: snap.Rules.ViaDrillMil})
+		c.Vias = append(c.Vias, pcbRouteVia{X: v[0], Y: v[1], DiameterMil: viaDia, DrillMil: viaDrill})
 	}
 	return c
 }
@@ -743,9 +754,10 @@ func checkPCBRoute(ctx context.Context, in pcbRouteRequest, snap *boardSnapshot,
 		if plan.Status != "pass" || c == nil || c.Net != in.Net || c.WidthMil != in.WidthMil || len(c.Points) != 0 || len(c.Legs) == 0 {
 			return fail("fail", "plan candidate is missing or differs from requested net/width/layered form")
 		}
+		viaDia, viaDrill := snap.Rules.viaSizeForNet(in.Net)
 		vias := make([]pcbrouting.Point, len(c.Vias))
 		for i, v := range c.Vias {
-			if v.DiameterMil != snap.Rules.ViaDiameterMil || v.DrillMil != snap.Rules.ViaDrillMil {
+			if v.DiameterMil != viaDia || v.DrillMil != viaDrill {
 				return fail("fail", fmt.Sprintf("via %d size differs from the measured via rule", i))
 			}
 			vias[i] = pcbrouting.Point{v.X, v.Y}

@@ -72,3 +72,29 @@ func TestLoadEasyEDARulesRejectsMissingUnit(t *testing.T) {
 		t.Fatalf("expected missing unit error, got %v", err)
 	}
 }
+
+func TestLoadEasyEDARulesFallbackWithoutDefaultAndKeepsDrcNetRules(t *testing.T) {
+	dir := t.TempDir()
+	drc := filepath.Join(dir, "drc.json")
+	cls := filepath.Join(dir, "cls.json")
+	os.WriteFile(drc, []byte(`{"ok":true,"result":{
+	 "rules":{"config":{
+	  "Physics":{"Track":{
+	   "beta":{"unit":"mil","form":{"data":{"1":{"minValue":6.0}}}},
+	   "alpha":{"unit":"mil","form":{"data":{"1":{"minValue":4.5}}}},
+	   "pwr":{"unit":"mil","form":{"data":{"1":{"minValue":15.0}}}}}},
+	  "Spacing":{"Safe Spacing":{"z":{"unit":"mil","row":["Track","Copper/Plane Zone"],
+	   "tables":{"1":{"content":[[4.5],[5.0,5.0]]}}}}}}},
+	 "netRules":[{"type":"net","name":"VCC","Track":"pwr"}]}}`), 0o644)
+	os.WriteFile(cls, []byte(`{"result":{"classes":[],"netRules":[]}}`), 0o644)
+	rs, err := LoadEasyEDARules(drc, cls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs.MinWidth != 4.5 || rs.PourClearance != 5.0 {
+		t.Fatalf("expected deterministic sorted fallback without isSetDefault: min=%.2f pour=%.2f", rs.MinWidth, rs.PourClearance)
+	}
+	if rs.WidthFor("VCC") != 15.0 {
+		t.Fatalf("empty cls.netRules must not wipe drc.netRules: VCC=%.2f", rs.WidthFor("VCC"))
+	}
+}
