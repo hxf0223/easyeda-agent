@@ -17,10 +17,43 @@ const (
 	pcbDigestMaxLimits  = 8
 )
 
-var hexIDRe = regexp.MustCompile(`\b[0-9a-fA-F]{12,64}\b`)
+var (
+	hexIDRe  = regexp.MustCompile(`\b[0-9a-fA-F]{12,64}\b`)
+	uuidRe   = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+	hexRunRe = regexp.MustCompile(`(?i)(^|[^0-9a-f])[0-9a-f]{12,64}([^0-9a-f]|$)`)
+)
 
 func sanitizeHexIDs(s string) string {
-	return hexIDRe.ReplaceAllString(s, "<ID>")
+	cur := uuidRe.ReplaceAllString(s, "<ID>")
+	for {
+		next := hexRunRe.ReplaceAllString(cur, "${1}<ID>${2}")
+		if next == cur {
+			return next
+		}
+		cur = next
+	}
+}
+
+func hasNonEmptyDrcError(v any) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return strings.TrimSpace(x) != ""
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	case float64:
+		return x != 0
+	case int:
+		return x != 0
+	default:
+		return true
+	}
 }
 
 func truncateDigestText(s string, max int) string {
@@ -97,7 +130,7 @@ func detectDrcIncomplete(result map[string]any) (bool, string) {
 		}
 		return true, "result.incomplete=true"
 	}
-	if errVal, hasErr := result["error"]; hasErr && errVal != nil {
+	if errVal, hasErr := result["error"]; hasErr && hasNonEmptyDrcError(errVal) {
 		return true, truncateDigestText(sanitizeHexIDs(fmt.Sprint(errVal)), pcbDigestMaxMsgRune)
 	}
 	if strings.Contains(strings.ToUpper(asString(result["code"])), "INCOMPLETE_RESULT") {
@@ -157,19 +190,32 @@ func collectDrcRawLeaves(node any, out *[]map[string]any) {
 	}
 }
 
+func sanitizeAny(v any) any {
+	switch x := v.(type) {
+	case string:
+		return sanitizeHexIDs(x)
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[sanitizeHexIDs(k)] = sanitizeAny(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = sanitizeAny(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
 func sanitizeBindingMap(src map[string]any) map[string]any {
 	if len(src) == 0 {
 		return nil
 	}
-	out := make(map[string]any, len(src))
-	for k, v := range src {
-		if s, ok := v.(string); ok {
-			out[k] = sanitizeHexIDs(s)
-		} else {
-			out[k] = v
-		}
-	}
-	return out
+	return sanitizeAny(src).(map[string]any)
 }
 
 func buildDrcDigest(result map[string]any, fullPath string) drcDigestReport {
@@ -200,23 +246,25 @@ func buildDrcDigest(result map[string]any, fullPath string) drcDigestReport {
 		if net1 == "" {
 			net1 = flat.Net
 		}
+		ruleKey := sanitizeHexIDs(flat.Rule)
+		objTypeKey := sanitizeHexIDs(flat.ObjType)
 		d.Total++
-		d.Counts[flat.Rule]++
-		key := flat.Rule
-		if flat.ObjType != "" {
-			key += " / " + flat.ObjType
+		d.Counts[ruleKey]++
+		key := ruleKey
+		if objTypeKey != "" {
+			key += " / " + objTypeKey
 		}
 		d.ByRule[key]++
 		if flat.Net != "" {
-			if nets[flat.Rule] == nil {
-				nets[flat.Rule] = map[string]bool{}
+			if nets[ruleKey] == nil {
+				nets[ruleKey] = map[string]bool{}
 			}
-			nets[flat.Rule][flat.Net] = true
+			nets[ruleKey][flat.Net] = true
 		}
 
 		sample := drcDigestSample{
-			Rule:    sanitizeHexIDs(flat.Rule),
-			ObjType: sanitizeHexIDs(flat.ObjType),
+			Rule:    ruleKey,
+			ObjType: objTypeKey,
 			Net:     sanitizeHexIDs(net1),
 			Net2:    sanitizeHexIDs(net2),
 			Layer:   sanitizeHexIDs(flat.Layer),
@@ -342,6 +390,35 @@ func marshalDrcDigest(d drcDigestReport) ([]byte, error) {
 	}
 	d.Counts = capCountMap(d.Counts, 20)
 	d.NetCounts = capCountMap(d.NetCounts, 20)
+	b, err = json.Marshal(d)
+	if err != nil || len(b) <= pcbDigestMaxBytes {
+		return b, err
+	}
+	for _, limit := range []int{10, 5, 0} {
+		if limit == 0 {
+			d.ByRule = nil
+			d.Counts = map[string]int{}
+			d.NetCounts = nil
+		} else {
+			d.ByRule = capCountMap(d.ByRule, limit)
+			d.Counts = capCountMap(d.Counts, limit)
+			d.NetCounts = capCountMap(d.NetCounts, limit)
+		}
+		b, err = json.Marshal(d)
+		if err != nil || len(b) <= pcbDigestMaxBytes {
+			return b, err
+		}
+	}
+	if len(d.IncompleteReason) > 80 {
+		d.IncompleteReason = truncateDigestText(d.IncompleteReason, 80)
+		b, err = json.Marshal(d)
+		if err != nil || len(b) <= pcbDigestMaxBytes {
+			return b, err
+		}
+	}
+	if d.FullReportPath != "" {
+		d.FullReportPath = "<omitted>"
+	}
 	return json.Marshal(d)
 }
 
@@ -399,7 +476,7 @@ func buildPcbCheckDigest(rep pcbCheckReport, fullPath string) pcbCheckDigestRepo
 		d.PreSimCount = len(rep.PreSim.Findings)
 	}
 	for _, f := range rep.Findings {
-		d.ByType[f.Type]++
+		d.ByType[sanitizeHexIDs(f.Type)]++
 	}
 	if len(d.ByType) == 0 {
 		d.ByType = nil
@@ -472,5 +549,23 @@ func marshalPcbCheckDigest(d pcbCheckDigestReport) ([]byte, error) {
 		return b, nil
 	}
 	d.Limitations = nil
+	b, err = json.Marshal(d)
+	if err != nil || len(b) <= pcbDigestMaxBytes {
+		return b, err
+	}
+	for _, limit := range []int{10, 5, 0} {
+		if limit == 0 {
+			d.ByType = nil
+		} else {
+			d.ByType = capCountMap(d.ByType, limit)
+		}
+		b, err = json.Marshal(d)
+		if err != nil || len(b) <= pcbDigestMaxBytes {
+			return b, err
+		}
+	}
+	if d.FullReportPath != "" {
+		d.FullReportPath = "<omitted>"
+	}
 	return json.Marshal(d)
 }

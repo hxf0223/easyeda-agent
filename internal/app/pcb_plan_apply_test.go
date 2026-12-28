@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -359,5 +360,68 @@ func TestPlanApplyAcceptsHostSplitAndMergedTracks(t *testing.T) {
 	rep, err = runPlanApply(f2, tg, 3, false)
 	if err != nil || !rep.Reconciled || rep.Passes != 0 {
 		t.Fatalf("merged track covering split target should reconcile with 0 writes: err=%v rep=%+v", err, rep)
+	}
+}
+
+func TestPlanApplyKeepsExactPointOneMilSegments(t *testing.T) {
+	lines := []planApplyTrack{
+		{Net: "G1", Layer: 1, X1: 0.2, Y1: 0, X2: 0.3, Y2: 0, Width: 5},
+		{Net: "G2", Layer: 1, X1: 10.2, Y1: 0, X2: 10.3, Y2: 0, Width: 5},
+		{Net: "G3", Layer: 1, X1: 100.2, Y1: 0, X2: 100.3, Y2: 0, Width: 5},
+	}
+	got := normalizePlanApplyLines(lines, nil)
+	if len(got) != 3 {
+		t.Fatalf("IEEE-754 subtraction dropped valid 0.1 mil segments: got %d (%+v)", len(got), got)
+	}
+}
+
+func TestPlanApplyPremergeIsDeterministicAndBoundsChainedDrift(t *testing.T) {
+	// Shallow parabolic chain of 20 segments curving gently upward by ~0.1 mil total:
+	// each single vertex sits well within 0.02 mil of its neighbors' chord, yet a
+	// single straight chord from start to end exceeds 0.02 mil.
+	var origPts []planApplyPt
+	var lines []planApplyTrack
+	const n = 20
+	for i := 0; i <= n; i++ {
+		tVal := float64(i) / n
+		x := planApplyRound(tVal * 400)
+		// Max sagitta ~0.2 mil at mid-span, each step angle ~0.1 deg.
+		y := planApplyRound(0.8 * tVal * (1 - tVal))
+		origPts = append(origPts, planApplyPt{X: x, Y: y})
+	}
+	for i := 0; i < n; i++ {
+		lines = append(lines, planApplyTrack{
+			Net: "ARCISH", Layer: 1,
+			X1: origPts[i].X, Y1: origPts[i].Y,
+			X2: origPts[i+1].X, Y2: origPts[i+1].Y,
+			Width: 5,
+		})
+	}
+
+	first := normalizePlanApplyLines(lines, nil)
+	if len(first) <= 1 {
+		t.Fatalf("chained micro-bend collapsed into 1 chord despite >0.02 mil total drift: %+v", first)
+	}
+	for _, pt := range origPts {
+		best := math.Inf(1)
+		for _, s := range first {
+			if d := segPtDist(pt.X, pt.Y, s.X1, s.Y1, s.X2, s.Y2); d < best {
+				best = d
+			}
+		}
+		if best > planApplyPremergeDevMil+1e-6 {
+			t.Fatalf("vertex %+v drifted %.4f mil > %.2f mil from merged result", pt, best, planApplyPremergeDevMil)
+		}
+	}
+	for iter := 0; iter < 10; iter++ {
+		again := normalizePlanApplyLines(lines, nil)
+		if len(again) != len(first) {
+			t.Fatalf("non-deterministic merge count on iter %d: %d vs %d", iter, len(again), len(first))
+		}
+		for i := range first {
+			if again[i] != first[i] {
+				t.Fatalf("non-deterministic merge output on iter %d seg %d: %+v vs %+v", iter, i, again[i], first[i])
+			}
+		}
 	}
 }

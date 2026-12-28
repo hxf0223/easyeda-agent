@@ -207,15 +207,15 @@ async function deleteTracksByGeometry(
 	layer: number,
 	targetSegs: Array<{ p1: Point; p2: Point; width: number }>,
 	fallbackIds: string[],
-): Promise<void> {
+): Promise<number> {
 	const fallback = new Set(fallbackIds);
-	for (let sweep = 0; sweep < DELETE_MAX_SWEEPS; sweep++) {
-		const allLines = ((await eda.pcb_PrimitiveLine.getAll(net)) ?? []) as ReadableLineLike[];
+	const findMatched = async (): Promise<string[]> => {
+		const allLines = ((await eda.pcb_PrimitiveLine.getAll(net || undefined)) ?? []) as ReadableLineLike[];
 		const matchedIds: string[] = [];
 		for (const l of allLines) {
 			if (l.getState_PrimitiveLock?.())
 				continue;
-			if (Number(l.getState_Layer()) !== layer || l.getState_Net() !== net)
+			if (Number(l.getState_Layer()) !== layer || (l.getState_Net() ?? '') !== net)
 				continue;
 			const id = l.getState_PrimitiveId();
 			const s: Point = { x: l.getState_StartX(), y: l.getState_StartY() };
@@ -224,18 +224,27 @@ async function deleteTracksByGeometry(
 			if (fallback.has(id) || lineMatchesSegments(s, e, w, targetSegs))
 				matchedIds.push(id);
 		}
+		return matchedIds;
+	};
+	let deletedAny = false;
+	for (let sweep = 0; sweep < DELETE_MAX_SWEEPS; sweep++) {
+		const matchedIds = await findMatched();
 		if (matchedIds.length === 0)
-			break;
+			return 0;
+		deletedAny = true;
 		await deleteIdsInBatches(matchedIds, batch => eda.pcb_PrimitiveLine.delete(batch));
 	}
+	if (!deletedAny)
+		return 0;
+	return (await findMatched()).length;
 }
 
 /** DRC 修复轮按现读几何删除路径上次生成的直线与圆弧（含 fallback createdIds）。 */
-async function deletePathCopperByGeometry(ctx: PathContext): Promise<void> {
+async function deletePathCopperByGeometry(ctx: PathContext): Promise<number> {
 	const lineTargets = ctx.lastOps
 		.filter(op => op.type === 'line')
 		.map(op => ({ p1: op.start, p2: op.end, width: op.width }));
-	await deleteTracksByGeometry(ctx.net, ctx.layer, lineTargets, ctx.createdIds);
+	let residual = await deleteTracksByGeometry(ctx.net, ctx.layer, lineTargets, ctx.createdIds);
 
 	const arcApi = eda.pcb_PrimitiveArc as unknown as {
 		getAll?: (net?: string) => Promise<ReadableArcLike[]>;
@@ -244,16 +253,16 @@ async function deletePathCopperByGeometry(ctx: PathContext): Promise<void> {
 	if (typeof arcApi.getAll !== 'function') {
 		if (ctx.createdIds.length > 0)
 			await deleteIdsInBatches(ctx.createdIds, batch => arcApi.delete(batch));
-		return;
+		return residual;
 	}
 	const fallback = new Set(ctx.createdIds);
-	for (let sweep = 0; sweep < DELETE_MAX_SWEEPS; sweep++) {
-		const allArcs = (await arcApi.getAll(ctx.net)) ?? [];
+	const findMatchedArcs = async (): Promise<string[]> => {
+		const allArcs = (await arcApi.getAll!(ctx.net || undefined)) ?? [];
 		const matchedIds: string[] = [];
 		for (const a of allArcs) {
 			if (a.getState_PrimitiveLock?.())
 				continue;
-			if (Number(a.getState_Layer()) !== ctx.layer || a.getState_Net() !== ctx.net)
+			if (Number(a.getState_Layer()) !== ctx.layer || (a.getState_Net() ?? '') !== ctx.net)
 				continue;
 			const id = a.getState_PrimitiveId();
 			const s: Point = { x: a.getState_StartX(), y: a.getState_StartY() };
@@ -262,10 +271,19 @@ async function deletePathCopperByGeometry(ctx: PathContext): Promise<void> {
 			if (fallback.has(id) || arcMatchesOps(s, e, w, ctx.lastOps))
 				matchedIds.push(id);
 		}
+		return matchedIds;
+	};
+	let deletedArcs = false;
+	for (let sweep = 0; sweep < DELETE_MAX_SWEEPS; sweep++) {
+		const matchedIds = await findMatchedArcs();
 		if (matchedIds.length === 0)
-			break;
+			return residual;
+		deletedArcs = true;
 		await deleteIdsInBatches(matchedIds, batch => arcApi.delete(batch));
 	}
+	if (deletedArcs)
+		residual += (await findMatchedArcs()).length;
+	return residual;
 }
 
 // COPPER layers only: TOP=1, BOTTOM=2, INNER_1..30 = 15..44 —— 与 pcb.route.rip_up 一致，
@@ -887,16 +905,19 @@ export async function runBeautify(opts: BeautifyOptions): Promise<BeautifySummar
 		await paceCanvas();
 	};
 
+	const pushWarning = (msg: string) => {
+		if (!summary.warnings)
+			summary.warnings = [];
+		summary.warnings.push(msg);
+	};
+
 	const recordGroupOutcome = (outcome: { usedCommandGroup: boolean; committed: boolean | null; warning?: string }) => {
 		if (outcome.usedCommandGroup)
 			summary.commandGroupUsed = true;
 		if (outcome.committed === false) {
 			summary.commandGroupCommitted = false;
-			if (outcome.warning) {
-				if (!summary.warnings)
-					summary.warnings = [];
-				summary.warnings.push(outcome.warning);
-			}
+			if (outcome.warning)
+				pushWarning(outcome.warning);
 		}
 		else if (outcome.committed === true && summary.commandGroupCommitted === undefined) {
 			summary.commandGroupCommitted = true;
@@ -906,7 +927,10 @@ export async function runBeautify(opts: BeautifyOptions): Promise<BeautifySummar
 	// ── 初始事务：现读几何删除原始线段 + 第一次乐观生成 ──
 	const initialOutcome = await withCommandGroup('easyeda pcb.beautify', async () => {
 		for (const ctx of activePaths) {
-			await deleteTracksByGeometry(ctx.net, ctx.layer, ctx.orderedSegs, ctx.deleteIds);
+			const residual = await deleteTracksByGeometry(ctx.net, ctx.layer, ctx.orderedSegs, ctx.deleteIds);
+			if (residual > 0) {
+				pushWarning(`deleteTracksByGeometry left ${residual} unlocked track(s) on net "${ctx.net}" layer ${ctx.layer} after ${DELETE_MAX_SWEEPS} sweeps; fresh readback required`);
+			}
 		}
 		for (const ctx of activePaths) {
 			const ops = generatePathOps(ctx, settings, ctx.badCorners, ctx.cornerScales, ctx.cornerOverrides);
@@ -952,7 +976,10 @@ export async function runBeautify(opts: BeautifyOptions): Promise<BeautifySummar
 			refreshProtectedCornerOverrides(activePaths, protectedGroups, settings);
 			const repairOutcome = await withCommandGroup('easyeda pcb.beautify drc-repair', async () => {
 				for (const ctx of pathsToRepair) {
-					await deletePathCopperByGeometry(ctx);
+					const residual = await deletePathCopperByGeometry(ctx);
+					if (residual > 0) {
+						pushWarning(`deletePathCopperByGeometry left ${residual} unlocked primitive(s) on net "${ctx.net}" layer ${ctx.layer} after ${DELETE_MAX_SWEEPS} sweeps; fresh readback required`);
+					}
 					ctx.createdIds = [];
 					ctx.idToCornerMap.clear();
 					const ops = generatePathOps(ctx, settings, ctx.badCorners, ctx.cornerScales, ctx.cornerOverrides);

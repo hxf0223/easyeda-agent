@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -223,5 +224,94 @@ func TestPcbCheckDigestAndOutFull(t *testing.T) {
 	}
 	if _, serr := os.Stat(liveFull); serr != nil {
 		t.Fatalf("live check --out-full missing: %v", serr)
+	}
+}
+
+func TestDetectDrcIncompleteIgnoresEmptyErrorValues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		res  map[string]any
+	}{
+		{"empty-string", map[string]any{"passed": true, "error": ""}},
+		{"whitespace-string", map[string]any{"passed": true, "error": "   "}},
+		{"false-bool", map[string]any{"passed": true, "error": false}},
+		{"nil-value", map[string]any{"passed": true, "error": nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := buildDrcDigest(tc.res, "")
+			if d.Incomplete || !d.Passed {
+				t.Fatalf("empty error should not mark incomplete: %+v", d)
+			}
+			if err := pcbDrcVerdictError(tc.res); err != nil {
+				t.Fatalf("unexpected verdict error for %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestDigestSanitizesUUIDsPrefixedIDsNestedBindingsAndHardCapsSize(t *testing.T) {
+	const sampleUUID = "123e4567-e89b-12d3-a456-426614174000"
+	const prefixedID = "via_0123456789abcdef"
+	const keyHexID = "deadbeefcafebabe"
+	raw := map[string]any{
+		"passed": false,
+		"binding": map[string]any{
+			"nested": map[string]any{"uuid": sampleUUID, "items": []any{prefixedID}},
+		},
+		"violations": []any{
+			map[string]any{
+				"list": []any{
+					map[string]any{
+						"errorType":    "Rule_" + keyHexID,
+						"errorObjType": "Check " + sampleUUID,
+						"obj1":         map[string]any{"suffix": "(VCC): " + prefixedID},
+						"obj2":         map[string]any{"suffix": "(GND): a1b2c3d4e5f6"},
+						"explanation": map[string]any{
+							"str":   prefixedID + " vs " + sampleUUID + " and a1b2c3d4e5f6_b1b2c3d4e5f6",
+							"param": map[string]any{},
+						},
+					},
+				},
+			},
+		},
+	}
+	d := buildDrcDigest(raw, strings.Repeat("dir/", 1500)+"drc.json")
+	b, err := marshalDrcDigest(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) > pcbDigestMaxBytes {
+		t.Fatalf("digest exceeded hard cap: %d > %d", len(b), pcbDigestMaxBytes)
+	}
+	out := string(b)
+	for _, re := range []*regexp.Regexp{hexIDRe, uuidRe, hexRunRe} {
+		if re.MatchString(out) {
+			t.Fatalf("digest leaked identifier matching %s: %s", re, out)
+		}
+	}
+	if strings.Contains(out, sampleUUID) || strings.Contains(out, "0123456789abcdef") || strings.Contains(out, keyHexID) {
+		t.Fatalf("digest leaked raw id substring: %s", out)
+	}
+
+	// Extreme pcb check digest must also hard-cap <= pcbDigestMaxBytes.
+	var bigFindings []pcbCheckFinding
+	for i := 0; i < 60; i++ {
+		bigFindings = append(bigFindings, pcbCheckFinding{
+			Type:    fmt.Sprintf("custom-%02d-%s", i, strings.Repeat("rule", 40)),
+			Level:   "WARN",
+			Message: "detail " + sampleUUID + " " + prefixedID,
+		})
+	}
+	rep := pcbCheckReport{Findings: bigFindings}
+	tallyPcbCheckLevels(&rep)
+	cb, err := marshalPcbCheckDigest(buildPcbCheckDigest(rep, strings.Repeat("p/", 2600)+"c.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cb) > pcbDigestMaxBytes {
+		t.Fatalf("check digest exceeded hard cap: %d > %d", len(cb), pcbDigestMaxBytes)
+	}
+	if hexRunRe.Match(cb) || uuidRe.Match(cb) {
+		t.Fatalf("check digest leaked identifier: %s", string(cb))
 	}
 }

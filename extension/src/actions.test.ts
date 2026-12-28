@@ -6491,3 +6491,155 @@ test('pcb.pour.rebuild supports by-layer rebuild, rejects net+layers and non-cop
 	}
 	finally { delete (globalThis as any).eda; }
 });
+
+test('pcb.ratlines.list fails closed on null/malformed payloads and reads getState_* accessors', async () => {
+	for (const badPayload of [null, undefined, {}, { items: 'not-array' }]) {
+		(globalThis as any).eda = {
+			pcb_Document: {
+				getRatlines: async () => badPayload,
+			},
+		};
+		try {
+			await assert.rejects(
+				() => runAction('pcb.ratlines.list', {}),
+				(err: any) => err?.code === 'EDA_CALL_FAILED',
+			);
+		}
+		finally { delete (globalThis as any).eda; }
+	}
+
+	(globalThis as any).eda = {
+		pcb_Document: {
+			getRatlines: async () => ({
+				total: 1,
+				hasMore: false,
+				items: [{
+					getState_PrimitiveId: () => 'r1',
+					getState_Net: () => 'SPI_SCK',
+					getState_Layer: () => 1,
+					getState_StartX: () => 10,
+					getState_StartY: () => 20,
+					getState_EndX: () => 30,
+					getState_EndY: () => 40,
+				}],
+			}),
+		},
+	};
+	try {
+		const res: any = await runAction('pcb.ratlines.list', {});
+		assert.equal(res.result.total, 1);
+		assert.equal(res.result.count, 1);
+		assert.deepEqual(res.result.nets, ['SPI_SCK']);
+		assert.deepEqual(res.result.items[0], {
+			net: 'SPI_SCK',
+			primitiveId: 'r1',
+			layer: 1,
+			startX: 10,
+			startY: 20,
+			endX: 30,
+			endY: 40,
+		});
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.pour.rebuild by-layer rejects false and warns on undefined response', async () => {
+	(globalThis as any).eda = {
+		pcb_PrimitivePour: {
+			rebuildCopperRegionsByLayer: async () => false,
+		},
+	};
+	try {
+		await assert.rejects(
+			() => runAction('pcb.pour.rebuild', { layers: [15] }),
+			(err: any) => err?.code === 'EDA_CALL_FAILED',
+		);
+	}
+	finally { delete (globalThis as any).eda; }
+
+	(globalThis as any).eda = {
+		pcb_PrimitivePour: {
+			rebuildCopperRegionsByLayer: async () => undefined,
+		},
+	};
+	try {
+		const res: any = await runAction('pcb.pour.rebuild', { layers: [15] });
+		assert.equal(res.result.unverified, true);
+		assert.equal(res.result.rebuilt, 0);
+		assert.ok(Array.isArray(res.warnings) && res.warnings.length === 1);
+		assert.match(res.warnings[0], /unverified/i);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.beautify surfaces summary.warnings at top level and deletes netless tracks safely', async () => {
+	const seenNetArgs: Array<string | undefined> = [];
+	const lines: Array<{ id: string; net: string; layer: number; x1: number; y1: number; x2: number; y2: number; width: number }> = [
+		{ id: 'nl-1', net: '', layer: 1, x1: 0, y1: 0, x2: 100, y2: 0, width: 10 },
+		{ id: 'nl-2', net: '', layer: 1, x1: 100, y1: 0, x2: 100, y2: 100, width: 10 },
+	];
+	let nextId = 1;
+	(globalThis as any).eda = {
+		sys_Environment: { isClient: () => true },
+		pcb_Document: {
+			beginCommandGroup: async () => 'cg-w',
+			commitCommandGroup: async () => false,
+			rollbackCommandGroup: async () => true,
+		},
+		pcb_Drc: {
+			getAllDifferentialPairs: async () => [],
+			getAllEqualLengthNetGroups: async () => [],
+			check: async () => [],
+		},
+		pcb_PrimitiveLine: {
+			getAll: async (net?: string) => {
+				seenNetArgs.push(net);
+				return lines
+					.filter(l => net === undefined || l.net === net)
+					.map(l => ({
+						getState_PrimitiveId: () => l.id,
+						getState_Net: () => l.net,
+						getState_Layer: () => l.layer,
+						getState_StartX: () => l.x1,
+						getState_StartY: () => l.y1,
+						getState_EndX: () => l.x2,
+						getState_EndY: () => l.y2,
+						getState_LineWidth: () => l.width,
+						getState_PrimitiveLock: () => false,
+					}));
+			},
+			// Simulate delete silently failing to drop nl-1 so residual warning fires.
+			delete: async (ids: string[]) => {
+				const del = new Set(ids);
+				for (let i = lines.length - 1; i >= 0; i--) {
+					if (del.has(lines[i].id) && lines[i].id !== 'nl-1')
+						lines.splice(i, 1);
+				}
+				return true;
+			},
+			create: async (net: string, layer: number, x1: number, y1: number, x2: number, y2: number, width: number) => {
+				const id = `new-${nextId++}`;
+				lines.push({ id, net, layer, x1, y1, x2, y2, width });
+				return id;
+			},
+		},
+		pcb_PrimitiveArc: {
+			getAll: async () => [],
+			delete: async () => true,
+			create: async () => `arc-${nextId++}`,
+		},
+	};
+	try {
+		const res: any = await runAction('pcb.beautify', {
+			scope: 'all',
+			drc: false,
+			rebuildPour: false,
+			dryRun: false,
+		});
+		// Delete sweep must pass undefined (never "") to getAll for netless tracks.
+		assert.ok(seenNetArgs.every(a => a === undefined), `unexpected getAll net args: ${JSON.stringify(seenNetArgs)}`);
+		assert.ok(Array.isArray(res.warnings) && res.warnings.some((w: string) => /commitCommandGroup returned false/.test(w)));
+		assert.ok(res.warnings.some((w: string) => /left \d+ unlocked track/.test(w)));
+	}
+	finally { delete (globalThis as any).eda; }
+});

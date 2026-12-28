@@ -21,6 +21,7 @@ import { silkSlotFacts, validSilkRect, type SilkLabel } from './pcb-silk-placeme
  */
 
 import { type BeautifyOptions, runBeautify } from './beautify';
+import { paceCanvas } from './runtime-pace';
 import { armDeadline, sleep } from './deadlines';
 import { exactJSON, preservedInstance } from './preserve-instance';
 import { type PinUnit, routePinsToUnits } from './multi-unit-pins';
@@ -15254,8 +15255,20 @@ const pcbPourRebuild: Handler = async (payload) => {
 		catch (err) {
 			throw edaError(err, `Failed to rebuild copper pours on layer(s) ${layers.join(',')}.`);
 		}
+		if (res === false) {
+			throw new ActionError(
+				ErrorCodes.EDA_CALL_FAILED,
+				`rebuildCopperRegionsByLayer returned false for layer(s) ${layers.join(',')}; verify pours via pcb.poured.list.`,
+			);
+		}
 		const hostReturnedArray = Array.isArray(res);
-		const rebuilt = Array.isArray(res) ? res.length : (res === true ? layers.length : 0);
+		if (!hostReturnedArray && res !== true) {
+			return {
+				result: { mode: 'by-layer', layers, rebuilt: 0, hostReturnedArray: false, unverified: true },
+				warnings: ['rebuildCopperRegionsByLayer returned an unverified empty response; verify materialized copper via pcb.poured.list.'],
+			};
+		}
+		const rebuilt = hostReturnedArray ? (res as unknown[]).length : layers.length;
 		return { result: { mode: 'by-layer', layers, rebuilt, hostReturnedArray } };
 	}
 
@@ -15302,9 +15315,13 @@ const pcbRatlinesList: Handler = async (payload) => {
 	const rec = (raw && typeof raw === 'object' && !Array.isArray(raw))
 		? raw as { items?: unknown; total?: unknown; hasMore?: unknown }
 		: null;
-	const rawItems: unknown[] = Array.isArray(raw)
-		? raw
-		: (Array.isArray(rec?.items) ? rec.items : []);
+	if (!Array.isArray(raw) && !(rec && Array.isArray(rec.items))) {
+		throw new ActionError(
+			ErrorCodes.EDA_CALL_FAILED,
+			'PCB ratlines inventory is unavailable or malformed (expected an array or { items: [...] }).',
+		);
+	}
+	const rawItems: unknown[] = Array.isArray(raw) ? raw : (rec!.items as unknown[]);
 	const total = (rec && typeof rec.total === 'number' && Number.isFinite(rec.total)) ? rec.total : rawItems.length;
 	const hasMore = rec ? Boolean(rec.hasMore) : false;
 
@@ -15313,14 +15330,37 @@ const pcbRatlinesList: Handler = async (payload) => {
 	const netSet = new Set<string>();
 	for (const entry of rawItems) {
 		const obj = (entry && typeof entry === 'object') ? entry as Record<string, unknown> : {};
-		const net = typeof obj.net === 'string'
-			? obj.net
-			: (typeof obj.netName === 'string' ? obj.netName : '');
+		const readGetter = (name: string): unknown => {
+			const fn = obj[name];
+			if (typeof fn !== 'function')
+				return undefined;
+			try { return (fn as () => unknown).call(obj); }
+			catch { return undefined; }
+		};
+		const getterNet = readGetter('getState_Net');
+		const net = typeof getterNet === 'string'
+			? getterNet
+			: (typeof obj.net === 'string'
+				? obj.net
+				: (typeof obj.netName === 'string' ? obj.netName : ''));
 		if (netFilter && net !== netFilter)
 			continue;
 		const plain: Record<string, unknown> = { net };
+		const getterFields: Array<[string, string]> = [
+			['primitiveId', 'getState_PrimitiveId'],
+			['layer', 'getState_Layer'],
+			['startX', 'getState_StartX'],
+			['startY', 'getState_StartY'],
+			['endX', 'getState_EndX'],
+			['endY', 'getState_EndY'],
+		];
+		for (const [key, getterName] of getterFields) {
+			const gv = readGetter(getterName);
+			if (gv === null || typeof gv === 'string' || typeof gv === 'number' || typeof gv === 'boolean')
+				plain[key] = gv;
+		}
 		for (const [k, v] of Object.entries(obj)) {
-			if (k === 'net' || k === 'netName')
+			if (k === 'net' || k === 'netName' || typeof v === 'function')
 				continue;
 			if (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')
 				plain[k] = v;
@@ -15394,7 +15434,9 @@ const pcbBeautify: Handler = async (payload) => {
 	catch (err) {
 		throw edaError(err, 'Failed to beautify PCB routing (ensure the PCB document is the active/foreground tab).');
 	}
-	return { result: summary };
+	return summary.warnings?.length
+		? { result: summary, warnings: summary.warnings }
+		: { result: summary };
 };
 
 // ─── PCB region (禁止区域 / 规则区域 keep-out) ────────────────────────
@@ -16397,7 +16439,11 @@ export const pcbRouteRipUp: Handler = async (payload) => {
 		fn: (ids: Array<string>) => Promise<boolean>,
 	): Promise<{ requested: number; ok: boolean }> => {
 		if (!ids.length) return { requested: 0, ok: true };
-		try { return { requested: ids.length, ok: await fn(ids) }; }
+		try {
+			const ok = await fn(ids);
+			await paceCanvas();
+			return { requested: ids.length, ok };
+		}
 		catch (err) { throw edaError(err, `Failed to delete ${kind} during rip-up.`); }
 	};
 	const linesRes = await ripDelete('tracks', lineIds, ids => eda.pcb_PrimitiveLine.delete(ids));
@@ -16757,7 +16803,10 @@ const pcbRouteDelete: Handler = async (payload) => {
 	for (const kind of ['track', 'arc', 'via'] as const) {
 		const batch = toDelete[kind];
 		if (!batch.length) continue;
-		try { results[`${kind}s`] = { requested: batch.length, ok: await deleters[kind](batch) }; }
+		try {
+			results[`${kind}s`] = { requested: batch.length, ok: await deleters[kind](batch) };
+			await paceCanvas();
+		}
 		catch (err) { throw edaError(err, `Failed to delete ${kind}s.`); }
 	}
 
@@ -16849,11 +16898,13 @@ const pcbRouteViaHop: Handler = async (payload) => {
 		const line = await eda.pcb_PrimitiveLine.create(net, lyr, x1, y1, x2, y2, lineWidth);
 		if (!line) throw new ActionError(ErrorCodes.EDA_CALL_FAILED, `via-hop: ${what} track creation returned no primitive (check layer ids).`);
 		created.tracks.push(line.getState_PrimitiveId());
+		await paceCanvas();
 	};
 	const mkVia = async (p: { x: number; y: number }, what: string) => {
 		const via = await eda.pcb_PrimitiveVia.create(net, p.x, p.y, holeDiameter, viaDiameter);
 		if (!via) throw new ActionError(ErrorCodes.EDA_CALL_FAILED, `via-hop: ${what} creation returned no primitive.`);
 		created.vias.push(via.getState_PrimitiveId());
+		await paceCanvas();
 	};
 	const mkBond = async (p: { x: number; y: number }, lyr: TPCB_LayersOfLine) => {
 		const h = bondSize / 2;
@@ -16861,6 +16912,7 @@ const pcbRouteViaHop: Handler = async (payload) => {
 		const fill = await eda.pcb_PrimitiveFill.create(lyr as unknown as TPCB_LayersOfFill, poly, net, 0 as unknown as EPCB_PrimitiveFillMode, undefined, false);
 		if (!fill) throw new ActionError(ErrorCodes.EDA_CALL_FAILED, 'via-hop: bond fill creation returned no primitive.');
 		created.fills.push(fill.getState_PrimitiveId());
+		await paceCanvas();
 	};
 
 	try {

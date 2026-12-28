@@ -101,10 +101,11 @@ type planApplyReport struct {
 }
 
 const (
-	planApplyLenTol         = 0.5  // mil of total length per net/layer
-	planApplyDeleteN        = 40   // ids per delete call
+	planApplyLenTol         = 0.5 // mil of total length per net/layer
+	planApplyDeleteN        = 40  // ids per delete call
 	planApplyMaxSweep       = 3
 	planApplyMinLineMil     = 0.1  // drop degenerate micro-segments (< 0.1 mil)
+	planApplyMinLineEps     = 1e-6 // IEEE-754 slack so exact 0.1 mil grid segments survive
 	planApplyMergeGuardDeg  = 1.5  // near-collinear vertex angle guard (degrees)
 	planApplyPremergeDevMil = 0.02 // max deviation from chord for pre-merge (mil)
 	planApplyWidthEps       = 0.01 // width match epsilon for pre-merge (mil)
@@ -162,7 +163,7 @@ func normalizePlanApplyLines(lines []planApplyTrack, vias []planApplyVia) []plan
 			Y2:    planApplyRound(l.Y2),
 			Width: l.Width,
 		}
-		if math.Hypot(s.X2-s.X1, s.Y2-s.Y1) < planApplyMinLineMil {
+		if math.Hypot(s.X2-s.X1, s.Y2-s.Y1) < planApplyMinLineMil-planApplyMinLineEps {
 			continue
 		}
 		k := planApplyNL{Net: s.Net, Layer: s.Layer}
@@ -176,6 +177,9 @@ func normalizePlanApplyLines(lines []planApplyTrack, vias []planApplyVia) []plan
 	var out []planApplyTrack
 	for _, k := range order {
 		segs := groups[k]
+		// Track all original vertices absorbed into each merged segment so
+		// chained pre-merges can never drift past planApplyPremergeDevMil.
+		interior := make([][]planApplyPt, len(segs))
 		for {
 			deg := map[string]int{}
 			incident := map[string][]int{}
@@ -187,11 +191,15 @@ func normalizePlanApplyLines(lines []planApplyTrack, vias []planApplyVia) []plan
 				incident[ka] = append(incident[ka], i)
 				incident[kb] = append(incident[kb], i)
 			}
-			merged := false
+			var candidates []string
 			for ptKey, d := range deg {
-				if d != 2 {
-					continue
+				if d == 2 {
+					candidates = append(candidates, ptKey)
 				}
+			}
+			sort.Strings(candidates)
+			merged := false
+			for _, ptKey := range candidates {
 				idxs := incident[ptKey]
 				if len(idxs) != 2 || idxs[0] == idxs[1] {
 					continue
@@ -223,14 +231,25 @@ func normalizePlanApplyLines(lines []planApplyTrack, vias []planApplyVia) []plan
 				dx1, dy1 := b.X-a.X, b.Y-a.Y
 				dx2, dy2 := c.X-b.X, c.Y-b.Y
 				l1, l2 := math.Hypot(dx1, dy1), math.Hypot(dx2, dy2)
-				if l1 < planApplyMinLineMil || l2 < planApplyMinLineMil {
+				if l1 < planApplyMinLineMil-planApplyMinLineEps || l2 < planApplyMinLineMil-planApplyMinLineEps {
 					continue
 				}
 				cosTheta := (dx1*dx2 + dy1*dy2) / (l1 * l2)
 				if cosTheta <= cosGuard {
 					continue
 				}
-				if segPtDist(b.X, b.Y, a.X, a.Y, c.X, c.Y) > planApplyPremergeDevMil {
+				candPts := make([]planApplyPt, 0, len(interior[i])+1+len(interior[j]))
+				candPts = append(candPts, interior[i]...)
+				candPts = append(candPts, b)
+				candPts = append(candPts, interior[j]...)
+				drifts := false
+				for _, pt := range candPts {
+					if segPtDist(pt.X, pt.Y, a.X, a.Y, c.X, c.Y) > planApplyPremergeDevMil {
+						drifts = true
+						break
+					}
+				}
+				if drifts {
 					continue
 				}
 				keep := i
@@ -247,7 +266,9 @@ func normalizePlanApplyLines(lines []planApplyTrack, vias []planApplyVia) []plan
 					Y2:    c.Y,
 					Width: s1.Width,
 				}
+				interior[keep] = candPts
 				segs = append(segs[:drop], segs[drop+1:]...)
+				interior = append(interior[:drop], interior[drop+1:]...)
 				merged = true
 				break
 			}
