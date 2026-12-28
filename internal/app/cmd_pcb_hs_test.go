@@ -1,0 +1,220 @@
+package app
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/zhoushoujianwork/easyeda-agent/pkg/pcbhs"
+)
+
+func writeTempJSON(t *testing.T, dir, name string, v any) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func sampleHSSnapshot() *boardSnapshot {
+	return &boardSnapshot{
+		Project:      "hs-test",
+		CopperLayers: 2,
+		Outline: &boardOutline{
+			BBox:   layoutBBox{MinX: -200, MinY: -200, MaxX: 1000, MaxY: 600},
+			Source: "bbox",
+		},
+		Components: []boardComp{
+			{
+				ID: "c1", Designator: "U1", Layer: 1, X: 0, Y: 0,
+				Availability: map[string]string{"pads": "available"},
+				Pads: []boardPad{
+					{ID: "p1", Number: "1", Net: "SIG", Layer: 1, X: 0, Y: 0, W: 20, H: 16, Shape: []any{"RECT", 20.0, 16.0, 0.0}},
+				},
+			},
+			{
+				ID: "c2", Designator: "U2", Layer: 1, X: 400, Y: 0,
+				Availability: map[string]string{"pads": "available"},
+				Pads: []boardPad{
+					{ID: "p2", Number: "1", Net: "SIG", Layer: 1, X: 400, Y: 0, W: 20, H: 16, Shape: []any{"RECT", 20.0, 16.0, 0.0}},
+				},
+			},
+		},
+		Copper: &boardCopperSnapshot{
+			Availability: map[string]string{
+				"routing": "available", "vias": "available", "pours": "available", "poured": "available", "fills": "available",
+			},
+			Lines: []any{
+				map[string]any{"primitiveId": "t1", "net": "SIG", "layer": 1.0, "startX": 0.0, "startY": 0.0, "endX": 200.0, "endY": 0.0, "lineWidth": 6.0},
+				// 45° acute bend back toward x=100, y=100 => blocking acid-trap!
+				map[string]any{"primitiveId": "t2", "net": "SIG", "layer": 1.0, "startX": 200.0, "startY": 0.0, "endX": 100.0, "endY": 100.0, "lineWidth": 6.0},
+			},
+			Arcs: []any{},
+			Vias: []any{},
+			Pours: []any{
+				map[string]any{
+					"primitiveId": "pour1", "net": "GND", "layer": 2.0,
+					"source": []any{"R", 0.0, 200.0, 400.0, 200.0},
+				},
+			},
+			Poured: []any{},
+			Fills:  []any{},
+		},
+	}
+}
+
+func TestPcbHsCLI_AcuteCornersRoundAndCheck(t *testing.T) {
+	dir := t.TempDir()
+	boardPath := writeTempJSON(t, dir, "board.json", sampleHSSnapshot())
+
+	// acute => exit 2 (blocking)
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"pcb", "hs", "acute", "--board", boardPath, "--json"}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for acute angle, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	var acute pcbhs.AcuteReport
+	if err := json.Unmarshal(out.Bytes(), &acute); err != nil {
+		t.Fatal(err)
+	}
+	if acute.Blocking != 1 {
+		t.Fatalf("expected 1 blocking acute angle, got %+v", acute)
+	}
+
+	// corners => exit 2 (4 right-angle corners on pour1)
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"pcb", "hs", "corners", "--board", boardPath, "--json"}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for rect pour corners, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+
+	// combined check => exit 2, verdict=fail
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"pcb", "hs", "check", "--board", boardPath, "--json"}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for combined check, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+
+	// round => generates rounded45 playbook in mil
+	specPath := writeTempJSON(t, dir, "round.json", map[string]any{
+		"mode": "rounded45", "net": "SIG", "layer": 1, "widthMm": 0.16, "radiusMm": 0.6,
+		"spine": []map[string]float64{{"x": 0, "y": 0}, {"x": 4, "y": 0}, {"x": 6, "y": 2}},
+	})
+	pbPath := filepath.Join(dir, "round.playbook.json")
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"pcb", "hs", "round", "--from", specPath, "--playbook", pbPath, "--json"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0 for round, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	pbRaw, err := os.ReadFile(pbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pb struct {
+		Units string           `json:"units"`
+		Steps []map[string]any `json:"steps"`
+	}
+	if err := json.Unmarshal(pbRaw, &pb); err != nil {
+		t.Fatal(err)
+	}
+	if pb.Units != "mil" || len(pb.Steps) != 3 {
+		t.Fatalf("expected 3 mil playbook steps (line+arc+line), got %+v", pb)
+	}
+
+	// fanout-propose
+	cfgPath := writeTempJSON(t, dir, "fanout.json", pcbhs.FanoutConfig{
+		RingGapMM: 0.05, DrillGapMM: 0.15, CopperGapMM: 0.12,
+		HoleCopperMM: 0.20, HoleHoleMM: 0.20, StepMM: 0.025, SearchMM: 0.50,
+	})
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"pcb", "hs", "fanout-propose", "--board", boardPath, "--pad", "U1.1", "--config", cfgPath, "--bends", "--json"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0 for fanout-propose, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	var fp struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &fp); err != nil || fp.Count == 0 {
+		t.Fatalf("expected fanout candidates, got count=%d err=%v out=%s", fp.Count, err, out.String())
+	}
+
+	// fanout-gate (no vias => exit 0)
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"pcb", "hs", "fanout-gate", "--board", boardPath, "--config", cfgPath, "--json"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0 for fanout-gate with no vias, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+
+	// tune-audit (no arcs => exit 0)
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"pcb", "hs", "tune-audit", "--board", boardPath, "--nets", "SIG", "--json"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0 for tune-audit with no flat crests, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+
+	// budget (U1.1 -> U2.1 is broken at (200,0)->(100,100), so hard group enters hardUnresolved => exit 2)
+	lim := 10.0
+	budgetCfgPath := writeTempJSON(t, dir, "budget.json", pcbhs.BudgetConfig{
+		Basis: "cli budget test",
+		Paths: map[string]pcbhs.PathSpec{
+			"SIG": {Segments: []pcbhs.PathSegmentSpec{{Net: "SIG", StartPad: "U1.1", EndPad: "U2.1"}}},
+		},
+		Groups: []pcbhs.TimingGroup{
+			{Name: "sig-len", Unit: "mm", Mode: "absolute", Members: []string{"SIG"}, Limit: &lim, Hard: true},
+		},
+	})
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"pcb", "hs", "budget", "--board", boardPath, "--config", budgetCfgPath, "--json"}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for hard-unresolved budget, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	var bg pcbhs.BudgetReport
+	if err := json.Unmarshal(out.Bytes(), &bg); err != nil || len(bg.HardUnresolved) != 1 {
+		t.Fatalf("expected 1 hardUnresolved entry, got %+v err=%v", bg, err)
+	}
+
+	// round mode=tune with concentric differential pair
+	tuneSpecPath := writeTempJSON(t, dir, "tune.json", map[string]any{
+		"mode": "tune", "layer": 1, "widthMm": 0.14,
+		"pitchesMm": []float64{0.90}, "radiiMm": []float64{0.45},
+		"limits": map[string]any{"maxHeightMm": 2.0, "minGapMm": 0.20, "preferredMm": 1.3},
+		"jobs": []map[string]any{{
+			"name": "DIFF", "layer": 1, "widthMm": 0.14,
+			"start": map[string]float64{"x": 0, "y": 0}, "end": map[string]float64{"x": 12, "y": 0},
+			"extraMm": 3.0, "side": 1, "leadMm": 1.0, "tailMm": 1.0,
+			"leftNet": "DP", "rightNet": "DN", "pairGapMm": 0.18,
+		}},
+	})
+	tunePBPath := filepath.Join(dir, "tune.playbook.json")
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"pcb", "hs", "round", "--from", tuneSpecPath, "--playbook", tunePBPath, "--json"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0 for round mode=tune, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	tuneRaw, err := os.ReadFile(tunePBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tunePB struct {
+		Units string           `json:"units"`
+		Steps []map[string]any `json:"steps"`
+	}
+	if err := json.Unmarshal(tuneRaw, &tunePB); err != nil || tunePB.Units != "mil" || len(tunePB.Steps) == 0 {
+		t.Fatalf("unexpected tune playbook: units=%q steps=%d err=%v", tunePB.Units, len(tunePB.Steps), err)
+	}
+}
