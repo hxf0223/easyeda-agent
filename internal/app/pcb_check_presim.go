@@ -119,6 +119,8 @@ type pcbCheckOptions struct {
 	DisablePreSim bool
 	PreSimAll     bool
 	PreSimConfig  pcbPreSimConfig
+	Digest        bool
+	OutFullPath   string
 }
 
 // pcbPreSimConfig is the overrideable configuration (`--pre-sim-config <json>`).

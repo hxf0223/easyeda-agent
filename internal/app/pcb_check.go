@@ -2049,7 +2049,18 @@ func runPcbCheckWithOptions(cfg *appConfig, window string, couplingW float64, ch
 		return err
 	}
 
-	if asJSON {
+	if opts.OutFullPath != "" {
+		if werr := writeFullJSONFile(opts.OutFullPath, rep); werr != nil {
+			return werr
+		}
+	}
+	if opts.Digest {
+		out, merr := marshalPcbCheckDigest(buildPcbCheckDigest(*rep, opts.OutFullPath))
+		if merr != nil {
+			return merr
+		}
+		fmt.Fprintln(stdout, string(out))
+	} else if asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(rep); err != nil {

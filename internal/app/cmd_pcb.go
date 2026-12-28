@@ -133,12 +133,12 @@ func checkPcbStackupResponse(data []byte) error {
 }
 
 // PCB DRC's native verdict is independent of a successful action round-trip.
-// An absent or malformed verdict cannot prove that the board passed.
+// An absent, incomplete, or malformed verdict cannot prove that the board passed.
 func pcbDrcVerdictError(result map[string]any) error {
-	passed, known := result["passed"].(bool)
-	if !known {
-		return fmt.Errorf("pcb drc: native verdict unavailable (boolean passed required); preserve the returned result")
+	if incomplete, reason := detectDrcIncomplete(result); incomplete {
+		return fmt.Errorf("pcb drc: native verdict incomplete (%s); preserve the returned result", reason)
 	}
+	passed := result["passed"] == true
 	if !passed {
 		if summary := drcRuleSummary(flattenDrcResult(result)); summary != "" {
 			return fmt.Errorf("pcb drc: native verdict failed (%s); inspect the returned violations", summary)
@@ -562,7 +562,8 @@ func newPcbCmd(cfg *appConfig, stdout, stderr io.Writer) *cobra.Command {
 	// pcb.* actions target the project's PCB window (domain→documentType), so
 	// `pcb drc` and `sch drc` never cross-fire.
 	{
-		var strict, flatJSON bool
+		var strict, flatJSON, digest bool
+		var outFull string
 		var timeoutSec int
 		c := &cobra.Command{
 			Use:   "drc",
@@ -584,6 +585,10 @@ occluded EasyEDA window never finishes DRC's canvas recompute, so on timeout bri
 the window to the FOREGROUND and run once — do NOT retry in a loop (each retry
 piles another recompute onto the webview and makes it worse).
 
+--digest prints a compact (<5KB) summary with hex primitive IDs stripped and
+Hole-to-Hole counts split into same-net / cross-net / unknown. --out-full <path>
+writes the complete flattened report + nativeResult silently to disk.
+
 Both output modes exit non-zero when the native verdict is false or unavailable,
 with the result preserved on stdout. --json also retains the original result in
 nativeResult so unrecognized native detail is not silently discarded, and keeps
@@ -594,6 +599,7 @@ response-shape failures preserve the original response instead of a flat report.
 			Example: `  easyeda pcb drc
   easyeda pcb drc --strict
   easyeda pcb drc --json                  # flat rows, coordinates in mil
+  easyeda pcb drc --digest --out-full drc-full.json
   easyeda pcb drc --json --timeout 120    # allow a heavy board 2 minutes`,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				var payload map[string]any
@@ -603,7 +609,7 @@ response-shape failures preserve the original response instead of a flat report.
 				timeout := time.Duration(timeoutSec) * time.Second
 				var response bytes.Buffer
 				err := dispatchTimed(cfg, "pcb.drc.check", window, payload, timeout, &response, stderr)
-				if !flatJSON || err != nil {
+				if (!flatJSON && !digest) || err != nil {
 					if _, writeErr := stdout.Write(response.Bytes()); writeErr != nil {
 						return writeErr
 					}
@@ -618,35 +624,50 @@ response-shape failures preserve the original response instead of a flat report.
 					CreatedAt string         `json:"createdAt"`
 				}
 				if err := json.Unmarshal(response.Bytes(), &envelope); err != nil {
-					if flatJSON {
+					if flatJSON || digest {
 						if _, writeErr := stdout.Write(response.Bytes()); writeErr != nil {
 							return writeErr
 						}
 					}
 					return fmt.Errorf("decode PCB DRC verdict: %w", err)
 				}
-				if !flatJSON {
-					return pcbDrcVerdictError(envelope.Result)
-				}
 				// Keep the document identity so drc.json alone says which board
 				// it judged (#407).
-				report := struct {
-					Context   *actionContext `json:"context,omitempty"`
-					WindowID  string         `json:"windowId,omitempty"`
-					CreatedAt string         `json:"createdAt,omitempty"`
-					drcFlatReport
-					NativeResult map[string]any `json:"nativeResult"`
-				}{envelope.Context, envelope.WindowID, envelope.CreatedAt, flattenDrcResult(envelope.Result), envelope.Result}
-				out, err := json.MarshalIndent(report, "", "  ")
-				if err != nil {
-					return err
+				if outFull != "" || flatJSON {
+					report := struct {
+						Context   *actionContext `json:"context,omitempty"`
+						WindowID  string         `json:"windowId,omitempty"`
+						CreatedAt string         `json:"createdAt,omitempty"`
+						drcFlatReport
+						NativeResult map[string]any `json:"nativeResult"`
+					}{envelope.Context, envelope.WindowID, envelope.CreatedAt, flattenDrcResult(envelope.Result), envelope.Result}
+					if outFull != "" {
+						if werr := writeFullJSONFile(outFull, report); werr != nil {
+							return werr
+						}
+					}
+					if flatJSON && !digest {
+						out, merr := json.MarshalIndent(report, "", "  ")
+						if merr != nil {
+							return merr
+						}
+						fmt.Fprintln(stdout, string(out))
+					}
 				}
-				fmt.Fprintln(stdout, string(out))
+				if digest {
+					out, merr := marshalDrcDigest(buildDrcDigest(envelope.Result, outFull))
+					if merr != nil {
+						return merr
+					}
+					fmt.Fprintln(stdout, string(out))
+				}
 				return pcbDrcVerdictError(envelope.Result)
 			},
 		}
 		c.Flags().BoolVar(&strict, "strict", false, "treat warnings as errors")
 		c.Flags().BoolVar(&flatJSON, "json", false, "flat one-row-per-violation JSON, coordinates in mil")
+		c.Flags().BoolVar(&digest, "digest", false, "print a compact (<5KB) sanitized summary with hex primitive IDs stripped")
+		c.Flags().StringVar(&outFull, "out-full", "", "write the complete flat DRC report + nativeResult silently to disk")
 		c.Flags().IntVar(&timeoutSec, "timeout", 60, "seconds to wait for the DRC round-trip")
 		pcb.AddCommand(c)
 	}
@@ -4363,9 +4384,9 @@ short/overlap/off-board errors still exit non-zero.`,
 	// asymmetry, duplicated overlapping copper — purely from placed primitives
 	// (tracks + vias + pads). Read-only. Core in pcb_check.go.
 	{
-		var strict, asJSON, preSim, preSimAll bool
+		var strict, asJSON, digest, preSim, preSimAll bool
 		var couplingW float64
-		var checkSpecPath, preSimConfigPath string
+		var checkSpecPath, preSimConfigPath, outFullPath string
 		c := &cobra.Command{
 			Use:   "check",
 			Short: "DFM audit: acute angles / dangling copper / bad vias / neck-down / 3W coupling (read-only)",
@@ -4505,7 +4526,12 @@ Pre-simulation heuristic layer (default ON, high/medium-confidence subset only):
 						return perr
 					}
 				}
-				opts := pcbCheckOptions{DisablePreSim: !preSim, PreSimAll: preSimAll}
+				opts := pcbCheckOptions{
+					DisablePreSim: !preSim,
+					PreSimAll:     preSimAll,
+					Digest:        digest,
+					OutFullPath:   outFullPath,
+				}
 				if preSimAll && !preSim {
 					return fmt.Errorf("--pre-sim-all requires the pre-sim layer (remove --pre-sim=false)")
 				}
@@ -4528,6 +4554,8 @@ Pre-simulation heuristic layer (default ON, high/medium-confidence subset only):
 		}
 		c.Flags().BoolVar(&strict, "strict", false, "exit non-zero when there are issues (gate mode)")
 		c.Flags().BoolVar(&asJSON, "json", false, "emit the report as JSON")
+		c.Flags().BoolVar(&digest, "digest", false, "print a compact (<5KB) sanitized summary with hex primitive IDs stripped")
+		c.Flags().StringVar(&outFullPath, "out-full", "", "write the complete pcb check JSON report silently to disk")
 		c.Flags().Float64Var(&couplingW, "coupling-w", 3.0, "3W-rule factor: flag different-net parallel traces closer than this × trace width")
 		c.Flags().BoolVar(&preSim, "pre-sim", true, "run the separate advisory pre-simulation layer (default ON, high/medium confidence only; disable with --pre-sim=false)")
 		c.Flags().BoolVar(&preSimAll, "pre-sim-all", false, "also include low-confidence name-heuristic rules in the pre-sim layer")
