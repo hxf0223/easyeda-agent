@@ -46,3 +46,55 @@ for (const scenario of ['clean','error','boolean-detail','missing-detail','throw
   } finally {g.eda=old;}
  });
 }
+
+test('DRC flattens V4.1.99 primitives[] detail for SHOWDANDLING/SHOWNC/SHOWCOMPONENTOVERLAP and empty groups', async () => {
+ const g = globalThis as unknown as { eda: unknown }; const old = g.eda;
+ const rawPayload = [
+  {
+   type: 'warn',
+   rule: 'SHOWDANDLING',
+   primitives: [
+    { primitiveId: 'p1', sheet: 'MCU', name: '$1N14' },
+    { primitiveId: 'p2', sheet: 'POWER', name: 'VBAT_RAW' },
+   ],
+  },
+  {
+   type: 'error',
+   rule: 'SHOWCOMPONENTOVERLAP',
+   primitives: [{ primitiveId: 'p3', sheet: 'S1', name: 'R1' }],
+  },
+  { type: 'warn', rule: 'SHOWNC', primitives: [] },
+ ];
+ g.eda = { sch_Drc: { check: async (_s: boolean, _u: boolean, verbose: boolean) => (verbose ? rawPayload : false) } };
+ try {
+  const { result: r } = await runAction('schematic.drc.check', { strict: false, includeVerboseError: true });
+  assert.equal(r?.passed, false);
+  assert.equal(r?.nativePassed, false);
+  assert.equal(r?.countsAvailable, true);
+  assert.equal(r?.detailsAvailable, true);
+  assert.deepEqual(r?.summary, { fatal: 0, error: 1, warn: 2, info: 0, unknown: 0, total: 3 });
+  assert.equal(r?.fatal, 1);
+  const violations = r?.violations as Array<Record<string, unknown>>;
+  assert.equal(violations.length, 3);
+  assert.equal(violations[0].rule, 'SHOWDANDLING');
+  assert.equal(violations[0].sheet, 'MCU');
+  assert.equal(violations[0].name, '$1N14');
+  assert.deepEqual(violations[0].primitiveIds, ['p1']);
+  assert.equal(violations[2].rule, 'SHOWCOMPONENTOVERLAP');
+  assert.equal(violations[2].level, 'error');
+  assert.deepEqual(r?.raw, rawPayload);
+ } finally { g.eda = old; }
+});
+
+test('DRC treats empty primitives[] groups as zero violations with detailsAvailable=true', async () => {
+ const g = globalThis as unknown as { eda: unknown }; const old = g.eda;
+ g.eda = { sch_Drc: { check: async (_s: boolean, _u: boolean, verbose: boolean) => (verbose ? [{ type: 'warn', rule: 'SHOWNC', primitives: [] }] : true) } };
+ try {
+  const { result: r } = await runAction('schematic.drc.check', {});
+  assert.equal(r?.passed, true);
+  assert.equal(r?.countsAvailable, true);
+  assert.equal(r?.detailsAvailable, true);
+  assert.deepEqual(r?.summary, { fatal: 0, error: 0, warn: 0, info: 0, unknown: 0, total: 0 });
+  assert.equal((r?.violations as unknown[]).length, 0);
+ } finally { g.eda = old; }
+});

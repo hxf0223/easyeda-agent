@@ -193,7 +193,9 @@ export function serializeComponent(component: SchComponent): Record<string, unkn
  */
 function serializePin(pin: SchPin): Record<string, unknown> {
 	const readOtherProperty = (pin as unknown as { getState_OtherProperty?: () => Record<string, string | number | boolean> | undefined }).getState_OtherProperty;
-	return {
+	const readPinType = (pin as unknown as { getState_pinType?: () => unknown }).getState_pinType;
+	const pinType = typeof readPinType === 'function' ? readPinType.call(pin) : undefined;
+	const out: Record<string, unknown> = {
 		primitiveId: pin.getState_PrimitiveId(),
 		pinNumber: pin.getState_PinNumber(),
 		pinName: pin.getState_PinName(),
@@ -207,6 +209,8 @@ function serializePin(pin: SchPin): Record<string, unknown> {
 		// keeps historical recorded fixtures readable.
 		otherProperty: typeof readOtherProperty === 'function' ? readOtherProperty.call(pin) : undefined,
 	};
+	if (pinType !== undefined) out.pinType = pinType;
+	return out;
 }
 
 /** Read-only connectivity inventory for the page that was active at request time. */
@@ -1487,12 +1491,21 @@ export const schematicComponentsList: Handler = async (payload) => {
 	// Tag pages BEFORE the main getAll so the active-page cycling doesn't disturb
 	// the component set we ultimately serialize.
 	const pageById = tagPages ? await tagComponentPages(allPages) : null;
+	const componentTypeFilter = optionalString(payload, 'componentType');
 	let components;
 	try {
-		components = await eda.sch_PrimitiveComponent.getAll(undefined, allPages);
+		components = await eda.sch_PrimitiveComponent.getAll(
+			componentTypeFilter as ESCH_PrimitiveComponentType | undefined,
+			allPages,
+		);
 	}
 	catch (err) {
 		throw edaError(err, 'Failed to list schematic components.');
+	}
+	if (componentTypeFilter) {
+		components = components.filter(
+			c => String(c.getState_ComponentType?.() ?? '') === componentTypeFilter,
+		);
 	}
 
 	// When pins are requested, also resolve each pin's CURRENT net from the
@@ -4366,6 +4379,8 @@ interface DrcViolation {
 	level: DrcSeverity;
 	type?: string;
 	rule?: string;
+	sheet?: string;
+	name?: string;
 	message?: string;
 	primitiveIds?: Array<string>;
 	designators?: Array<string>;
@@ -4460,6 +4475,33 @@ function flattenDrcNodes(
 		return;
 	}
 
+	// V4.1.99+ schematic DRC returns `{ type, rule, primitives: [{ primitiveId, sheet, name }] }`.
+	if (Array.isArray(obj.primitives)) {
+		if (obj.primitives.length === 0) return;
+		for (const item of obj.primitives) {
+			if (item == null || typeof item !== 'object') continue;
+			const prim = item as Record<string, unknown>;
+			const primSheet = firstString(prim, ['sheet', 'page', 'pageName']);
+			const primName = firstString(prim, ['name', 'net', 'netName']);
+			const primMessage = firstString(prim, ['message', 'text', 'desc', 'description']) ?? primName;
+			out.push({
+				level: classifyDrcSeverity(type),
+				type,
+				rule,
+				sheet: primSheet,
+				name: primName,
+				message: primMessage,
+				primitiveIds: collectStrings(prim, ['primitiveIds', 'primitiveId', 'id']),
+				designators: collectStrings(prim, ['designators', 'designator']),
+				x: firstNumber(prim, ['x', 'posX']),
+				y: firstNumber(prim, ['y', 'posY']),
+				count: undefined,
+				raw: prim,
+			});
+		}
+		return;
+	}
+
 	// Leaf node — project the known fields, keep the raw object intact.
 	const message = firstString(obj, ['message', 'text', 'desc', 'description', 'detail', 'info', 'tip']);
 	const primitiveIds = collectStrings(obj, ['primitiveIds', 'primitiveId', 'objs', 'obj1', 'obj2', 'ids']);
@@ -4548,9 +4590,12 @@ const schematicDrcCheck: Handler = async (payload) => {
 		throw new ActionError(ErrorCodes.EDA_CALL_FAILED, 'DRC returned an unsupported detailed result; counts are unavailable.');
 	}
 	const normalized = normalizeDrc(raw);
+	const hasPrimitivesGroup = raw.some(n => n != null && typeof n === 'object' && Array.isArray((n as Record<string, unknown>).primitives));
 	return { result: { ...normalized, passed: nativePassed, nativePassed, strict,
 		countsAvailable: true,
-		detailsAvailable: raw.length === 0 || (normalized.violations.length > 0 && normalized.violations.every(v => v.count === undefined)),
+		detailsAvailable: raw.length === 0
+			|| (normalized.violations.length === 0 && hasPrimitivesGroup)
+			|| (normalized.violations.length > 0 && normalized.violations.every(v => v.count === undefined)),
 		// These are two sequential SDK reads, not an atomic snapshot.
 		verdictSource: 'boolean-overload',
 	} };

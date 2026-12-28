@@ -133,4 +133,49 @@ func TestParseDrcReportRejectsCoverageContradictions(t *testing.T) {
 	}
 }
 
+func TestParseAndRenderDrcV4PrimitivesDetail(t *testing.T) {
+	result := map[string]any{
+		"passed":       false,
+		"nativePassed": false,
+		"strict":       false,
+		"fatal":        float64(1),
+		"summary": map[string]any{
+			"fatal": float64(0), "error": float64(1), "warn": float64(1),
+			"info": float64(0), "unknown": float64(0), "total": float64(2),
+		},
+		"violations": []any{
+			map[string]any{
+				"level": "warn", "type": "warn", "rule": "SHOWDANDLING",
+				"sheet": "MCU", "name": "$1N14", "message": "$1N14",
+				"primitiveIds": []any{"p1"},
+			},
+			map[string]any{
+				"level": "error", "type": "error", "rule": "SHOWCOMPONENTOVERLAP",
+				"sheet": "S1", "name": "R1", "message": "R1",
+				"primitiveIds": []any{"p2"},
+			},
+		},
+		"countsAvailable":  true,
+		"detailsAvailable": true,
+	}
+	rep, err := parseDrcReport(result)
+	if err != nil {
+		t.Fatalf("parse V4 DRC: %v", err)
+	}
+	if !rep.DetailsAvailable || len(rep.Violations) != 2 {
+		t.Fatalf("unexpected V4 DRC parse result: %+v", rep)
+	}
+	if rep.Violations[0].Sheet != "MCU" || rep.Violations[0].Name != "$1N14" {
+		t.Fatalf("lost V4 sheet/name: %+v", rep.Violations[0])
+	}
+	var buf bytes.Buffer
+	renderDrcReport(rep, false, &buf)
+	out := buf.String()
+	for _, want := range []string{"SHOWDANDLING", "(MCU)", "$1N14", "[p1]", "SHOWCOMPONENTOVERLAP", "(S1)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("render missing %q\n--- output ---\n%s", want, out)
+		}
+	}
+}
+
 func intp(n int) *int { return &n }

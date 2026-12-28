@@ -48,3 +48,35 @@ WebAssembly, embedded through go-pdfium and run by wazero.
   Source:  https://github.com/tetratelabs/wazero        License: Apache-2.0
 
 Used unmodified as Go modules; the release binaries contain the PDFium module.
+
+────────────────────────────────────────────────────────────────────────
+easyeda-schematic-review-skill
+────────────────────────────────────────────────────────────────────────
+只读原理图语义设计审查规则引擎、18 域审查清单、BOM 核对、分包证据审查、
+防错框 SVG 裁剪与离线单文件 HTML 报告设计。
+
+  Source:   https://github.com/easyeda/easyeda-schematic-review-skill
+  Baseline: e025efc9dae1bd7018b4184426a0ee234ba2f811 (0.0.2 + Unreleased)
+  License:  Apache License 2.0
+
+Absorbed into this project as the pure Go package `pkg/schreview`, CLI commands
+`easyeda sch review` / `easyeda bom check`, and Skill reference
+`.agents/skills/easyeda-agent/references/schematic-review.md`.
+
+Changes made vs. upstream (per Apache-2.0 §4b):
+  • Ported from Node.js 18+ to a zero-Node, cobra-free Go package (`pkg/schreview`)
+    with `go:embed` message catalogs and report assets.
+  • Removed `bridge.mjs` / `run-api-gateway` (49620–49629) raw JS execution and
+    `cli-transport.mjs` desktop CLI transport; live collection runs strictly
+    through existing typed actions (`easyeda` daemon ports 60832–60841).
+  • Added explicit `InputCapabilities` for degraded `connectivity.Document` IR
+    (`--from`) input, `<5KB` sanitized `--digest` output, `--ignore-rules` /
+    `--ignore-file` auditing, BOM `ref`/`mpn` header compatibility, and
+    general circuit topology refinements (Chinese library descriptions, high-side
+    bootstrap gate drives, milliohm shunts, Buck FB damping resistors, SW->L->C
+    output caps, active-low single-ended net names).
+  • Replaced JS HTML string assembly with Go `html/template` auto-escaping.
+
+Licensing: this project is MIT-licensed as a whole (see `LICENSE`), except the
+Apache-2.0 derived files under `pkg/schreview/`, which remain under Apache
+License 2.0. A verbatim copy of that license sits at `pkg/schreview/LICENSE`.

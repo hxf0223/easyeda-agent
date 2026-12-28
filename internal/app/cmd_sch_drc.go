@@ -19,6 +19,8 @@ type drcViolation struct {
 	Level        string          `json:"level"`
 	Type         string          `json:"type,omitempty"`
 	Rule         string          `json:"rule,omitempty"`
+	Sheet        string          `json:"sheet,omitempty"`
+	Name         string          `json:"name,omitempty"`
 	Message      string          `json:"message,omitempty"`
 	PrimitiveIDs []string        `json:"primitiveIds,omitempty"`
 	Designators  []string        `json:"designators,omitempty"`
@@ -170,6 +172,9 @@ func renderDrcReport(rep drcReport, verbose bool, w io.Writer) {
 			msg = fmt.Sprintf("%d issue(s) — EDA returned no per-item detail", *v.Count)
 		}
 		line := fmt.Sprintf("  %-5s  %s  %s", tag, rule, msg)
+		if v.Sheet != "" {
+			line += fmt.Sprintf("  (%s)", v.Sheet)
+		}
 		if v.X != nil && v.Y != nil {
 			line += fmt.Sprintf("  @(%.2f,%.2f)", *v.X, *v.Y)
 		}

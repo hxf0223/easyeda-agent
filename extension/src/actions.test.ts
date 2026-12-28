@@ -6643,3 +6643,73 @@ test('pcb.beautify surfaces summary.warnings at top level and deletes netless tr
 	}
 	finally { delete (globalThis as any).eda; }
 });
+
+test('schematic.components.list filters componentType and exposes optional pinType with capability guard', async () => {
+	const g = globalThis as any;
+	const old = g.eda;
+	const seenArgs: Array<unknown[]> = [];
+	const makeComp = (id: string, type: string, des: string) => ({
+		getState_PrimitiveId: () => id,
+		getState_ComponentType: () => type,
+		getState_Designator: () => des,
+		getState_Name: () => des,
+		getState_X: () => 0,
+		getState_Y: () => 0,
+		getState_Rotation: () => 0,
+		getState_Mirror: () => false,
+		getState_Net: () => '',
+		getState_SubPartName: () => '',
+		getState_AddIntoBom: () => true,
+		getState_AddIntoPcb: () => true,
+		getState_UniqueId: () => `u-${id}`,
+		getState_Manufacturer: () => '',
+		getState_ManufacturerId: () => '',
+		getState_Supplier: () => '',
+		getState_SupplierId: () => '',
+		getState_Component: () => null,
+		getState_Symbol: () => null,
+		getState_Footprint: () => null,
+		getState_OtherProperty: () => ({}),
+	});
+	const allItems = [
+		makeComp('c1', 'part', 'U1'),
+		makeComp('c2', 'netflag', 'GND'),
+		makeComp('c3', 'part', 'R1'),
+	];
+	g.eda = {
+		sch_PrimitiveComponent: {
+			// Intentionally ignore the first arg to verify fallback filtering too.
+			getAll: async (typeArg: unknown, allPagesArg: unknown) => {
+				seenArgs.push([typeArg, allPagesArg]);
+				return allItems;
+			},
+			getAllPinsByPrimitiveId: async (id: string) => [
+				{
+					getState_PrimitiveId: () => `${id}-p1`,
+					getState_PinNumber: () => '1',
+					getState_PinName: () => 'VDD',
+					getState_X: () => 0,
+					getState_Y: () => 0,
+					getState_Rotation: () => 0,
+					getState_NoConnected: () => false,
+					...(id === 'c1' ? { getState_pinType: () => 'POWER' } : {}),
+				},
+			],
+		},
+	};
+	try {
+		const { result } = await schematicComponentsList({
+			allPages: false,
+			componentType: 'part',
+			includePins: true,
+			includePinNets: false,
+		});
+		assert.deepEqual(seenArgs, [['part', false]]);
+		const comps = result?.components as Array<Record<string, any>>;
+		assert.equal(comps.length, 2);
+		assert.deepEqual(comps.map(c => c.designator), ['U1', 'R1']);
+		assert.equal(comps[0].pins[0].pinType, 'POWER');
+		assert.equal('pinType' in comps[1].pins[0], false);
+	}
+	finally { g.eda = old; }
+});

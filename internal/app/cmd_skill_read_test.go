@@ -101,6 +101,14 @@ func TestSkillReadRoutesAllStagesToExistingPublicChapters(t *testing.T) {
 			t.Fatalf("%s: %v", stage, err)
 		}
 	}
+	idx, err := readSkillStage(root, "sch-review")
+	if err != nil {
+		t.Fatalf("sch-review read: %v", err)
+	}
+	indexed := skillStageIndex(idx)
+	if len(indexed.Index) != 2 || indexed.Index[0].Path != "references/schematic-review.md" || len(indexed.Index[0].Sections) < 3 {
+		t.Fatalf("unexpected sch-review index: %+v", indexed.Index)
+	}
 }
 
 func TestSkillReadIndexAndSections(t *testing.T) {

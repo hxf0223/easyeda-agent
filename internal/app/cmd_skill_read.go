@@ -19,6 +19,7 @@ import (
 var skillStageChapters = map[string][]string{
 	"requirements": {"references/design-flow.md", "references/design-decisions.md", "references/part-selection.md"},
 	"schematic":    {"references/schematic-data.md", "references/auto-layout-sop.md", "references/schematic-placement.md", "references/schematic-wiring.md"},
+	"sch-review":   {"references/schematic-review.md", "references/schematic.md"},
 	"pcb-init":     {"references/pcb-config.md", "references/pcb-layout.md", "references/pcb-design-rules.md"},
 	"pcb-layout":   {"references/pcb-layout.md", "references/pcb-design-rules.md"},
 	"pcb-routing":  {"references/pcb-routing.md", "references/pcb-design-rules.md"},
@@ -79,7 +80,7 @@ func newSkillReadCmd(stdout io.Writer) *cobra.Command {
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, ok := skillStageChapters[stage]; !ok {
-				return fmt.Errorf("unknown Skill stage %q; use requirements|schematic|pcb-init|pcb-layout|pcb-routing|check|enclosure|delivery", stage)
+				return fmt.Errorf("unknown Skill stage %q; use requirements|schematic|sch-review|pcb-init|pcb-layout|pcb-routing|check|enclosure|delivery", stage)
 			}
 			if index && len(sections) > 0 {
 				return fmt.Errorf("use either --index or --section")

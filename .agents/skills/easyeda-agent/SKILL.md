@@ -85,7 +85,7 @@ metadata:
 
 只加载当前任务需要的参考；命令参数以当前 CLI help 为准。
 
-应用集成可用 `easyeda skill read --stage requirements|schematic|pcb-init|pcb-layout|pcb-routing|check|enclosure|delivery`
+应用集成可用 `easyeda skill read --stage requirements|schematic|sch-review|pcb-init|pcb-layout|pcb-routing|check|enclosure|delivery`
 离线取得本入口与对应阶段章节的实际全文、版本和 SHA256。读取缺章即失败，不以摘要替代。
 长会话可加 `--index` 只取本入口全文和各章标题目录（序号、层级、字符数），再用
 `--section references/<章>.md#<序号>`（可重复；只写章路径即整章）读取本次工作需要的小节；没读到的规则不能当作已遵守。
@@ -97,6 +97,7 @@ metadata:
 | 需求、选型与设计取舍 | [设计流程](references/design-flow.md)、[决策参考](references/design-decisions.md)、[器件选型](references/part-selection.md) |
 | 原理图数据、布局与 Apply | [数据契约](references/schematic-data.md)、[执行步骤](references/auto-layout-sop.md) |
 | 原理图检查或局部修复 | [原理图](references/schematic.md)、[放置](references/schematic-placement.md)、[连接](references/schematic-wiring.md) |
+| 原理图语义设计审查 / 审图 / BOM 交叉核对 | [原理图语义审查](references/schematic-review.md)（`easyeda sch review` / `easyeda bom check`，高密板加 `--digest`） |
 | 按考试评分细则出板（规则→布局→布线→泪滴→丝印） | [考试推荐流程](references/exam-pcb-workflow.md) |
 | PCB 布局与机械 | [PCB](references/pcb.md)、[布局](references/pcb-layout.md) |
 | PCB 布线、铺铜与禁布区 | [布线](references/pcb-routing.md) |
