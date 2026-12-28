@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +21,59 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/zhoushoujianwork/easyeda-agent/internal/protocol"
 )
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// startDaemonWithOptions runs a daemon on a free port with caller-supplied
+// options (overriding Host/Port/Version/ArtifactDir defaults) and captures logs.
+func startDaemonWithOptions(t *testing.T, opts Options) (string, *syncBuffer, func()) {
+	t.Helper()
+	port := freePort(t)
+	if opts.Host == "" {
+		opts.Host = "127.0.0.1"
+	}
+	opts.PortStart = port
+	opts.PortEnd = port
+	if opts.Version == "" {
+		opts.Version = "0.1.0-test"
+	}
+	if opts.ArtifactDir == "" {
+		opts.ArtifactDir = t.TempDir()
+	}
+	srv := New(opts)
+	var logBuf syncBuffer
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx, &logBuf) }()
+
+	base := fmt.Sprintf("127.0.0.1:%d", port)
+	waitForHealth(t, "http://"+base+"/health")
+
+	return base, &logBuf, func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("daemon did not shut down within timeout")
+		}
+	}
+}
 
 // startDaemon runs a daemon on a free port and returns its host:port and a
 // cleanup func that shuts it down.
@@ -400,6 +455,142 @@ func TestLogFrameIsHandledGracefully(t *testing.T) {
 		if pong.ID == "hb-after-log" {
 			return
 		}
+	}
+}
+
+func sendPingAndWaitPong(t *testing.T, ctx context.Context, c *websocket.Conn, id string) {
+	t.Helper()
+	if err := wsjson.Write(ctx, c, protocol.Ping{Type: protocol.TypePing, ID: id}); err != nil {
+		t.Fatalf("send ping %q: %v", id, err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if time.Now().After(deadline) {
+			t.Fatalf("no pong received for %q", id)
+		}
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("read pong %q: %v", id, err)
+		}
+		var typed protocol.Typed
+		if json.Unmarshal(data, &typed) != nil || typed.Type != protocol.TypePong {
+			continue
+		}
+		var pong protocol.Pong
+		if err := json.Unmarshal(data, &pong); err != nil {
+			t.Fatalf("decode pong %q: %v", id, err)
+		}
+		if pong.ID == id {
+			return
+		}
+	}
+}
+
+func waitForLog(t *testing.T, logBuf *syncBuffer, substr string, timeout time.Duration) string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		s := logBuf.String()
+		if strings.Contains(s, substr) {
+			return s
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for log %q; got:\n%s", substr, s)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestPingFrameIsNotLogged(t *testing.T) {
+	base, logBuf, cleanup := startDaemonWithOptions(t, Options{})
+	c := dialConnector(t, base, "win-quiet-ping")
+	waitForWindow(t, base, "win-quiet-ping")
+
+	ctx := t.Context()
+	if err := wsjson.Write(ctx, c, protocol.ContextMessage{
+		Type:         protocol.TypeContext,
+		WindowID:     "win-quiet-ping",
+		ProjectUUID:  "proj-1",
+		ProjectName:  "demo",
+		DocumentType: "schematic",
+	}); err != nil {
+		t.Fatalf("send context: %v", err)
+	}
+	sendPingAndWaitPong(t, ctx, c, "hb-1")
+	sendPingAndWaitPong(t, ctx, c, "hb-2")
+
+	_ = c.Close(websocket.StatusNormalClosure, "")
+	waitForLog(t, logBuf, "closed", 3*time.Second)
+	cleanup()
+
+	logs := logBuf.String()
+	for _, want := range []string{"connector registered windowId=win-quiet-ping", `"type":"context"`} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected log to contain %q; got:\n%s", want, logs)
+		}
+	}
+	for _, unwanted := range []string{`"type":"ping"`, "hb-1", "hb-2", "ping timeout"} {
+		if strings.Contains(logs, unwanted) {
+			t.Fatalf("expected log NOT to contain %q; got:\n%s", unwanted, logs)
+		}
+	}
+}
+
+func TestPingTimeoutLoggedOnceAndRecoversWithoutDisconnecting(t *testing.T) {
+	const timeout = 80 * time.Millisecond
+	base, logBuf, cleanup := startDaemonWithOptions(t, Options{PingTimeout: timeout})
+	defer cleanup()
+
+	c := dialConnector(t, base, "win-timeout")
+	defer c.Close(websocket.StatusNormalClosure, "")
+	waitForWindow(t, base, "win-timeout")
+
+	ctx := t.Context()
+	for i := 1; i <= 4; i++ {
+		sendPingAndWaitPong(t, ctx, c, fmt.Sprintf("hb-%d", i))
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := logBuf.String(); strings.Contains(got, "ping timeout") {
+		t.Fatalf("unexpected ping timeout while pings are arriving:\n%s", got)
+	}
+
+	logs := waitForLog(t, logBuf, "ping timeout", 2*time.Second)
+	if !strings.Contains(logs, "windowId=win-timeout") {
+		t.Fatalf("expected ping timeout log to include windowId=win-timeout; got:\n%s", logs)
+	}
+
+	time.Sleep(2*timeout + 50*time.Millisecond)
+	if n := strings.Count(logBuf.String(), "ping timeout"); n != 1 {
+		t.Fatalf("expected exactly 1 ping timeout log during single silence, got %d:\n%s", n, logBuf.String())
+	}
+
+	// Same connection must stay alive and emit a recovery log on next ping.
+	sendPingAndWaitPong(t, ctx, c, "hb-recover")
+	waitForLog(t, logBuf, "ping recovered", 2*time.Second)
+
+	// A subsequent silence emits a second timeout log.
+	deadline := time.Now().Add(2 * time.Second)
+	for strings.Count(logBuf.String(), "ping timeout") < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected second ping timeout log; got:\n%s", logBuf.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestPingTimeoutDoesNotFireAfterClose(t *testing.T) {
+	const timeout = 100 * time.Millisecond
+	base, logBuf, cleanup := startDaemonWithOptions(t, Options{PingTimeout: timeout})
+	defer cleanup()
+
+	c := dialConnector(t, base, "win-closed")
+	waitForWindow(t, base, "win-closed")
+	_ = c.Close(websocket.StatusNormalClosure, "")
+	waitForLog(t, logBuf, "closed", 3*time.Second)
+
+	time.Sleep(timeout + 80*time.Millisecond)
+	if got := logBuf.String(); strings.Contains(got, "ping timeout") {
+		t.Fatalf("ping timeout fired after connection closed:\n%s", got)
 	}
 }
 

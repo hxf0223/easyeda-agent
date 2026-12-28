@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -11,6 +12,128 @@ import (
 	"github.com/coder/websocket"
 	"github.com/zhoushoujianwork/easyeda-agent/internal/protocol"
 )
+
+// defaultPingTimeout is how long a connector WebSocket may go without a ping
+// frame before logging a single timeout diagnostic. The connector sends ping
+// every 3s and reconnects after 3 missed pongs (~9s), so 15s allows webview
+// jitter without affecting connection liveness or connectorTTL (90s).
+const defaultPingTimeout = 15 * time.Second
+
+func (s *Server) pingTimeout() time.Duration {
+	if s.opts.PingTimeout < 0 {
+		return 0
+	}
+	if s.opts.PingTimeout > 0 {
+		return s.opts.PingTimeout
+	}
+	return defaultPingTimeout
+}
+
+func connectorLogTarget(remote string, c *conn) string {
+	if id := c.id(); id != "" {
+		return fmt.Sprintf("connector %s (windowId=%s)", remote, id)
+	}
+	return fmt.Sprintf("connector %s", remote)
+}
+
+// pingWatcher emits a single timeout log when no ping frame arrives within
+// timeout, and a recovery log if a ping arrives later. It is log-only and never
+// closes the socket or mutates hub state.
+type pingWatcher struct {
+	timeout time.Duration
+	onPing  chan struct{}
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+func (s *Server) startPingWatcher(remote string, c *conn) *pingWatcher {
+	timeout := s.pingTimeout()
+	if timeout <= 0 {
+		return nil
+	}
+	w := &pingWatcher{
+		timeout: timeout,
+		onPing:  make(chan struct{}, 1),
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	go w.run(s, remote, c)
+	return w
+}
+
+func (w *pingWatcher) markPing() {
+	if w == nil {
+		return
+	}
+	select {
+	case w.onPing <- struct{}{}:
+	default:
+	}
+}
+
+func (w *pingWatcher) close() {
+	if w == nil {
+		return
+	}
+	close(w.stop)
+	<-w.done
+}
+
+func (w *pingWatcher) run(s *Server, remote string, c *conn) {
+	defer close(w.done)
+	timer := time.NewTimer(w.timeout)
+	defer timer.Stop()
+
+	lastPing := time.Now()
+	timedOut := false
+
+	for {
+		if timedOut {
+			select {
+			case <-w.stop:
+				return
+			case <-w.onPing:
+				select {
+				case <-w.stop:
+					return
+				default:
+				}
+				elapsed := time.Since(lastPing).Round(time.Millisecond)
+				lastPing = time.Now()
+				timedOut = false
+				s.logf("%s ping recovered after %s", connectorLogTarget(remote, c), elapsed)
+				timer.Reset(w.timeout)
+			}
+			continue
+		}
+
+		select {
+		case <-w.stop:
+			return
+		case <-w.onPing:
+			lastPing = time.Now()
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(w.timeout)
+		case <-timer.C:
+			select {
+			case <-w.stop:
+				return
+			case <-w.onPing:
+				lastPing = time.Now()
+				timer.Reset(w.timeout)
+				continue
+			default:
+			}
+			timedOut = true
+			s.logf("%s ping timeout (no ping for %s)", connectorLogTarget(remote, c), w.timeout)
+		}
+	}
+}
 
 // handleConnect accepts the connector WebSocket and runs the read loop until the
 // connection drops or the daemon shuts down.
@@ -68,17 +191,26 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	s.logf("handshake sent to %s", r.RemoteAddr)
 
+	watcher := s.startPingWatcher(remote, c)
+	defer watcher.close()
+
 	for {
 		_, data, err := ws.Read(ctx)
 		if err != nil {
 			s.logf("connector %s read error: %v", remote, err)
 			return
 		}
-		preview := string(data)
-		if len(preview) > 80 {
-			preview = preview[:80] + "..."
+		var typed protocol.Typed
+		_ = json.Unmarshal(data, &typed)
+		if typed.Type == protocol.TypePing {
+			watcher.markPing()
+		} else {
+			preview := string(data)
+			if len(preview) > 80 {
+				preview = preview[:80] + "..."
+			}
+			s.logf("connector %s frame (%d bytes): %s", remote, len(data), preview)
 		}
-		s.logf("connector %s frame (%d bytes): %s", remote, len(data), preview)
 		s.handleFrame(ctx, c, data)
 	}
 }

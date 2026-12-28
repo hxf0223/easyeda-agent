@@ -51,6 +51,12 @@ type Options struct {
 	// successful mutating action the daemon saves the window once edits quiesce for
 	// this long (a burst coalesces into one save). 0 disables it. See autosave.go.
 	AutosaveDebounce time.Duration
+
+	// PingTimeout controls how long a connector connection may go without a ping
+	// frame before logging a ping timeout diagnostic. Zero uses defaultPingTimeout
+	// (15s); negative disables ping-timeout logging. Log-only: does not close the
+	// socket or alter connectorTTL.
+	PingTimeout time.Duration
 }
 
 // Server is the long-running local HTTP server. It serves /health, accepts
@@ -60,6 +66,7 @@ type Server struct {
 	opts     Options
 	hub      *hub
 	reqSeq   atomic.Uint64
+	logMu    sync.Mutex
 	log      io.Writer
 	audit    *auditWriter
 	autosave *autosaver // nil when Options.AutosaveDebounce <= 0
@@ -154,6 +161,8 @@ func (s *Server) clientActionsInFlight(windowID string) int64 {
 
 // logf writes a diagnostic line to the server log, if one is set.
 func (s *Server) logf(format string, args ...any) {
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
 	if s.log != nil {
 		fmt.Fprintf(s.log, "%s daemon: "+format+"\n", append([]any{Service}, args...)...)
 	}
@@ -277,7 +286,9 @@ func (s *Server) Run(ctx context.Context, log io.Writer) error {
 		return err
 	}
 
+	s.logMu.Lock()
 	s.log = log
+	s.logMu.Unlock()
 	s.connCtx, s.connCancel = context.WithCancel(context.Background())
 	defer s.connCancel()
 
@@ -299,14 +310,18 @@ func (s *Server) Run(ctx context.Context, log io.Writer) error {
 	if commit == "" {
 		commit = "unknown"
 	}
+	s.logMu.Lock()
 	fmt.Fprintf(log, "%s daemon %s (commit %s) listening on http://%s:%d (health: /health, connector: /eda, action: /action)\n", Service, ver, commit, s.opts.Host, port)
+	s.logMu.Unlock()
 	if s.autosave != nil {
 		s.logf("autosave on (debounce %s)", s.opts.AutosaveDebounce)
 	}
 
 	select {
 	case <-ctx.Done():
+		s.logMu.Lock()
 		fmt.Fprintf(log, "%s daemon shutting down\n", Service)
+		s.logMu.Unlock()
 		s.autosave.stop()
 		// Unblock connector read loops so their handlers return and Shutdown
 		// does not wait the full timeout on long-lived WebSockets.
