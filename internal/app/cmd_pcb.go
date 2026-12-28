@@ -562,7 +562,7 @@ func newPcbCmd(cfg *appConfig, stdout, stderr io.Writer) *cobra.Command {
 	// pcb.* actions target the project's PCB window (domain→documentType), so
 	// `pcb drc` and `sch drc` never cross-fire.
 	{
-		var strict, flatJSON, digest bool
+		var strict, detailed, flatJSON, digest bool
 		var outFull string
 		var timeoutSec int
 		c := &cobra.Command{
@@ -603,8 +603,14 @@ response-shape failures preserve the original response instead of a flat report.
   easyeda pcb drc --json --timeout 120    # allow a heavy board 2 minutes`,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				var payload map[string]any
-				if strict {
-					payload = map[string]any{"strict": true}
+				if strict || detailed {
+					payload = map[string]any{}
+					if strict {
+						payload["strict"] = true
+					}
+					if detailed {
+						payload["detailed"] = true
+					}
 				}
 				timeout := time.Duration(timeoutSec) * time.Second
 				var response bytes.Buffer
@@ -665,6 +671,7 @@ response-shape failures preserve the original response instead of a flat report.
 			},
 		}
 		c.Flags().BoolVar(&strict, "strict", false, "treat warnings as errors")
+		c.Flags().BoolVar(&detailed, "detailed", false, "use eda.pcb_Drc.checkDetailed({includeGroups:true}) with integrity validation")
 		c.Flags().BoolVar(&flatJSON, "json", false, "flat one-row-per-violation JSON, coordinates in mil")
 		c.Flags().BoolVar(&digest, "digest", false, "print a compact (<5KB) sanitized summary with hex primitive IDs stripped")
 		c.Flags().StringVar(&outFull, "out-full", "", "write the complete flat DRC report + nativeResult silently to disk")
@@ -1882,6 +1889,59 @@ pours reflow under the new clearance.`,
 	}
 	{
 		var net string
+		var layer int
+		var x1, y1, x2, y2, angle, width float64
+		var locked bool
+		c := &cobra.Command{
+			Use:   "arc",
+			Short: "Create a copper arc track (圆弧导线) on a layer (mil, y-up, signed sweep deg)",
+			Args:  cobra.NoArgs,
+			Example: `  easyeda pcb arc --x1 1000 --y1 1000 --x2 1100 --y2 1100 --angle 90 --width 6 --net SIG
+  easyeda pcb arc --x1 0 --y1 0 --x2 100 --y2 41.42 --angle 45 --layer 1 --net SIG`,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				for _, f := range []string{"x1", "y1", "x2", "y2", "angle"} {
+					if !cmd.Flags().Changed(f) {
+						return fmt.Errorf("--x1 --y1 --x2 --y2 --angle are all required")
+					}
+				}
+				if math.IsNaN(angle) || math.IsInf(angle, 0) || angle == 0 || math.Abs(angle) >= 360 {
+					return fmt.Errorf("--angle must be finite, non-zero, and |angle| < 360 (got %v)", angle)
+				}
+				if layer != 1 && layer != 2 && (layer < 15 || layer > 44) {
+					return fmt.Errorf("invalid copper layer id %d (expected 1, 2, or 15..44)", layer)
+				}
+				payload := map[string]any{"startX": x1, "startY": y1, "endX": x2, "endY": y2, "arcAngle": angle}
+				if net != "" {
+					payload["net"] = net
+				}
+				if cmd.Flags().Changed("layer") {
+					payload["layer"] = layer
+				}
+				if cmd.Flags().Changed("width") {
+					if width <= 0 || math.IsNaN(width) || math.IsInf(width, 0) {
+						return fmt.Errorf("--width must be positive (got %v)", width)
+					}
+					payload["lineWidth"] = width
+				}
+				if locked {
+					payload["locked"] = true
+				}
+				return dispatch(cfg, "pcb.arc.create", window, payload, stdout, stderr)
+			},
+		}
+		c.Flags().Float64Var(&x1, "x1", 0, "start X (mil, required)")
+		c.Flags().Float64Var(&y1, "y1", 0, "start Y (mil, required)")
+		c.Flags().Float64Var(&x2, "x2", 0, "end X (mil, required)")
+		c.Flags().Float64Var(&y2, "y2", 0, "end Y (mil, required)")
+		c.Flags().Float64Var(&angle, "angle", 0, "signed sweep angle in degrees (non-zero, |angle| < 360, required)")
+		c.Flags().IntVar(&layer, "layer", 1, "copper layer id: TOP=1, BOTTOM=2; inner ids via 'easyeda pcb layers'")
+		c.Flags().Float64Var(&width, "width", 0, "arc track width (mil; default 6)")
+		c.Flags().StringVar(&net, "net", "", "net name to bind the arc to")
+		c.Flags().BoolVar(&locked, "locked", false, "lock the created arc primitive")
+		pcb.AddCommand(c)
+	}
+	{
+		var net string
 		var x, y, hole, diameter float64
 		c := &cobra.Command{
 			Use:   "via",
@@ -2467,19 +2527,27 @@ instead of being reported as empty.`,
 	{
 		var net string
 		var layers []int
+		var all bool
 		c := &cobra.Command{
 			Use:   "pour-rebuild",
 			Short: "Re-pour (recompute) pours after layout/routing changes",
-			Long:  "Without --layer, rebuilds pours individually (optionally filtered by --net). With --layer (repeatable or comma-separated copper layer ids: 1, 2, or 15..44), invokes V4.1.103+ @beta rebuildCopperRegionsByLayer and cannot be combined with --net.",
+			Long:  "Without --net/--layer/--all, rebuilds pours individually. With --layer (repeatable or comma-separated copper layer ids: 1, 2, or 15..44), invokes V4.1.103+ @beta rebuildCopperRegionsByLayer. With --all, invokes rebuildAllCopperRegions (exclusive with --net and --layer).",
 			Args:  cobra.NoArgs,
 			Example: `  easyeda pcb pour-rebuild
+  easyeda pcb pour-rebuild --all
   easyeda pcb pour-rebuild --net GND
   easyeda pcb pour-rebuild --layer 15,17`,
 			RunE: func(cmd *cobra.Command, args []string) error {
+				if all && (net != "" || len(layers) > 0) {
+					return fmt.Errorf("--all cannot be combined with --net or --layer")
+				}
 				if net != "" && len(layers) > 0 {
 					return fmt.Errorf("--net and --layer cannot be combined (rebuildCopperRegionsByLayer rebuilds all pours on the given copper layer(s))")
 				}
 				payload := map[string]any{}
+				if all {
+					payload["all"] = true
+				}
 				if net != "" {
 					payload["net"] = net
 				}
@@ -2494,31 +2562,45 @@ instead of being reported as empty.`,
 				return dispatch(cfg, "pcb.pour.rebuild", window, payload, stdout, stderr)
 			},
 		}
-		c.Flags().StringVar(&net, "net", "", "filter by net name (exclusive with --layer)")
-		c.Flags().IntSliceVar(&layers, "layer", nil, "copper layer id(s) to rebuild via rebuildCopperRegionsByLayer (repeatable or CSV; exclusive with --net)")
+		c.Flags().BoolVar(&all, "all", false, "rebuild all copper regions via rebuildAllCopperRegions (exclusive with --net and --layer)")
+		c.Flags().StringVar(&net, "net", "", "filter by net name (exclusive with --layer and --all)")
+		c.Flags().IntSliceVar(&layers, "layer", nil, "copper layer id(s) to rebuild via rebuildCopperRegionsByLayer (repeatable or CSV; exclusive with --net and --all)")
 		pcb.AddCommand(c)
 	}
 	{
 		var limit int
-		var net string
+		var net, cursor string
+		var all bool
 		c := &cobra.Command{
 			Use:   "ratlines",
 			Short: "List unrouted ratlines (飞线) on the active PCB (V4.1.103+ @beta)",
 			Args:  cobra.NoArgs,
 			Example: `  easyeda pcb ratlines
+  easyeda pcb ratlines --all
   easyeda pcb ratlines --limit 50 --net GND`,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if limit < 1 || limit > 2000 {
 					return fmt.Errorf("--limit must be in 1..2000 (got %d)", limit)
 				}
+				if all && cursor != "" {
+					return fmt.Errorf("--all and --cursor cannot be combined")
+				}
 				payload := map[string]any{"limit": limit}
 				if net != "" {
 					payload["net"] = net
 				}
+				if all {
+					payload["all"] = true
+				}
+				if cursor != "" {
+					payload["cursor"] = cursor
+				}
 				return dispatch(cfg, "pcb.ratlines.list", window, payload, stdout, stderr)
 			},
 		}
-		c.Flags().IntVar(&limit, "limit", 100, "maximum ratlines to fetch from getRatlines (1..2000)")
+		c.Flags().IntVar(&limit, "limit", 100, "maximum ratlines per page from getRatlines (1..2000)")
+		c.Flags().BoolVar(&all, "all", false, "fetch all ratline pages via nextCursor (fails closed on stalled cursor)")
+		c.Flags().StringVar(&cursor, "cursor", "", "resume from a specific pagination cursor (exclusive with --all)")
 		c.Flags().StringVar(&net, "net", "", "filter returned ratlines by net name")
 		pcb.AddCommand(c)
 	}

@@ -63,15 +63,19 @@ type drcFlatViolation struct {
 
 // drcFlatReport is the `pcb drc --json` output shape.
 type drcFlatReport struct {
-	Passed bool           `json:"passed"`
-	Total  int            `json:"total"`
-	Counts map[string]int `json:"counts"`
+	Passed   bool           `json:"passed"`
+	Detailed bool           `json:"detailed,omitempty"`
+	State    string         `json:"state,omitempty"`
+	Total    int            `json:"total"`
+	Counts   map[string]int `json:"counts"`
 	// NetCounts is the number of distinct nets per rule. Native Connection
 	// Errors are one row per missing ratsnest line, so 63 rows can be 26 nets
 	// (#310); rows without a net are not counted here.
-	NetCounts  map[string]int     `json:"netCounts"`
-	Violations []drcFlatViolation `json:"violations"`
-	Binding    map[string]any     `json:"binding,omitempty"` // Netlist-Error board-binding diagnostic, passed through
+	NetCounts         map[string]int     `json:"netCounts"`
+	FailedItems       *int               `json:"failedItems,omitempty"`
+	IntegrityWarnings []string           `json:"integrityWarnings,omitempty"`
+	Violations        []drcFlatViolation `json:"violations"`
+	Binding           map[string]any     `json:"binding,omitempty"` // Netlist-Error board-binding diagnostic, passed through
 }
 
 // suffixNetRe extracts the net name from an object suffix like "(+3V3): C2_2".
@@ -80,10 +84,23 @@ var suffixNetRe = regexp.MustCompile(`^\((.+?)\)`)
 // flattenDrcResult converts a raw pcb.drc.check result map into the flat report.
 func flattenDrcResult(result map[string]any) drcFlatReport {
 	report := drcFlatReport{
-		Passed: result["passed"] == true,
-		Counts: map[string]int{},
+		Passed:   result["passed"] == true,
+		Detailed: result["detailed"] == true,
+		State:    asString(result["state"]),
+		Counts:   map[string]int{},
 		// Empty slice (not nil) so the JSON is always an array.
 		Violations: []drcFlatViolation{},
+	}
+	if fi, ok := asFloatOK(result["failedItems"]); ok && fi >= 0 {
+		v := int(fi)
+		report.FailedItems = &v
+	}
+	if rawWarn, ok := result["integrityWarnings"].([]any); ok {
+		for _, item := range rawWarn {
+			if s := asString(item); s != "" {
+				report.IntegrityWarnings = append(report.IntegrityWarnings, s)
+			}
+		}
 	}
 	if b, ok := result["binding"].(map[string]any); ok {
 		report.Binding = b
@@ -135,6 +152,37 @@ func collectDrcLeaves(node any, out *[]drcFlatViolation) {
 		if hasErrType && hasExplanation {
 			*out = append(*out, flattenDrcLeaf(n))
 			return
+		}
+		if hasErrType || n["rule"] != nil {
+			// checkDetailed may return flat violation objects without a nested explanation map.
+			if _, hasList := n["list"]; !hasList {
+				rule := asString(n["errorType"])
+				if rule == "" {
+					rule = asString(n["rule"])
+				}
+				v := drcFlatViolation{
+					Rule:     rule,
+					ObjType:  asString(n["errorObjType"]),
+					RuleName: asString(n["ruleName"]),
+					Net:      asString(n["net"]),
+					Layer:    asString(n["layer"]),
+					Message:  asString(n["message"]),
+					Index:    asString(n["globalIndex"]),
+				}
+				if v.ObjType == "" {
+					v.ObjType = asString(n["objType"])
+				}
+				if pos, ok := n["pos"].(map[string]any); ok {
+					if x, okX := asFloatOK(pos["x"]); okX {
+						if y, okY := asFloatOK(pos["y"]); okY {
+							xm, ym := round2(x*10), round2(y*10)
+							v.X, v.Y = &xm, &ym
+						}
+					}
+				}
+				*out = append(*out, v)
+				return
+			}
 		}
 		collectDrcLeaves(n["list"], out)
 	}

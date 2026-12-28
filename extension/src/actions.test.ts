@@ -6713,3 +6713,187 @@ test('schematic.components.list filters componentType and exposes optional pinTy
 	}
 	finally { g.eda = old; }
 });
+
+test('pcb.arc.create validates inputs and invokes pcb_PrimitiveArc.create', async () => {
+	let seenArgs: unknown[] = [];
+	(globalThis as any).eda = {
+		pcb_PrimitiveArc: {
+			create: async (...args: unknown[]) => {
+				seenArgs = args;
+				return { getState_PrimitiveId: () => 'arc-1' };
+			},
+		},
+	};
+	try {
+		const res: any = await runAction('pcb.arc.create', {
+			startX: 100, startY: 200, endX: 150, endY: 250, arcAngle: 90, layer: 1, lineWidth: 8, net: 'SIG', locked: true,
+		});
+		assert.deepEqual(res.result, {
+			primitiveId: 'arc-1', net: 'SIG', layer: 1,
+			start: { x: 100, y: 200 }, end: { x: 150, y: 250 }, arcAngle: 90, lineWidth: 8, locked: true,
+		});
+		assert.deepEqual(seenArgs, ['SIG', 1, 100, 200, 150, 250, 90, 8, undefined, true]);
+
+		await assert.rejects(
+			() => runAction('pcb.arc.create', { startX: 0, startY: 0, endX: 10, endY: 10, arcAngle: 0 }),
+			(err: any) => err?.code === 'MISSING_PAYLOAD_FIELD',
+		);
+		await assert.rejects(
+			() => runAction('pcb.arc.create', { startX: 0, startY: 0, endX: 10, endY: 10, arcAngle: 360 }),
+			(err: any) => err?.code === 'MISSING_PAYLOAD_FIELD',
+		);
+		await assert.rejects(
+			() => runAction('pcb.arc.create', { startX: 0, startY: 0, endX: 10, endY: 10, arcAngle: 45, layer: 3 }),
+			(err: any) => err?.code === 'MISSING_PAYLOAD_FIELD',
+		);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.ratlines.list supports cursor pagination (all=true) and fails closed on stalled cursor', async () => {
+	const seen: unknown[] = [];
+	(globalThis as any).eda = {
+		pcb_Document: {
+			getRatlines: async (opts: any) => {
+				seen.push(opts);
+				if (!opts.cursor) {
+					return { total: 2, hasMore: true, nextCursor: 'c2', items: [{ primitiveId: 'r1', netName: 'GND' }] };
+				}
+				return { total: 2, hasMore: false, items: [{ primitiveId: 'r2', netName: 'VCC' }] };
+			},
+		},
+	};
+	try {
+		const res: any = await runAction('pcb.ratlines.list', { limit: 1, all: true });
+		assert.equal(res.result.complete, true);
+		assert.equal(res.result.pagesFetched, 2);
+		assert.equal(res.result.count, 2);
+		assert.deepEqual(seen, [{ limit: 1 }, { limit: 1, cursor: 'c2' }]);
+
+		await assert.rejects(
+			() => runAction('pcb.ratlines.list', { all: true, cursor: 'c2' }),
+			(err: any) => err?.code === 'PRECONDITION_REFUSED',
+		);
+
+		const single: any = await runAction('pcb.ratlines.list', { limit: 1, cursor: 'c2' });
+		assert.equal(single.result.pagesFetched, 1);
+		assert.equal(single.result.complete, true);
+		assert.equal(single.result.count, 1);
+	}
+	finally { delete (globalThis as any).eda; }
+
+	(globalThis as any).eda = {
+		pcb_Document: {
+			getRatlines: async () => ({ total: 5, hasMore: true, nextCursor: '', items: [{ primitiveId: 'r1', netName: 'GND' }] }),
+		},
+	};
+	try {
+		await assert.rejects(
+			() => runAction('pcb.ratlines.list', { all: true }),
+			(err: any) => err?.code === 'EDA_CALL_FAILED' && /cursor stalled/i.test(err?.message ?? ''),
+		);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.drc.check detailed mode validates integrity and fails closed when unsupported', async () => {
+	(globalThis as any).eda = {
+		pcb_Drc: {
+			checkDetailed: async (opts: any) => {
+				assert.deepEqual(opts, { includeGroups: true });
+				return {
+					state: 'passed', totalCount: 0, failedItems: 0,
+					groups: [{ name: 'Clearance', count: 0 }], violations: [], checkedAt: Date.now(),
+				};
+			},
+		},
+	};
+	try {
+		const ok: any = await runAction('pcb.drc.check', { detailed: true });
+		assert.equal(ok.result.passed, true);
+		assert.equal(ok.result.detailed, true);
+		assert.equal(ok.result.integrityWarnings, undefined);
+	}
+	finally { delete (globalThis as any).eda; }
+
+	(globalThis as any).eda = {
+		pcb_Drc: {
+			checkDetailed: async () => ({
+				state: 'passed', totalCount: 0, failedItems: 0,
+				groups: [{ name: 'Clearance', count: 2 }], violations: [], checkedAt: Date.now(),
+			}),
+		},
+	};
+	try {
+		const bad: any = await runAction('pcb.drc.check', { detailed: true });
+		assert.equal(bad.result.passed, false);
+		assert.ok(Array.isArray(bad.result.integrityWarnings) && bad.result.integrityWarnings.length >= 1);
+	}
+	finally { delete (globalThis as any).eda; }
+
+	(globalThis as any).eda = { pcb_Drc: {} };
+	try {
+		await assert.rejects(
+			() => runAction('pcb.drc.check', { detailed: true }),
+			(err: any) => err?.code === 'PRECONDITION_REFUSED' && /unsupported/i.test(err?.message ?? ''),
+		);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.pour.rebuild all mode, pcb.drc.rules padPairGroups, and waitConsistent barriers', async () => {
+	(globalThis as any).eda = {
+		pcb_PrimitivePour: { rebuildAllCopperRegions: async () => [{ id: 'p1' }, { id: 'p2' }] },
+		pcb_Drc: {
+			getCurrentRuleConfiguration: async () => ({ config: {} }),
+			getNetRules: async () => [],
+			getAllPadPairGroups: async () => [{ name: 'DDR_PG' }],
+		},
+		pcb_Document: { save: async () => true },
+		sch_Document: { waitForAllDocsConsistent: async () => ({ ok: true }) },
+		dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: 'doc1', tabId: 'tab1', documentType: 3 }) },
+		dmt_EditorControl: { getSplitScreenIdByTabId: async () => 'split1', closeDocument: async () => true },
+	};
+	try {
+		const rebuilt: any = await runAction('pcb.pour.rebuild', { all: true });
+		assert.deepEqual(rebuilt.result, { mode: 'all', rebuilt: 2, hostReturnedArray: true });
+		await assert.rejects(
+			() => runAction('pcb.pour.rebuild', { all: true, net: 'GND' }),
+			(err: any) => err?.code === 'PRECONDITION_REFUSED',
+		);
+
+		const rules: any = await runAction('pcb.drc.rules', {});
+		assert.deepEqual(rules.result.padPairGroups, [{ name: 'DDR_PG' }]);
+
+		const saved: any = await runAction('pcb.save', { waitConsistent: true });
+		assert.equal(saved.result.saved, true);
+		assert.equal(saved.result.docsConsistent, true);
+
+		const closed: any = await runAction('document.close', { uuid: 'doc1', tabId: 'tab1', waitConsistent: true });
+		assert.equal(closed.result.closed, true);
+		assert.equal(closed.result.docsConsistent, true);
+	}
+	finally { delete (globalThis as any).eda; }
+
+	(globalThis as any).eda = {
+		sch_Document: { waitForAllDocsConsistent: async () => ({ ok: false }) },
+		dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: 'doc1', tabId: 'tab1', documentType: 3 }) },
+		dmt_EditorControl: { closeDocument: async () => { throw new Error('must not close'); } },
+	};
+	try {
+		await assert.rejects(
+			() => runAction('document.close', { uuid: 'doc1', tabId: 'tab1', waitConsistent: true }),
+			(err: any) => err?.code === 'INVALID_STATE' && /waitForAllDocsConsistent/i.test(err?.message ?? ''),
+		);
+	}
+	finally { delete (globalThis as any).eda; }
+
+	(globalThis as any).eda = { pcb_PrimitivePour: {} };
+	try {
+		await assert.rejects(
+			() => runAction('pcb.pour.rebuild', { all: true }),
+			(err: any) => err?.code === 'PRECONDITION_REFUSED' && /unsupported/i.test(err?.message ?? ''),
+		);
+	}
+	finally { delete (globalThis as any).eda; }
+});

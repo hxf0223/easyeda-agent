@@ -182,8 +182,8 @@ func AllActions() []ActionSpec {
 			Mutates:     false,
 			NeedsWindow: true,
 			Description: "Close the explicitly identified active document through the official editor API. Both uuid and tabId must match a fresh current-document read; returns the target split ID when the host exposes it so document.open can restore the same split.",
-			Inputs:      []string{"uuid", "tabId"},
-			Outputs:     []string{"closed", "uuid", "tabId", "splitScreenId (nullable)"},
+			Inputs:      []string{"uuid", "tabId", "waitConsistent optional (boolean; fail-closed if host reports not consistent)", "consistentTimeoutMs optional (1000..60000, default 15000)"},
+			Outputs:     []string{"closed", "uuid", "tabId", "splitScreenId (nullable)", "docsConsistentAvailable optional", "docsConsistent optional"},
 		},
 		// ── view (editor canvas, document-agnostic — schematic & PCB) ──────
 		// All map to eda.dmt_EditorControl.* and act on the focused canvas.
@@ -1485,8 +1485,8 @@ func AllActions() []ActionSpec {
 			Phase:       2,
 			NeedsWindow: true,
 			Description: "Run PCB DRC, normalized to {passed, violations}; violations are grouped by error type then net. Requires the PCB to be the active/foreground document.",
-			Inputs:      []string{"strict optional"},
-			Outputs:     []string{"passed", "violations"},
+			Inputs:      []string{"strict optional", "detailed optional (use checkDetailed({includeGroups:true}) with integrity validation)"},
+			Outputs:     []string{"passed", "violations", "detailed/state/totalCount/failedItems/groups/checkedAt/integrityWarnings optional"},
 		},
 		{
 			Name: "pcb.drc.rules", Access: accessDocumentRead,
@@ -1494,7 +1494,7 @@ func AllActions() []ActionSpec {
 			Phase:       2,
 			NeedsWindow: true,
 			Description: "Read the active PCB's DRC rule configuration (clearances, track widths, via sizes, …) WITHOUT running a check — inspect what pcb.drc.check enforces, or feed real rule values into layout-lint / design-flow gates. Requires the PCB to be the active/foreground document.",
-			Outputs:     []string{"rules", "netRules optional"},
+			Outputs:     []string{"rules", "netRules optional", "padPairGroups optional"},
 		},
 		{
 			Name: "pcb.drc.rules.set", Access: accessLayoutWrite,
@@ -1542,6 +1542,17 @@ func AllActions() []ActionSpec {
 			VerifyWith:  []string{"pcb.drc.check"},
 		},
 		{
+			Name: "pcb.arc.create", Access: accessLayoutWrite,
+			Domain:      DomainPcb,
+			Phase:       2,
+			Mutates:     true,
+			NeedsWindow: true,
+			Description: "Create a copper arc track (圆弧导线) on the active PCB via eda.pcb_PrimitiveArc.create. Coordinates are mil, y-up; arcAngle is signed sweep degrees (non-zero, |angle| < 360); layer must be a copper layer id (1, 2, or 15..44).",
+			Inputs:      []string{"startX", "startY", "endX", "endY", "arcAngle", "layer optional (default 1=TOP)", "lineWidth optional (default 6)", "net optional", "locked optional"},
+			Outputs:     []string{"primitiveId", "net", "layer", "start", "end", "arcAngle", "lineWidth", "locked"},
+			VerifyWith:  []string{"pcb.line.list", "pcb.drc.check"},
+		},
+		{
 			Name: "pcb.via.create", Access: accessLayoutWrite,
 			Domain:      DomainPcb,
 			Phase:       2,
@@ -1559,7 +1570,8 @@ func AllActions() []ActionSpec {
 			Mutates:     true,
 			NeedsWindow: true,
 			Description: "Save the active PCB document to disk (eda.pcb_Document.save). The PCB counterpart to schematic.save — PCB edits are in-memory until saved. Also the action the daemon's debounced autosave fires for a PCB window.",
-			Outputs:     []string{"saved"},
+			Inputs:      []string{"waitConsistent optional (boolean)", "consistentTimeoutMs optional (1000..60000, default 15000)"},
+			Outputs:     []string{"saved", "docsConsistentAvailable optional", "docsConsistent optional"},
 		},
 		// ─── Freerouting round-trip (export DSN → external router → import SES) ──
 		{
@@ -1813,18 +1825,18 @@ func AllActions() []ActionSpec {
 			Phase:       2,
 			Mutates:     true,
 			NeedsWindow: true,
-			Description: "Re-pour (recompute poured copper) on the active PCB. Without layer/layers, rebuilds each pour individually (optionally filtered by net). With layer/layers (copper ids 1, 2, or 15..44), calls V4.1.103+ @beta rebuildCopperRegionsByLayer and refuses combining with net or running on older builds (PRECONDITION_REFUSED).",
-			Inputs:      []string{"net optional (exclusive with layer/layers)", "layer optional (copper layer id)", "layers optional ([]int copper layer ids)"},
-			Outputs:     []string{"pours (per-pour mode)", "rebuilt", "mode (by-layer)", "layers (by-layer)", "hostReturnedArray (by-layer)"},
+			Description: "Re-pour (recompute poured copper) on the active PCB. Without net/layer/all, rebuilds each pour individually. With layer/layers (copper ids 1, 2, or 15..44), calls V4.1.103+ @beta rebuildCopperRegionsByLayer. With all=true, calls rebuildAllCopperRegions (exclusive with net and layer/layers).",
+			Inputs:      []string{"net optional (exclusive with layer/layers/all)", "layer optional (copper layer id)", "layers optional ([]int copper layer ids)", "all optional (boolean; exclusive with net and layer/layers)"},
+			Outputs:     []string{"pours (per-pour mode)", "rebuilt", "mode (by-layer|all)", "layers (by-layer)", "hostReturnedArray (by-layer|all)"},
 		},
 		{
 			Name: "pcb.ratlines.list", Access: accessDocumentRead,
 			Domain:      DomainPcb,
 			Phase:       2,
 			NeedsWindow: true,
-			Description: "Read active PCB ratlines (飞线) via V4.1.103+ @beta eda.pcb_Document.getRatlines({limit}). Returns total, hasMore, per-net counts and serialized items. Fails closed with PRECONDITION_REFUSED on older host builds lacking getRatlines. Read-only.",
-			Inputs:      []string{"limit optional (1..2000, default 100)", "net optional (filter returned items; sets filteredIncomplete when hasMore is true)"},
-			Outputs:     []string{"available", "total", "count", "hasMore", "nets", "byNet", "items", "filteredByNet optional", "filteredIncomplete optional"},
+			Description: "Read active PCB ratlines (飞线) via V4.1.103+ @beta eda.pcb_Document.getRatlines({limit,cursor}). Supports single-page cursor reads and full pagination (all=true, failing closed on stalled/missing cursors). Fails closed with PRECONDITION_REFUSED on older host builds lacking getRatlines. Read-only.",
+			Inputs:      []string{"limit optional (1..2000, default 100)", "cursor optional (non-empty string; exclusive with all)", "all optional (boolean; fetch all pages, exclusive with cursor)", "net optional (filter returned items; sets filteredIncomplete when hasMore is true)"},
+			Outputs:     []string{"available", "total", "count", "hasMore", "complete", "pagesFetched", "nextCursor optional", "integrityWarnings optional", "nets", "byNet", "items", "filteredByNet optional", "filteredIncomplete optional"},
 		},
 		{
 			Name: "pcb.beautify", Access: accessLayoutWrite,

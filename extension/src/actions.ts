@@ -9731,9 +9731,39 @@ const documentOpen: Handler = async (payload) => {
  * tab the user switched to after the CLI's earlier read. Capture the split
  * before close so document.open can restore the same editor pane.
  */
+async function waitDocsConsistent(timeoutMs: number): Promise<{ available: boolean; ok: boolean | null; error?: string }> {
+	const schDoc = (eda as unknown as {
+		sch_Document?: {
+			waitForAllDocsConsistent?: (opts?: { timeoutMs?: number }) => Promise<unknown>;
+		};
+	}).sch_Document;
+	if (typeof schDoc?.waitForAllDocsConsistent !== 'function') {
+		return { available: false, ok: null };
+	}
+	try {
+		const raw = await schDoc.waitForAllDocsConsistent({ timeoutMs });
+		const rec = (raw && typeof raw === 'object') ? raw as { ok?: unknown } : null;
+		return { available: true, ok: rec?.ok === true };
+	}
+	catch (err) {
+		return { available: true, ok: false, error: describeThrown(err) };
+	}
+}
+
+function readConsistentTimeoutMs(payload: Payload): number {
+	const raw = optionalNumber(payload, 'consistentTimeoutMs');
+	if (raw === undefined) return 15000;
+	if (!Number.isInteger(raw) || raw < 1000 || raw > 60000) {
+		throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, `Field "consistentTimeoutMs" must be an integer in 1000..60000 (got ${raw}).`);
+	}
+	return raw;
+}
+
 const documentClose: Handler = async (payload) => {
 	const uuid = requireString(payload, 'uuid');
 	const tabId = requireString(payload, 'tabId');
+	const waitConsistent = optionalBoolean(payload, 'waitConsistent') === true;
+	const consistentTimeoutMs = waitConsistent ? readConsistentTimeoutMs(payload) : 15000;
 	let current;
 	try {
 		current = await eda.dmt_SelectControl.getCurrentDocumentInfo();
@@ -9744,6 +9774,19 @@ const documentClose: Handler = async (payload) => {
 	if (!current || current.uuid !== uuid || current.tabId !== tabId) {
 		throw new ActionError(ErrorCodes.INVALID_STATE,
 			`Refusing to close document: expected active uuid/tabId ${uuid}/${tabId}, got ${current?.uuid ?? '<none>'}/${current?.tabId ?? '<none>'}.`);
+	}
+	let docsConsistentAvailable: boolean | undefined;
+	let docsConsistent: boolean | null | undefined;
+	if (waitConsistent) {
+		const sync = await waitDocsConsistent(consistentTimeoutMs);
+		docsConsistentAvailable = sync.available;
+		docsConsistent = sync.ok;
+		if (sync.available && sync.ok !== true) {
+			throw new ActionError(
+				ErrorCodes.INVALID_STATE,
+				`Refusing to close document "${uuid}": waitForAllDocsConsistent did not succeed${sync.error ? ` (${sync.error})` : ''}.`,
+			);
+		}
 	}
 
 	let splitScreenId: string | null = null;
@@ -9764,7 +9807,15 @@ const documentClose: Handler = async (payload) => {
 		throw new ActionError(ErrorCodes.EDA_CALL_FAILED,
 			`Closing document "${uuid}" returned no success.`);
 	}
-	return { result: { closed: true, uuid, tabId, splitScreenId } };
+	return {
+		result: {
+			closed: true,
+			uuid,
+			tabId,
+			splitScreenId,
+			...(waitConsistent ? { docsConsistentAvailable, docsConsistent } : {}),
+		},
+	};
 };
 
 // ─── PCB (Phase 2 — read-only skeleton) ──────────────────────────────
@@ -14398,6 +14449,140 @@ const pcbComponentsArrange: Handler = async (payload) => {
 
 const pcbDrcCheck: Handler = async (payload) => {
 	const strict = optionalBoolean(payload, 'strict') !== false;
+	const detailed = optionalBoolean(payload, 'detailed') === true;
+	const readNetlistBinding = async (items: Array<unknown>): Promise<Record<string, unknown> | undefined> => {
+		const hasNetlistError = items.some((v) => JSON.stringify(v ?? '').toLowerCase().includes('netlist'));
+		if (!hasNetlistError) return undefined;
+		try {
+			const board = await eda.dmt_Board.getCurrentBoardInfo();
+			if (board) {
+				return {
+					boardName: board.name,
+					schematicUuid: board.schematic?.uuid ?? null,
+					schematicName: board.schematic?.name ?? null,
+					pcbUuid: board.pcb?.uuid ?? null,
+					pcbName: board.pcb?.name ?? null,
+					hint: 'Netlist Error is often a stale Board binding — verify the schematic UUID matches the open schematic; if not, run `easyeda board rebind --schematic <uuid> --pcb <uuid>`.',
+				};
+			}
+		}
+		catch { /* best-effort — diagnostic only */ }
+		return undefined;
+	};
+
+	if (detailed) {
+		const drcApi = eda.pcb_Drc as unknown as {
+			checkDetailed?: (opts?: { includeGroups?: boolean }) => Promise<unknown>;
+		};
+		if (typeof drcApi?.checkDetailed !== 'function') {
+			throw new ActionError(
+				ErrorCodes.PRECONDITION_REFUSED,
+				'unsupported: eda.pcb_Drc.checkDetailed is not available on this EasyEDA host build.',
+			);
+		}
+		const startedAt = Date.now();
+		let raw: unknown;
+		try {
+			raw = await drcApi.checkDetailed({ includeGroups: true });
+		}
+		catch (err) {
+			throw edaError(err, 'Failed to run detailed PCB DRC (ensure the PCB document is the active/foreground tab).');
+		}
+		const endedAt = Date.now();
+		const integrityWarnings: string[] = [];
+		const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+		const rec = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw as Record<string, unknown> : null;
+		if (!rec) {
+			throw new ActionError(ErrorCodes.EDA_CALL_FAILED, 'Detailed PCB DRC returned a malformed response (expected an object).');
+		}
+		const state = rec.state;
+		if (state !== 'passed' && state !== 'failed') {
+			integrityWarnings.push(`unexpected DRC state: ${String(state)}`);
+		}
+		const totalCount = isNonNegInt(rec.totalCount) ? rec.totalCount : -1;
+		if (totalCount < 0) {
+			integrityWarnings.push('DRC totalCount missing or not a non-negative integer');
+		}
+		const failedItems = isNonNegInt(rec.failedItems) ? rec.failedItems : -1;
+		if (failedItems < 0) {
+			integrityWarnings.push('DRC failedItems missing or not a non-negative integer');
+		}
+		else if (failedItems > 0) {
+			integrityWarnings.push(`DRC reported ${failedItems} failed check item(s)`);
+		}
+		const violations = Array.isArray(rec.violations) ? rec.violations : null;
+		if (!violations) {
+			integrityWarnings.push('DRC violations missing or not an array');
+		}
+		else if (violations.some(v => !v || typeof v !== 'object' || Array.isArray(v))) {
+			integrityWarnings.push('DRC violations contains non-object entry');
+		}
+		else if (totalCount >= 0 && violations.length !== totalCount) {
+			integrityWarnings.push(`DRC violations length (${violations.length}) does not match totalCount (${totalCount})`);
+		}
+		let positiveGroup = false;
+		const groups = rec.groups === undefined ? [] : rec.groups;
+		if (!Array.isArray(groups)) {
+			integrityWarnings.push('DRC groups is not an array');
+		}
+		else {
+			const names = new Set<string>();
+			for (const g of groups) {
+				if (!g || typeof g !== 'object' || Array.isArray(g)) {
+					integrityWarnings.push('DRC groups contains invalid entry');
+					continue;
+				}
+				const gRec = g as Record<string, unknown>;
+				if (!isNonNegInt(gRec.count)) {
+					integrityWarnings.push('DRC group count missing or not a non-negative integer');
+					continue;
+				}
+				const name = typeof gRec.name === 'string' ? gRec.name.trim() : '';
+				if (!name || names.has(name)) {
+					integrityWarnings.push(`DRC group name invalid or duplicate: "${String(gRec.name)}"`);
+				}
+				else {
+					names.add(name);
+				}
+				if (gRec.count > 0) positiveGroup = true;
+			}
+		}
+		const checkedAt = rec.checkedAt;
+		if (checkedAt !== undefined) {
+			if (!isNonNegInt(checkedAt) || checkedAt === 0) {
+				integrityWarnings.push('DRC checkedAt is not a valid millisecond timestamp');
+			}
+			else if (checkedAt < startedAt - 2000 || checkedAt > endedAt + 2000) {
+				integrityWarnings.push(`DRC checkedAt (${checkedAt}) is outside capture window [${startedAt - 2000}, ${endedAt + 2000}]`);
+			}
+		}
+		const hasHits = (totalCount > 0) || Boolean(violations && violations.length > 0);
+		if (positiveGroup && totalCount === 0) {
+			integrityWarnings.push('DRC groups report violations while totalCount is 0');
+		}
+		if ((state === 'passed' && (hasHits || positiveGroup)) || (state === 'failed' && totalCount === 0 && !positiveGroup && (!violations || violations.length === 0))) {
+			integrityWarnings.push(`DRC state "${String(state)}" contradicts violation counts`);
+		}
+		const list = violations ?? [];
+		const binding = await readNetlistBinding(list);
+		const passed = state === 'passed' && totalCount === 0 && failedItems === 0 && !positiveGroup && list.length === 0 && integrityWarnings.length === 0;
+		return {
+			result: {
+				passed,
+				detailed: true,
+				state: typeof state === 'string' ? state : 'unknown',
+				totalCount: totalCount >= 0 ? totalCount : null,
+				failedItems: failedItems >= 0 ? failedItems : null,
+				groups: Array.isArray(groups) ? groups : [],
+				violations: list,
+				...(checkedAt !== undefined ? { checkedAt } : {}),
+				...(integrityWarnings.length > 0 ? { integrityWarnings } : {}),
+				...(binding ? { binding } : {}),
+			},
+			...(integrityWarnings.length > 0 ? { warnings: integrityWarnings } : {}),
+		};
+	}
+
 	let violations: Array<unknown>;
 	try {
 		// Mirrors sch_Drc.check: the 3rd arg (includeVerboseError) selects the
@@ -14415,24 +14600,7 @@ const pcbDrcCheck: Handler = async (payload) => {
 	// stale Board binding, not a real mismatch (see #33). Surface the bound
 	// schematic/PCB names so the fix (`board rebind`) is obvious. Best-effort:
 	// never let this diagnostic hide the actual DRC result.
-	let binding: Record<string, unknown> | undefined;
-	const hasNetlistError = violations.some((v) => JSON.stringify(v ?? '').toLowerCase().includes('netlist'));
-	if (hasNetlistError) {
-		try {
-			const board = await eda.dmt_Board.getCurrentBoardInfo();
-			if (board) {
-				binding = {
-					boardName: board.name,
-					schematicUuid: board.schematic?.uuid ?? null,
-					schematicName: board.schematic?.name ?? null,
-					pcbUuid: board.pcb?.uuid ?? null,
-					pcbName: board.pcb?.name ?? null,
-					hint: 'Netlist Error is often a stale Board binding — verify the schematic UUID matches the open schematic; if not, run `easyeda board rebind --schematic <uuid> --pcb <uuid>`.',
-				};
-			}
-		}
-		catch { /* best-effort — diagnostic only */ }
-	}
+	const binding = await readNetlistBinding(violations);
 
 	return { result: { passed: violations.length === 0, violations, ...(binding ? { binding } : {}) } };
 };
@@ -14452,7 +14620,10 @@ const pcbDrcRules: Handler = async () => {
 	}
 	const result: Record<string, unknown> = { rules: rules ?? null };
 	const warnings: string[] = [];
-	const drcApi = eda.pcb_Drc as unknown as { getNetRules?: () => Promise<unknown> };
+	const drcApi = eda.pcb_Drc as unknown as {
+		getNetRules?: () => Promise<unknown>;
+		getAllPadPairGroups?: () => Promise<unknown>;
+	};
 	if (typeof drcApi.getNetRules === 'function') {
 		try {
 			const netRules = await drcApi.getNetRules();
@@ -14462,6 +14633,17 @@ const pcbDrcRules: Handler = async () => {
 		}
 		catch (err) {
 			warnings.push(`Failed to read PCB net rules: ${describeThrown(err)}`);
+		}
+	}
+	if (typeof drcApi.getAllPadPairGroups === 'function') {
+		try {
+			const padPairGroups = await drcApi.getAllPadPairGroups();
+			if (Array.isArray(padPairGroups)) {
+				result.padPairGroups = padPairGroups;
+			}
+		}
+		catch (err) {
+			warnings.push(`Failed to read PCB pad pair groups: ${describeThrown(err)}`);
 		}
 	}
 	return warnings.length > 0 ? { result, warnings } : { result };
@@ -14746,6 +14928,62 @@ const pcbLineCreate: Handler = async (payload) => {
 	};
 };
 
+const pcbArcCreate: Handler = async (payload) => {
+	const startX = requireNumber(payload, 'startX');
+	const startY = requireNumber(payload, 'startY');
+	const endX = requireNumber(payload, 'endX');
+	const endY = requireNumber(payload, 'endY');
+	const arcAngle = requireNumber(payload, 'arcAngle');
+	if (!Number.isFinite(arcAngle) || arcAngle === 0 || Math.abs(arcAngle) >= 360) {
+		throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, `Field "arcAngle" must be finite, non-zero, and have |angle| < 360 (got ${arcAngle}).`);
+	}
+	const net = optionalString(payload, 'net') ?? '';
+	const lineWidth = optionalNumber(payload, 'lineWidth') ?? 6;
+	if (!Number.isFinite(lineWidth) || lineWidth <= 0) {
+		throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, `Field "lineWidth" must be positive (got ${lineWidth}).`);
+	}
+	const layerNum = optionalNumber(payload, 'layer') ?? 1;
+	const isCopper = Number.isInteger(layerNum) && (layerNum === 1 || layerNum === 2 || (layerNum >= 15 && layerNum <= 44));
+	if (!isCopper) {
+		throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, `Layer ${layerNum} is not a valid copper layer id (expected 1, 2, or 15..44).`);
+	}
+	const locked = optionalBoolean(payload, 'locked') === true;
+
+	let arc;
+	try {
+		arc = await eda.pcb_PrimitiveArc.create(
+			net,
+			layerNum as unknown as TPCB_LayersOfLine,
+			startX,
+			startY,
+			endX,
+			endY,
+			arcAngle,
+			lineWidth,
+			undefined,
+			locked ? true : undefined,
+		);
+	}
+	catch (err) {
+		throw edaError(err, 'Failed to create PCB arc track (圆弧导线).');
+	}
+	if (!arc) {
+		throw new ActionError(ErrorCodes.EDA_CALL_FAILED, 'PCB arc creation returned no primitive (check layer id, coordinates, and arcAngle).');
+	}
+	return {
+		result: {
+			primitiveId: arc.getState_PrimitiveId(),
+			net,
+			layer: layerNum,
+			start: { x: startX, y: startY },
+			end: { x: endX, y: endY },
+			arcAngle,
+			lineWidth,
+			locked,
+		},
+	};
+};
+
 const pcbViaCreate: Handler = async (payload) => {
 	const x = requireNumber(payload, 'x');
 	const y = requireNumber(payload, 'y');
@@ -14783,6 +15021,8 @@ const pcbViaCreate: Handler = async (payload) => {
  */
 const pcbSave: Handler = async (payload) => {
 	await assertSaveContext(payload, 'pcb');
+	const waitConsistent = optionalBoolean(payload, 'waitConsistent') === true;
+	const consistentTimeoutMs = waitConsistent ? readConsistentTimeoutMs(payload) : 15000;
 	let saved;
 	try {
 		saved = await eda.pcb_Document.save();
@@ -14790,7 +15030,18 @@ const pcbSave: Handler = async (payload) => {
 	catch (err) {
 		throw edaError(err, 'Failed to save PCB.');
 	}
-	return { result: { saved } };
+	if (!waitConsistent || saved !== true) {
+		return { result: { saved } };
+	}
+	const sync = await waitDocsConsistent(consistentTimeoutMs);
+	const warnings: string[] = [];
+	if (sync.available && sync.ok !== true) {
+		warnings.push(`waitForAllDocsConsistent did not report ok${sync.error ? `: ${sync.error}` : ''}.`);
+	}
+	return {
+		result: { saved, docsConsistentAvailable: sync.available, docsConsistent: sync.ok },
+		...(warnings.length > 0 ? { warnings } : {}),
+	};
 };
 
 // ─── PCB copper pour (铺铜) ──────────────────────────────────────────
@@ -15253,6 +15504,7 @@ const pcbPourDelete: Handler = async (payload) => {
 
 const pcbPourRebuild: Handler = async (payload) => {
 	const net = optionalString(payload, 'net');
+	const rebuildAll = optionalBoolean(payload, 'all') === true;
 	const singleLayer = optionalNumber(payload, 'layer');
 	const rawLayers = payload.layers;
 	const layerSet = new Set<number>();
@@ -15276,6 +15528,45 @@ const pcbPourRebuild: Handler = async (payload) => {
 		if (!isCopper) {
 			throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, `Layer ${layer} is not a valid copper layer id (expected 1, 2, or 15..44).`);
 		}
+	}
+	if (rebuildAll) {
+		if (net || layers.length > 0) {
+			throw new ActionError(
+				ErrorCodes.PRECONDITION_REFUSED,
+				'Cannot combine "all" with "net" or "layer"/"layers" in pcb.pour.rebuild.',
+			);
+		}
+		const pourApi = eda.pcb_PrimitivePour as unknown as {
+			rebuildAllCopperRegions?: () => Promise<unknown>;
+		};
+		if (typeof pourApi?.rebuildAllCopperRegions !== 'function') {
+			throw new ActionError(
+				ErrorCodes.PRECONDITION_REFUSED,
+				'unsupported: eda.pcb_PrimitivePour.rebuildAllCopperRegions is not available on this EasyEDA host build; omit --all to rebuild pours individually.',
+			);
+		}
+		let res: unknown;
+		try {
+			res = await pourApi.rebuildAllCopperRegions();
+		}
+		catch (err) {
+			throw edaError(err, 'Failed to rebuild all copper regions.');
+		}
+		if (res === false) {
+			throw new ActionError(
+				ErrorCodes.EDA_CALL_FAILED,
+				'rebuildAllCopperRegions returned false; verify pours via pcb.poured.list.',
+			);
+		}
+		const hostReturnedArray = Array.isArray(res);
+		if (!hostReturnedArray && res !== true) {
+			return {
+				result: { mode: 'all', rebuilt: 0, hostReturnedArray: false, unverified: true },
+				warnings: ['rebuildAllCopperRegions returned an unverified empty response; verify materialized copper via pcb.poured.list.'],
+			};
+		}
+		const rebuilt = hostReturnedArray ? (res as unknown[]).length : 0;
+		return { result: { mode: 'all', rebuilt, hostReturnedArray } };
 	}
 	if (layers.length > 0) {
 		if (net) {
@@ -15339,9 +15630,17 @@ const pcbRatlinesList: Handler = async (payload) => {
 		throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, `Field "limit" must be an integer in 1..2000 (got ${limit}).`);
 	}
 	const netFilter = optionalString(payload, 'net');
+	const fetchAll = optionalBoolean(payload, 'all') === true;
+	const initialCursor = optionalString(payload, 'cursor');
+	if (fetchAll && initialCursor !== undefined) {
+		throw new ActionError(ErrorCodes.PRECONDITION_REFUSED, 'Cannot combine "all" and "cursor" in pcb.ratlines.list.');
+	}
+	if (payload.cursor !== undefined && (typeof payload.cursor !== 'string' || !payload.cursor.trim())) {
+		throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, 'Field "cursor" must be a non-empty string when provided.');
+	}
 	const docApi = (eda as unknown as {
 		pcb_Document?: {
-			getRatlines?: (opts?: { limit?: number }) => Promise<unknown>;
+			getRatlines?: (opts?: { limit?: number; cursor?: string }) => Promise<unknown>;
 		};
 	}).pcb_Document;
 	if (typeof docApi?.getRatlines !== 'function') {
@@ -15350,25 +15649,69 @@ const pcbRatlinesList: Handler = async (payload) => {
 			'unsupported: eda.pcb_Document.getRatlines is not available on this EasyEDA host build (requires V4.1.103+ @beta).',
 		);
 	}
-	let raw: unknown;
-	try {
-		raw = await docApi.getRatlines({ limit });
+
+	const rawItems: unknown[] = [];
+	const integrityWarnings: string[] = [];
+	const seenCursors = new Set<string>();
+	const seenIds = new Set<string>();
+	const totalsSeen = new Set<number>();
+	let pagesFetched = 0;
+	let hasMore = false;
+	let nextCursor: string | undefined;
+	let cursor: string | undefined = initialCursor;
+	const maxPages = fetchAll ? 500 : 1;
+
+	for (let page = 0; page < maxPages; page++) {
+		let raw: unknown;
+		try {
+			raw = await docApi.getRatlines(cursor ? { limit, cursor } : { limit });
+		}
+		catch (err) {
+			throw edaError(err, 'Failed to read PCB ratlines.');
+		}
+		pagesFetched++;
+		const rec = (raw && typeof raw === 'object' && !Array.isArray(raw))
+			? raw as { items?: unknown; total?: unknown; hasMore?: unknown; nextCursor?: unknown }
+			: null;
+		if (!Array.isArray(raw) && !(rec && Array.isArray(rec.items))) {
+			throw new ActionError(
+				ErrorCodes.EDA_CALL_FAILED,
+				'PCB ratlines inventory is unavailable or malformed (expected an array or { items: [...] }).',
+			);
+		}
+		const pageItems: unknown[] = Array.isArray(raw) ? raw : (rec!.items as unknown[]);
+		if (rec && typeof rec.total === 'number' && Number.isFinite(rec.total)) {
+			totalsSeen.add(rec.total);
+		}
+		hasMore = rec ? Boolean(rec.hasMore) : false;
+		const pageNext = (rec && typeof rec.nextCursor === 'string' && rec.nextCursor.trim()) ? rec.nextCursor : undefined;
+		nextCursor = pageNext;
+		rawItems.push(...pageItems);
+		if (!fetchAll || !hasMore) {
+			break;
+		}
+		if (!pageNext || seenCursors.has(pageNext)) {
+			throw new ActionError(
+				ErrorCodes.EDA_CALL_FAILED,
+				`Ratlines pagination truncated or cursor stalled on page ${pagesFetched} (hasMore=true, nextCursor=${JSON.stringify(rec?.nextCursor ?? null)}).`,
+			);
+		}
+		if (pageItems.length === 0) {
+			integrityWarnings.push(`ratlines pagination returned an empty page (${pagesFetched}) while hasMore=true`);
+		}
+		seenCursors.add(pageNext);
+		cursor = pageNext;
 	}
-	catch (err) {
-		throw edaError(err, 'Failed to read PCB ratlines.');
+	if (fetchAll && hasMore) {
+		throw new ActionError(ErrorCodes.EDA_CALL_FAILED, `Ratlines pagination overflowed after ${maxPages} pages.`);
 	}
-	const rec = (raw && typeof raw === 'object' && !Array.isArray(raw))
-		? raw as { items?: unknown; total?: unknown; hasMore?: unknown }
-		: null;
-	if (!Array.isArray(raw) && !(rec && Array.isArray(rec.items))) {
-		throw new ActionError(
-			ErrorCodes.EDA_CALL_FAILED,
-			'PCB ratlines inventory is unavailable or malformed (expected an array or { items: [...] }).',
-		);
+	if (totalsSeen.size > 1) {
+		integrityWarnings.push(`ratlines pagination reported inconsistent totals: ${[...totalsSeen].join(', ')}`);
 	}
-	const rawItems: unknown[] = Array.isArray(raw) ? raw : (rec!.items as unknown[]);
-	const total = (rec && typeof rec.total === 'number' && Number.isFinite(rec.total)) ? rec.total : rawItems.length;
-	const hasMore = rec ? Boolean(rec.hasMore) : false;
+	const total = totalsSeen.size > 0 ? [...totalsSeen][0] : rawItems.length;
+	if (fetchAll && !hasMore && totalsSeen.size > 0 && rawItems.length !== total) {
+		integrityWarnings.push(`ratlines pagination fetched ${rawItems.length} items but reported total=${total}`);
+	}
 
 	const serialized: Array<Record<string, unknown>> = [];
 	const byNet: Record<string, number> = {};
@@ -15421,6 +15764,12 @@ const pcbRatlinesList: Handler = async (payload) => {
 					plain[k] = sub;
 			}
 		}
+		if (typeof plain.primitiveId === 'string' && plain.primitiveId) {
+			if (seenIds.has(plain.primitiveId)) {
+				integrityWarnings.push(`duplicate ratline primitiveId: ${plain.primitiveId}`);
+			}
+			seenIds.add(plain.primitiveId);
+		}
 		serialized.push(plain);
 		if (net) {
 			netSet.add(net);
@@ -15432,6 +15781,10 @@ const pcbRatlinesList: Handler = async (payload) => {
 		total,
 		count: serialized.length,
 		hasMore,
+		complete: !hasMore && integrityWarnings.length === 0,
+		pagesFetched,
+		...(nextCursor ? { nextCursor } : {}),
+		...(integrityWarnings.length > 0 ? { integrityWarnings } : {}),
 		nets: [...netSet].sort(),
 		byNet,
 		items: serialized,
@@ -15440,7 +15793,7 @@ const pcbRatlinesList: Handler = async (payload) => {
 		result.filteredByNet = netFilter;
 		result.filteredIncomplete = hasMore;
 	}
-	return { result };
+	return integrityWarnings.length > 0 ? { result, warnings: integrityWarnings } : { result };
 };
 
 // ─── PCB 走线美化 (拐角圆弧化) ────────────────────────────────────────
@@ -18136,6 +18489,7 @@ const HANDLERS: Record<string, Handler> = {
 	'pcb.config.set': pcbConfigSet,
 	'pcb.net.color.set': pcbNetColorSet,
 	'pcb.line.create': pcbLineCreate,
+	'pcb.arc.create': pcbArcCreate,
 	'pcb.via.create': pcbViaCreate,
 	'pcb.via.modify': pcbViaModify,
 	'pcb.line.list': pcbLineList,
