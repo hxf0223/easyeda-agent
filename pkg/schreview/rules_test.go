@@ -487,3 +487,151 @@ func TestR020ConservativeMultiChannelAndEnumExemption(t *testing.T) {
 		}
 	}
 }
+
+func TestR007AndR023PowerPathTraversal(t *testing.T) {
+	comps := []Component{
+		// Buck regulator feeding +8V through auto net $3N2458 -> L3(4.7uH) -> +8V (must NOT trigger R007).
+		{UID: "u_buck1", Designator: "U10", Description: "功能类型:降压型;输出类型:可调;", Pins: []Pin{
+			{Number: "5", Name: "VIN", Net: "VIN"},
+			{Number: "6", Name: "SW", Net: "$3N2458"},
+			{Number: "2", Name: "GND", Net: "GND"},
+		}},
+		{UID: "l_3", Designator: "L3", Category: "inductor", RawValue: strPtr("4.7uH"), Pins: []Pin{
+			{Number: "1", Name: "1", Net: "$3N2458"},
+			{Number: "2", Name: "2", Net: "+8V"},
+		}},
+		{UID: "u_load8", Designator: "U14", Category: "ic", Pins: []Pin{
+			{Number: "4", Name: "VCC", Net: "+8V"},
+			{Number: "6", Name: "GND", Net: "GND"},
+		}},
+		// Buck + diode feeding +5V through $n1 -> L2 -> $n2 -> D2 -> +5V (must NOT trigger R007).
+		{UID: "u_buck2", Designator: "U8", Description: "功能类型:降压型;输出类型:可调;", Pins: []Pin{
+			{Number: "7", Name: "IN", Net: "VIN"},
+			{Number: "6", Name: "SW", Net: "$n1"},
+			{Number: "5", Name: "GND", Net: "GND"},
+		}},
+		{UID: "l_2", Designator: "L2", Category: "inductor", RawValue: strPtr("10uH"), Pins: []Pin{
+			{Number: "1", Name: "1", Net: "$n1"},
+			{Number: "2", Name: "2", Net: "$n2"},
+		}},
+		{UID: "d_2", Designator: "D2", Category: "diode", Pins: []Pin{
+			{Number: "2", Name: "A", Net: "$n2"},
+			{Number: "1", Name: "K", Net: "+5V"},
+		}},
+		{UID: "u_load5", Designator: "U7", Category: "ic", Pins: []Pin{
+			{Number: "1", Name: "VDD", Net: "+5V"},
+			{Number: "2", Name: "GND", Net: "GND"},
+		}},
+		// Truly sourceless 1V8 connected only to MCU VDD + 100k resistor to auto net + cap (MUST trigger R007).
+		{UID: "u_mcu18", Designator: "U1", Category: "ic", Pins: []Pin{
+			{Number: "1", Name: "VDD", Net: "1V8"},
+			{Number: "2", Name: "GND", Net: "GND"},
+		}},
+		{UID: "r_pull18", Designator: "R_PU", Category: "resistor", RawValue: strPtr("100k"), Pins: []Pin{
+			{Number: "1", Name: "1", Net: "1V8"},
+			{Number: "2", Name: "2", Net: "$auto_sig"},
+		}},
+		{UID: "c_18", Designator: "C1", Category: "capacitor", RawValue: strPtr("100nF"), Pins: []Pin{
+			{Number: "1", Name: "1", Net: "1V8"},
+			{Number: "2", Name: "2", Net: "GND"},
+		}},
+		// R023: connector on VIN bridged via 1mΩ shunt R240 to VBAT protected by TVS D17 (must NOT trigger R023).
+		{UID: "j_vin", Designator: "CN1", Category: "connector", Pins: []Pin{{Number: "1", Name: "1", Net: "VIN"}}},
+		{UID: "r_shunt", Designator: "R240", Category: "resistor", RawValue: strPtr("1mΩ"), Pins: []Pin{
+			{Number: "1", Name: "1", Net: "VBAT"},
+			{Number: "2", Name: "2", Net: "VIN"},
+		}},
+		{UID: "d_tvs", Designator: "D17", Description: "极性:双向;钳位电压:29.2V;反向截止电压(Vrwm):18V;", Pins: []Pin{
+			{Number: "1", Name: "A2", Net: "GND"},
+			{Number: "2", Name: "A1", Net: "VBAT"},
+		}},
+		// R023: connector on 12V bridged via 10k resistor to a TVS-protected rail (MUST still trigger R023).
+		{UID: "j_12v", Designator: "CN2", Category: "connector", Pins: []Pin{{Number: "1", Name: "1", Net: "12V"}}},
+		{UID: "r_10k", Designator: "R_HIGH", Category: "resistor", RawValue: strPtr("10k"), Pins: []Pin{
+			{Number: "1", Name: "1", Net: "12V"},
+			{Number: "2", Name: "2", Net: "VBAT"},
+		}},
+	}
+	m := buildTestModel(comps, nil, nil, false)
+	res := LintModel(m, LintOptions{Mode: "standard"})
+	r007Nets := map[string]bool{}
+	r023Nets := map[string]bool{}
+	for _, fd := range res.Findings {
+		if fd.RuleID == "R007" {
+			for _, n := range fd.Location.Nets {
+				r007Nets[n] = true
+			}
+		}
+		if fd.RuleID == "R023" {
+			for _, n := range fd.Location.Nets {
+				r023Nets[n] = true
+			}
+		}
+	}
+	if r007Nets["+8V"] || r007Nets["+5V"] {
+		t.Errorf("expected +8V and +5V (regulator->SW->$auto->L[->D]) to have power source, got r007Nets=%v", r007Nets)
+	}
+	if !r007Nets["1V8"] {
+		t.Errorf("expected truly sourceless 1V8 to still trigger R007, got r007Nets=%v", r007Nets)
+	}
+	if r023Nets["VIN"] {
+		t.Errorf("expected VIN protected via 1mΩ shunt to VBAT+TVS to be exempted from R023, got r023Nets=%v", r023Nets)
+	}
+	if !r023Nets["12V"] {
+		t.Errorf("expected 12V bridged only via 10k resistor to TVS to still trigger R023, got r023Nets=%v", r023Nets)
+	}
+}
+
+func TestR012BuiltInCapCeramicResonator(t *testing.T) {
+	comps := []Component{
+		// 3-pin ceramic resonator with GND pin and built-in load cap metadata -> EXEMPT.
+		{UID: "x_res", Designator: "X1", Category: "crystal", RawValue: strPtr("8MHz"),
+			Description: "频率:8MHz;内置负载电容:33pF;谐振阻抗:40Ω;",
+			Pins: []Pin{
+				{Number: "1", Name: "OSC1", Net: "$osc_out"},
+				{Number: "2", Name: "GND", Net: "GND"},
+				{Number: "3", Name: "OSC2", Net: "$osc_in"},
+			}},
+		// 2-pin quartz crystal without load caps -> MUST FIRE.
+		{UID: "x_q2", Designator: "Y1", Category: "crystal", RawValue: strPtr("8MHz"),
+			Pins: []Pin{
+				{Number: "1", Name: "1", Net: "$q2_a"},
+				{Number: "2", Name: "2", Net: "$q2_b"},
+			}},
+		// 4-pin quartz crystal with 2 GND case pins and no load caps -> MUST FIRE.
+		{UID: "x_q4", Designator: "Y2", Category: "crystal", RawValue: strPtr("25MHz"),
+			Description: "无源晶振 内置负载电容:无",
+			Pins: []Pin{
+				{Number: "1", Name: "OSC1", Net: "$q4_a"},
+				{Number: "2", Name: "GND", Net: "GND"},
+				{Number: "3", Name: "OSC2", Net: "$q4_b"},
+				{Number: "4", Name: "GND", Net: "GND"},
+			}},
+		// 3-pin crystal WITHOUT built-in cap / ceramic resonator metadata -> MUST FIRE.
+		{UID: "x_q3", Designator: "Y3", Category: "crystal", RawValue: strPtr("12MHz"),
+			Description: "三脚晶体",
+			Pins: []Pin{
+				{Number: "1", Name: "1", Net: "$q3_a"},
+				{Number: "2", Name: "GND", Net: "GND"},
+				{Number: "3", Name: "3", Net: "$q3_b"},
+			}},
+	}
+	m := buildTestModel(comps, nil, nil, false)
+	res := LintModel(m, LintOptions{Mode: "standard"})
+	flagged := map[string]bool{}
+	for _, fd := range res.Findings {
+		if fd.RuleID == "R012" {
+			for _, d := range fd.Location.Designators {
+				flagged[d] = true
+			}
+		}
+	}
+	if flagged["X1"] {
+		t.Errorf("expected 3-pin built-in-cap ceramic resonator X1 to be exempt from R012, flagged=%v", flagged)
+	}
+	for _, want := range []string{"Y1", "Y2", "Y3"} {
+		if !flagged[want] {
+			t.Errorf("expected %s to trigger R012, flagged=%v", want, flagged)
+		}
+	}
+}

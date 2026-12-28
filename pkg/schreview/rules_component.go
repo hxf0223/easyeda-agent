@@ -18,7 +18,8 @@ var (
 	cathodePinRe     = regexp.MustCompile(`^K\d*$`)
 	optoAnodeRe      = regexp.MustCompile(`^(A|AN|ANODE|\+)$`)
 	optoCathodeRe    = regexp.MustCompile(`^(K|CATH|CATHODE|-)$`)
-	highSideDrvPinRe = regexp.MustCompile(`(?i)^(HO|HG|GH)\d*$`)
+	highSideDrvPinRe      = regexp.MustCompile(`(?i)^(HO|HG|GH)\d*$`)
+	builtInCapResonatorRe = regexp.MustCompile(`(?i)内置(?:负载)?电容|built[- ]?in\s*(?:load\s*)?cap|internal\s*(?:load\s*)?cap|ceramic\s+resonator|陶瓷谐振器`)
 )
 
 func evalComponentRules(ctx *lintCtx) {
@@ -27,7 +28,7 @@ func evalComponentRules(ctx *lintCtx) {
 		if comp.Category != "crystal" {
 			continue
 		}
-		if hasActiveOscillatorPowerPin(comp) {
+		if hasActiveOscillatorPowerPin(comp) || hasBuiltInLoadCapResonator(comp) {
 			continue
 		}
 		var missing []string
@@ -543,6 +544,26 @@ func hasActiveOscillatorPowerPin(comp Component) bool {
 		}
 	}
 	return false
+}
+
+// hasBuiltInLoadCapResonator detects 3-pin ceramic resonators with a ground pin
+// and explicit built-in load capacitance / ceramic-resonator metadata.
+func hasBuiltInLoadCapResonator(comp Component) bool {
+	if len(comp.Pins) != 3 {
+		return false
+	}
+	hasGnd := false
+	for _, p := range comp.Pins {
+		if isGroundNetName(p.Net) || ClassifyPinName(p.Name, p.PinType).IsGround {
+			hasGnd = true
+			break
+		}
+	}
+	if !hasGnd {
+		return false
+	}
+	text := strings.Join([]string{comp.Description, comp.LcscPartName, comp.Name, comp.DeviceName}, " ")
+	return builtInCapResonatorRe.MatchString(text)
 }
 
 // isBootstrapHighSideDrive detects push-pull high-side gate drive (HO*/HG*/GH* + non-ground source).

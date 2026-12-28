@@ -59,7 +59,7 @@ func evalPowerRules(ctx *lintCtx) {
 		}
 	}
 
-	// R023: power input protection missing.
+	// R023: power input protection missing (also check 1 hop across power-path passives such as milliohm shunt/ferrite/diode).
 	for _, net := range ctx.model.Nets {
 		if !net.IsPower || net.IsGround {
 			continue
@@ -72,6 +72,26 @@ func evalPowerRules(ctx *lintCtx) {
 			}
 			if c.Category == "fuse" || c.Category == "tvs" {
 				hasProt = true
+			}
+		}
+		if hasConn && !hasProt {
+			for _, c := range touching {
+				if !isPowerPathTwoPin(c) {
+					continue
+				}
+				other := otherPinNet(c, net.Name)
+				if other == "" || isGroundNetName(other) {
+					continue
+				}
+				for _, nc := range ctx.componentsTouching(other) {
+					if nc.Category == "fuse" || nc.Category == "tvs" {
+						hasProt = true
+						break
+					}
+				}
+				if hasProt {
+					break
+				}
 			}
 		}
 		if hasConn && !hasProt {
@@ -475,6 +495,28 @@ func isPowerJumper(comp Component) bool {
 	return true
 }
 
+// isPowerPathTwoPin reports whether comp is a 2-pin series power-path element
+// (inductor, ferrite, fuse, diode, switch, or 0Ω/milliohm current-sense shunt)
+// that may legitimately bridge unnamed ($) switching or sense nodes between a
+// regulator/connector and a named power rail.
+func isPowerPathTwoPin(comp Component) bool {
+	if len(comp.Pins) != 2 {
+		return false
+	}
+	switch comp.Category {
+	case "inductor", "ferrite", "fuse", "diode", "switch":
+		return true
+	case "resistor":
+		val := strings.TrimSpace(comp.RawValueString())
+		if val == "" {
+			val = strings.TrimSpace(comp.DisplayValue)
+		}
+		return isZeroOhmValue(val) || isMilliohmShunt(val)
+	default:
+		return false
+	}
+}
+
 func hasPowerSource(ctx *lintCtx, start string) bool {
 	visited := map[string]bool{start: true}
 	frontier := []string{start}
@@ -505,11 +547,15 @@ func hasPowerSource(ctx *lintCtx, start string) bool {
 					}
 					continue
 				}
-				if !isPassiveTwoPin(comp) {
+				powerPath := isPowerPathTwoPin(comp)
+				if !powerPath && !isPassiveTwoPin(comp) {
 					continue
 				}
 				other := otherPinNet(comp, net)
-				if other == "" || visited[other] || strings.HasPrefix(other, "$") || isGroundNetName(other) {
+				if other == "" || visited[other] || isGroundNetName(other) {
+					continue
+				}
+				if strings.HasPrefix(other, "$") && !powerPath {
 					continue
 				}
 				visited[other] = true
