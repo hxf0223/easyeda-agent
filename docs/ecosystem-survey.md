@@ -767,8 +767,44 @@ client/updateTime/version 三值重新生成。原文 SHA 不稳定，默认 exa
 
 上游许可证为 Apache-2.0（与本仓库 MIT 兼容）；移植代码、规则表或模板时须按本仓库 `NOTICE` 惯例登记来源、Apache-2.0 许可证与改动说明。
 
+## 14. 官方高速 PCB 增强 Skill：easyeda-enhanced-pcb-skill（2026-12-28，源码与离线自测调研）
+
+固定基线：`easyeda/easyeda-enhanced-pcb-skill` HEAD `e1bf594`（Apache-2.0，104 文件 / 16,090 行；本机实跑 `python -B -m unittest discover -s scripts -p '*selftest.py'`，252 项离线自测全绿，1.63s）。定位为高多层/高速 PCB 定量检查与设计规范集合（依赖强多模态模型看图迭代，无自带自动布线器）。
+
+### 值得吸收的能力
+
+1. **同层锐角与焊盘/过孔双出口检测（`acute_angles.py`）**：沿向外切向逐对检查同网同层直线、圆弧、T 形分支（`tap`）与交叉（`cross`）；交点落在焊盘/过孔内时不直接豁免，而是按外轮廓实际穿出方向与边缘间距复核双出口夹角，区分暴露酸阱尖点（`exposed-in-line-model`）与覆盖/待核项。
+2. **铜皮外环/内孔转角禁尖角检测（`copper_corners.py`）**：对原生边框、重铺实铜与填充区的外环及所有内孔环按绕向计算有符号转角，无短边长度过滤，检出 ≤90° 的外凸尖角（`tip`）与内凹缺口（`notch`）。
+3. **贴盘换层近盘搜索与强制门禁（`near_fanout.py` / `fanout_gate.py` / `mask_model.py`）**：按旋转后真实盘边与可选双面阻焊开窗，从孔环/孔壁下限起步采样 8 向直出与 32 向 45° 狗骨；发现更近合法孔位（`closer_sample`）或无证据中段换层（`mid_route`）直接阻断，豁免须绑定 `geometry_sha256` 试走证据。
+4. **45° 相切圆弧与连续相切圆弧等长生成/审计（`rounded45.py` / `round_tune.py`）**：支持单线与共圆心差分对的相切圆弧生成，等长补偿强制 `pitch = 2 * radius` 连续圆弧波（禁用梯形/平顶折线），并提供写后回读的平顶退化审计与首末肩弧切向连续性验证。
+5. **跨器件多段路径、分层时延与分支残桩预算（`path_check.py` / `hs_budget.py`）**：在真实直线/圆弧/过孔铜图上追踪跨串阻/AC 耦合电容分段路径，分物理层统计 XY 长度与过孔 Z 深度、可选 `ps/mm` 时延模型与脱离主路径的最长树形分支残桩，区分 `hard` 违规与 `hard_unresolved`。
+6. **高速/双 BGA/电源分区/47 场景审图规范**：精炼沉淀 DDR/LPDDR、eMMC/TF、USB-C 正反插分路径、PCIe/HDMI/MIPI、降压/LDO/PMIC、晶振/光耦/射频的关键约束（3W 边距与中心距区分、钻后铜颈、层名≠实铜参考）。
+7. **后续 P2 候选**：基于公制 Gerber + Excellon 钻孔真实铜配准的参考面/回流/残桩与反焊盘铜颈检查（`foil.py` / `plane_corridor.py` / `plane_web.py`）、封装原始丝印外框净距与避钻孔检查（`silk_outlines.py`）、以及 2D 静电场微带/带状线/差分奇偶模阻抗初算求解器（`microstrip.py`）。
+
+### 底层 API 情报与宿主避坑
+
+1. **`eda.pcb_Drc.checkDetailed({ includeGroups: true })`**：返回结构化 `{ state, totalCount, failedItems, groups, violations, checkedAt }`，可校验 DRC 完整性与采集时效（本仓库 `pcb.drc.check` 通过可选 `detailed: true` 按需探测接入，老宿主 fail-closed 返回 `PRECONDITION_REFUSED`）。
+2. **`eda.pcb_Document.getRatlines({ limit, cursor })` 游标完整分页**：含 `total`、`items`、`hasMore`、`nextCursor`；须校验游标停滞、跨页 `total` 矛盾与重复 `primitiveId`（本仓库 `pcb.ratlines.list` 补齐 `cursor` 与 `all` 分页聚合）。
+3. **`eda.sch_Document.waitForAllDocsConsistent({ timeoutMs })`**：保存/关闭/备份前的官方同步屏障，防止异步落盘未完读脏数据或丢编辑（本仓库 `pcb.save` 与 `document.close` 补齐可选 `waitConsistent`）。
+4. **`eda.pcb_PrimitiveArc.create`、`eda.pcb_PrimitivePour.rebuildAllCopperRegions()` 与 `eda.pcb_Drc.getAllPadPairGroups()`**：分别对应圆弧导线创建（本仓库新增 `pcb.arc.create` / `easyeda pcb arc`）、整板一键重铺（`pcb.pour.rebuild` 新增可选 `all: true`）与焊盘对组回读（`pcb.drc.rules` best-effort 附带 `padPairGroups`）。
+5. **两项实测宿主避坑**：
+   - 底层丝印在 Pro 导出器的 GBO 中已自动反向，额外写 `mirror: true` 会导致装配面二次翻转读反（改动前须先用单字符串验证导出图）。
+   - 同网连续共线段若未在焊盘、过孔或分支处显式保留节点，编辑器合并后在保存重开时可能丢失新 ID 或子段。
+
+### 明确不吸收的边界
+
+1. **不吸收 `49620–49629` `easyeda-bridge` / `/execute` 原始 JS 注入通道**（来自 `eext-run-api-gateway`）：坚持本仓库专属端口 `60832–60841` 与 typed actions。
+2. **不吸收桌面 `easyeda-cli`（`invoke --code-file`）传输层**：违背本仓库仅使用 Web EDA 的现场约束。
+3. **不引入 Python `numpy`/`scipy`/`shapely`/`Pillow` 运行依赖**：核心检查与几何生成统一移植为零外部依赖的纯 Go 包 `pkg/pcbhs` 与单二进制 CLI `easyeda pcb hs`。
+4. **不整包合入公开 Skill**：受 `scripts/pack-skill.py` 的 `MAX_FILES = 200` 门禁约束，仅提炼 1 份自包含参考 `references/pcb-high-speed.md`（当前追踪文件数保持在限额以内）。
+
+### 合规要求
+
+上游许可证为 Apache-2.0（与本仓库 MIT 兼容）；移植代码、规则或规范时按 `NOTICE` 登记来源、基线 `e1bf594`、Apache-2.0 许可证与改动说明，并在 `pkg/pcbhs/LICENSE` 保留许可证原文。
+
 ## 来源
 
+- [easyeda-enhanced-pcb-skill](https://github.com/easyeda/easyeda-enhanced-pcb-skill) — 官方高速 PCB 增强 Skill（Apache-2.0）
 - [easyeda-schematic-review-skill](https://github.com/easyeda/easyeda-schematic-review-skill) — 官方只读原理图审查 Skill（Apache-2.0）
 - [EasyEDA 官方 GitHub 组织](https://github.com/easyeda) — 全部 eext-* 扩展开源
 - [eext-run-api-gateway](https://github.com/easyeda/eext-run-api-gateway) · [easyeda-api-skill](https://github.com/easyeda/easyeda-api-skill) · [pro-api-sdk](https://github.com/easyeda/pro-api-sdk) · [eext-kirouting-integration](https://github.com/easyeda/eext-kirouting-integration) · [eext-balance-copper](https://github.com/easyeda/eext-balance-copper) · [eext-ai-device-standardization](https://github.com/easyeda/eext-ai-device-standardization) · [eext-netlist-explorer](https://github.com/easyeda/eext-netlist-explorer) · [eext-export-design-report](https://github.com/easyeda/eext-export-design-report)

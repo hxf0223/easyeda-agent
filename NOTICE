@@ -80,3 +80,40 @@ Changes made vs. upstream (per Apache-2.0 §4b):
 Licensing: this project is MIT-licensed as a whole (see `LICENSE`), except the
 Apache-2.0 derived files under `pkg/schreview/`, which remain under Apache
 License 2.0. A verbatim copy of that license sits at `pkg/schreview/LICENSE`.
+
+────────────────────────────────────────────────────────────────────────
+easyeda-enhanced-pcb-skill
+────────────────────────────────────────────────────────────────────────
+高速/高多层 PCB 离线几何检查算法（同层锐角与焊盘/过孔双出口、铜皮外环/内孔
+转角、贴盘换层近盘搜索与强制门禁、45° 相切圆弧与连续圆弧等长生成/审计、
+跨器件多段路径与分层时延/分支预算）及高速审图规范。
+
+  Source:   https://github.com/easyeda/easyeda-enhanced-pcb-skill
+  Baseline: e1bf594 (Apache License 2.0)
+  License:  Apache License 2.0
+
+Absorbed into this project as the pure Go package `pkg/pcbhs`, CLI commands
+`easyeda pcb hs` (plus typed connector/CLI gaps `pcb.arc.create`,
+`pcb.ratlines.list` pagination, `pcb.drc.check` detailed mode,
+`pcb.pour.rebuild` all mode, `waitConsistent` barrier, and `padPairGroups`),
+and Skill reference `.agents/skills/easyeda-agent/references/pcb-high-speed.md`.
+
+Changes made vs. upstream (per Apache-2.0 §4b):
+  • Ported selected checking and arc/tuning algorithms from Python
+    (numpy/scipy/shapely/Pillow) to a zero-dependency, cobra-free Go package
+    `pkg/pcbhs` operating directly on `mm` (y-UP) coordinates converted from
+    `pcb dump --include-copper` JSON snapshots.
+  • Removed `eda_session.py` (`49620–49629` `easyeda-bridge` / `/execute` raw
+    JS injection) and `cli_snapshot.py` desktop `easyeda-cli` transport; all
+    live EDA operations run strictly through `easyeda-agent` typed actions.
+  • Did not bundle Gerber/Excellon CAM foil registration (`foil.py`,
+    `plane_corridor.py`, `plane_web.py`), `.epro2`/`.epcb2` footprint silk
+    outlines (`silk_outlines.py`), or 2D electrostatic solver (`microstrip.py`)
+    in this phase (tracked as P2).
+  • Distilled high-speed/double-BGA/power-partition/47-scene review rules into
+    one self-contained reference `references/pcb-high-speed.md` using typed
+    CLI commands and unit conventions.
+
+Licensing: this project is MIT-licensed as a whole (see `LICENSE`), except the
+Apache-2.0 derived files under `pkg/pcbhs/`, which remain under Apache License
+2.0. A verbatim copy of that license sits at `pkg/pcbhs/LICENSE`.
