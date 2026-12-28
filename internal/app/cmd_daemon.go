@@ -118,6 +118,7 @@ extension/src/transport.ts).`,
 				PortStart:        port,
 				PortEnd:          port, // single fixed port — no spill
 				Version:          version.Version,
+				Commit:           version.CommitHash(),
 				AutosaveDebounce: autosaveDebounce,
 			})
 			if err := srv.Run(ctx, stdout); err != nil {

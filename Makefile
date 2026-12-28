@@ -95,7 +95,8 @@ api-index: ## regenerate the embedded eda.* API index (run after bumping pro-api
 # Dev version stamp: `git describe` (e.g. v0.5.1-3-g1d7b7c8[-dirty]) so a locally
 # built binary reports a meaningful version via `easyeda -v` instead of "dev".
 DEV_VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-DEV_LDFLAGS := -X 'github.com/zhoushoujianwork/easyeda-agent/internal/version.Version=$(DEV_VERSION)'
+DEV_COMMIT := $(shell git rev-parse --short=8 HEAD 2>/dev/null || echo unknown)
+DEV_LDFLAGS := -X 'github.com/zhoushoujianwork/easyeda-agent/internal/version.Version=$(DEV_VERSION)' -X 'github.com/zhoushoujianwork/easyeda-agent/internal/version.Commit=$(DEV_COMMIT)'
 # Where `make install` drops the binary (matches install.sh's default).
 PREFIX ?= /usr/local
 
@@ -174,7 +175,8 @@ eext-fresh: ## bump patch + FRESH uuid (imports as new entry; delete the old one
 #   • creates a git tag, pushes it, and creates a GitHub Release with all assets
 #   • publishes the skill to ClawHub at the same version (best-effort — a hub
 #     outage won't fail the release; retry with `make publish-skill VERSION=…`)
-_LDFLAGS = -s -w -X 'github.com/zhoushoujianwork/easyeda-agent/internal/version.Version=$(VERSION)'
+_COMMIT := $(shell git rev-parse --short=8 HEAD 2>/dev/null || echo unknown)
+_LDFLAGS = -s -w -X 'github.com/zhoushoujianwork/easyeda-agent/internal/version.Version=$(VERSION)' -X 'github.com/zhoushoujianwork/easyeda-agent/internal/version.Commit=$(_COMMIT)'
 
 .PHONY: agent-check
 agent-check: ## validate repository Agent links, discovery and safe Skill installation

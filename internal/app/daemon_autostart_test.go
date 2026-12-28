@@ -30,3 +30,18 @@ func TestAutoStartAllowedOnlyForReleaseBuildsWithoutOptOut(t *testing.T) {
 		t.Fatal("an installed local -dev.N bundle behaves like a release")
 	}
 }
+
+func TestHealthBuildIdentity(t *testing.T) {
+	ver, commit := healthBuildIdentity([]byte(`{"version":"v1.28.0-52-gabc12345","commit":"abc12345"}`))
+	if ver != "v1.28.0-52-gabc12345" || commit != "abc12345" {
+		t.Fatalf("got (%q, %q), want (%q, %q)", ver, commit, "v1.28.0-52-gabc12345", "abc12345")
+	}
+	ver, commit = healthBuildIdentity([]byte(`{"version":"v1.28.0"}`))
+	if ver != "v1.28.0" || commit != "" {
+		t.Fatalf("missing commit: got (%q, %q)", ver, commit)
+	}
+	ver, commit = healthBuildIdentity([]byte(`{invalid`))
+	if ver != "" || commit != "" {
+		t.Fatalf("invalid json: got (%q, %q)", ver, commit)
+	}
+}

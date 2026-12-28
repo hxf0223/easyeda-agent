@@ -41,7 +41,7 @@ func newDaemonServeOwnedCmd(stdout io.Writer) *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			return runOwnedDaemon(ctx, cmd.InOrStdin(), daemon.Options{
-				Host: "127.0.0.1", PortStart: port, PortEnd: port, Version: version.Version,
+				Host: "127.0.0.1", PortStart: port, PortEnd: port, Version: version.Version, Commit: version.CommitHash(),
 				AutosaveDebounce: autosaveDebounce,
 				Lifecycle:        &daemon.Lifecycle{Mode: "stdin", OwnerID: ownerID, InstanceID: hex.EncodeToString(nonce[:])},
 			}, stdout)

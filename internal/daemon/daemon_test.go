@@ -1,20 +1,21 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestHealthHandler(t *testing.T) {
-	srv := New(Options{Host: "127.0.0.1", Version: "0.1.0-test"})
+	srv := New(Options{Host: "127.0.0.1", Version: "0.1.0-test", Commit: "abc12345"})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
@@ -40,11 +41,21 @@ func TestHealthHandler(t *testing.T) {
 	if body.Version != "0.1.0-test" {
 		t.Fatalf("unexpected version: %q", body.Version)
 	}
+	if body.Commit != "abc12345" {
+		t.Fatalf("unexpected commit: %q", body.Commit)
+	}
 	if body.Windows == nil {
 		t.Fatal("windows should be an empty array, not null")
 	}
 	if body.Lifecycle != nil {
 		t.Fatal("ordinary service must not declare application ownership")
+	}
+
+	emptyCommitSrv := New(Options{Host: "127.0.0.1", Version: "0.1.0-test"})
+	emptyRec := httptest.NewRecorder()
+	emptyCommitSrv.routes(60832).ServeHTTP(emptyRec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if strings.Contains(emptyRec.Body.String(), `"commit"`) {
+		t.Fatalf("empty commit must be omitted from /health JSON, got %s", emptyRec.Body.String())
 	}
 }
 
@@ -83,37 +94,62 @@ func TestListenInvalidRange(t *testing.T) {
 }
 
 func TestRunServesAndShutsDown(t *testing.T) {
-	port := freePort(t)
-	srv := New(Options{
-		Host:      "127.0.0.1",
-		PortStart: port,
-		PortEnd:   port,
-		Version:   "0.1.0-test",
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- srv.Run(ctx, io.Discard)
-	}()
-
-	url := fmt.Sprintf("http://127.0.0.1:%d/health", port)
-	body := waitForHealth(t, url)
-	if body.Service != Service {
-		t.Fatalf("expected service %q, got %q", Service, body.Service)
-	}
-	if body.Port != port {
-		t.Fatalf("expected reported port %d, got %d", port, body.Port)
+	cases := []struct {
+		name       string
+		version    string
+		commit     string
+		wantVer    string
+		wantCommit string
+	}{
+		{name: "explicit", version: "0.1.0-test", commit: "deadbeef", wantVer: "0.1.0-test", wantCommit: "deadbeef"},
+		{name: "defaults", version: "", commit: "", wantVer: "dev", wantCommit: "unknown"},
 	}
 
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Run returned error on shutdown: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("daemon did not shut down within timeout")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			port := freePort(t)
+			srv := New(Options{
+				Host:      "127.0.0.1",
+				PortStart: port,
+				PortEnd:   port,
+				Version:   tc.version,
+				Commit:    tc.commit,
+			})
+
+			var logBuf bytes.Buffer
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- srv.Run(ctx, &logBuf)
+			}()
+
+			url := fmt.Sprintf("http://127.0.0.1:%d/health", port)
+			body := waitForHealth(t, url)
+			if body.Service != Service {
+				t.Fatalf("expected service %q, got %q", Service, body.Service)
+			}
+			if body.Port != port {
+				t.Fatalf("expected reported port %d, got %d", port, body.Port)
+			}
+			if body.Commit != tc.commit {
+				t.Fatalf("expected health commit %q, got %q", tc.commit, body.Commit)
+			}
+
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Run returned error on shutdown: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("daemon did not shut down within timeout")
+			}
+
+			wantLine := fmt.Sprintf("%s daemon %s (commit %s) listening on http://127.0.0.1:%d", Service, tc.wantVer, tc.wantCommit, port)
+			if !strings.Contains(logBuf.String(), wantLine) {
+				t.Fatalf("startup log %q does not contain %q", logBuf.String(), wantLine)
+			}
+		})
 	}
 }
 

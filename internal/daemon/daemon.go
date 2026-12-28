@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +33,7 @@ type Options struct {
 	PortStart int
 	PortEnd   int
 	Version   string
+	Commit    string
 	Lifecycle *Lifecycle
 
 	// ArtifactDir is the FALLBACK directory for inline artifact bytes from the
@@ -184,6 +186,7 @@ type health struct {
 	PID       int        `json:"pid"`
 	Service   string     `json:"service"`
 	Version   string     `json:"version"`
+	Commit    string     `json:"commit,omitempty"`
 	Status    string     `json:"status"`
 	Port      int        `json:"port"`
 	Windows   []Window   `json:"windows"`
@@ -224,6 +227,7 @@ func (s *Server) routes(port int) *http.ServeMux {
 			PID:             os.Getpid(),
 			Service:         Service,
 			Version:         s.opts.Version,
+			Commit:          s.opts.Commit,
 			Status:          "ok",
 			Port:            port,
 			Windows:         s.hub.listAnnotated(s.opts.Version),
@@ -287,7 +291,15 @@ func (s *Server) Run(ctx context.Context, log io.Writer) error {
 		errCh <- httpServer.Serve(listener)
 	}()
 
-	fmt.Fprintf(log, "%s daemon listening on http://%s:%d (health: /health, connector: /eda, action: /action)\n", Service, s.opts.Host, port)
+	ver := strings.TrimSpace(s.opts.Version)
+	if ver == "" {
+		ver = "dev"
+	}
+	commit := strings.TrimSpace(s.opts.Commit)
+	if commit == "" {
+		commit = "unknown"
+	}
+	fmt.Fprintf(log, "%s daemon %s (commit %s) listening on http://%s:%d (health: /health, connector: /eda, action: /action)\n", Service, ver, commit, s.opts.Host, port)
 	if s.autosave != nil {
 		s.logf("autosave on (debounce %s)", s.opts.AutosaveDebounce)
 	}

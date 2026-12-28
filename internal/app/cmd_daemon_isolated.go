@@ -34,7 +34,7 @@ func newDaemonServeIsolatedCmd(stdout io.Writer) *cobra.Command {
 			defer os.Remove(pid)
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return daemon.New(daemon.Options{Host: "127.0.0.1", PortStart: port, PortEnd: port, Version: version.Version,
+			return daemon.New(daemon.Options{Host: "127.0.0.1", PortStart: port, PortEnd: port, Version: version.Version, Commit: version.CommitHash(),
 				AuditDir: filepath.Join(state, "audit"), ArtifactDir: filepath.Join(state, "artifacts"), AutosaveDebounce: 0}).Run(ctx, stdout)
 		}}
 	c.Flags().IntVar(&port, "port", 0, "explicit unused test port; an occupied port is refused without stopping its owner")

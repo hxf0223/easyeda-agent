@@ -65,23 +65,24 @@ func startDaemonBackgroundFrom(cfg *appConfig, stderr io.Writer, exe string, ext
 	if err != nil {
 		return 0, err
 	}
-	scan := func() int {
+	scan := func() (int, string, string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if r := scanHealth(ctx, hostPortOptions{host: cfg.host, portStart: portStart, portEnd: portEnd}); r.Found != nil {
-			return r.Found.Port
+			ver, commit := healthBuildIdentity(r.Found.Raw)
+			return r.Found.Port, ver, commit
 		}
-		return 0
+		return 0, "", ""
 	}
-	waitUp := func() int {
+	waitUp := func() (int, string, string) {
 		deadline := time.Now().Add(daemonStartWait)
 		for time.Now().Before(deadline) {
-			if p := scan(); p != 0 {
-				return p
+			if p, ver, commit := scan(); p != 0 {
+				return p, ver, commit
 			}
 			time.Sleep(300 * time.Millisecond)
 		}
-		return 0
+		return 0, "", ""
 	}
 	logPath := daemonLogPath()
 	if logPath == "" {
@@ -98,14 +99,14 @@ func startDaemonBackgroundFrom(cfg *appConfig, stderr io.Writer, exe string, ext
 			_ = os.Remove(lock)
 			return startDaemonBackgroundFrom(cfg, stderr, exe, extraArgs...)
 		}
-		if p := waitUp(); p != 0 {
+		if p, _, _ := waitUp(); p != 0 {
 			return p, nil
 		}
 		return 0, fmt.Errorf("another easyeda process is starting the daemon but it did not come up; see %s", logPath)
 	}
 	f.Close()
 	defer os.Remove(lock)
-	if p := scan(); p != 0 { // started by someone else meanwhile
+	if p, _, _ := scan(); p != 0 { // started by someone else meanwhile
 		return p, nil
 	}
 	if exe == "" {
@@ -130,8 +131,20 @@ func startDaemonBackgroundFrom(cfg *appConfig, stderr io.Writer, exe string, ext
 	}
 	pid := cmd.Process.Pid
 	_ = cmd.Process.Release()
-	if p := waitUp(); p != 0 {
-		fmt.Fprintf(stderr, "↻ easyeda daemon 已在后台启动（pid %d，端口 %d，日志 %s）\n", pid, p, logPath)
+	if p, ver, commit := waitUp(); p != 0 {
+		if ver == "" && exe == "" {
+			ver = version.Version
+		}
+		if ver == "" {
+			ver = "unknown"
+		}
+		if commit == "" && exe == "" {
+			commit = version.CommitHash()
+		}
+		if commit == "" {
+			commit = "unknown"
+		}
+		fmt.Fprintf(stderr, "↻ easyeda daemon 已在后台启动（版本 %s，commit %s，pid %d，端口 %d，日志 %s）\n", ver, commit, pid, p, logPath)
 		return p, nil
 	}
 	return 0, fmt.Errorf("daemon (pid %d) did not answer /health within %s; see %s", pid, daemonStartWait, logPath)
@@ -187,11 +200,17 @@ func daemonVersionAt(cfg *appConfig, port int) (string, bool) {
 }
 
 func healthVersion(raw []byte) string {
+	ver, _ := healthBuildIdentity(raw)
+	return ver
+}
+
+func healthBuildIdentity(raw []byte) (ver, commit string) {
 	var h struct {
 		Version string `json:"version"`
+		Commit  string `json:"commit"`
 	}
 	_ = json.Unmarshal(raw, &h)
-	return h.Version
+	return h.Version, h.Commit
 }
 
 // Lifecycle effects are replaceable in tests so discovery regressions cannot
