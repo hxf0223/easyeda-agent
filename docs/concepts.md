@@ -162,6 +162,19 @@ WebSocket 入站回调只负责立即登记动作，不等待其完成；实际�
 - **电源网络识别与贯通传播**：结合网络角色、通配符网络/引脚规则，以及跨 2 引脚电感/磁珠（精确位号前缀 `L`/`FB`，避免误伤 `LED`/`LS`）和低阻采样/零欧电阻（默认 `< 1 Ω`）的不动点链式传播，输出完整传播路径；
 - **跨页单连接与悬空电源检测**：检出仅有单端点的疑似拼错电源网（`unreferenced-power-net`，如 `MCU_3V3123`）、跨页单脚信号网（`single-pin-net`）、单器件网络（`single-component-net`）和未标 NC 的孤立引脚（`dangling-pin`）。算法思路参考开源扩展 `easyeda/eext-signal-absence-detection` 与 `easyeda/eext-power-net-highlighter`。
 
+## 原理图语义设计审查（`sch review`）与 BOM 核对（`bom check`）（planned）
+
+`pkg/schreview` / `easyeda sch review` 与 `easyeda bom check` 当前为 `planned`，与既有 `easyeda sch net-audit` 并列分工：
+- `sch net-audit` 负责跨页网络连通、短接符并组与 `L/FB`/低阻电阻电源贯通链；
+- `sch review` 负责 55 条电路语义设计规则、分包证据审查、BOM↔网表交叉核对、防错框局部 SVG 裁剪与离线 HTML 评审报告；
+- `bom check` 提供独立 BOM 一致性（缺件/多件/数量/料号）与同料号多值（`R050`）核对入口。
+
+**分包证据审查（packet review）**：按域/器件与 Token 预算切片，AI 结论必须绑定真实 `uid`/`pin`/`net`/`drc`/`bom` 证据，无效证据由合并器拒收并记入 `aiRejected`；器件描述、名称与网络名一律按不可信数据处理（Prompt Injection 隔离）；`--full` 在未完成全部 AI 包时报错退出，杜绝假完整报告。
+
+**防错框局部 SVG 裁剪**：采用 `<schematicName>__<pageName>` 唯一页键，裁剪前校验页内局部 `uid` 的 geometry 位号与网表一致、以及缓存 SVG 根 `viewBox` 一致；任一校验失败或 bbox 退化一律占位，不画错框。
+
+**验证边界**：离线单测与合成 `.enet` 冒烟仅构成 `offline-verified`，不替代真实 Web EDA 采集回读（`live-verified`）或物理硬件验证。
+
 ## PCB 图面与铜几何复核
 
 **PCB 交付复核**将网名密度（labelDensity）、文字碰撞（textCollisions）和铜几何

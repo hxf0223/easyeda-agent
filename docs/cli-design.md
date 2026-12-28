@@ -17,7 +17,7 @@ easyeda <domain> <action> [flags]
 | `easyeda pcb layout eval` | 离线求解案例统一评价：同一输入/预算下输出 solve 状态、独立 `pcbsolve.Check` 结果、不调用生产 `Solve` 的 witness 判定、质量向量和代价；不连接 EDA，不替代现场验收 |
 | `easyeda pcb config` | 当前 PCB 配置：get / clearance / track / via / bind；局部参数修改、单位换算、dry-run 和真实回读 |
 | `easyeda selection` | 只读读取用户在当前原理图/PCB 画布上的选区（`selection.get`）；选区只用于定位，写入命令仍须显式传 id |
-| `easyeda bom` | BOM 导出与补全 |
+| `easyeda bom` | BOM 导出、补全与一致性核对（`check` 为 `planned`） |
 | `easyeda lib` | 器件库搜索、符号/封装/Device 资产创建与选型；`cbb search/get` 只读检索原生复用块身份与变体，`cbb export-source` 导出原生归档 |
 | `easyeda daemon` | 守护进程管理（start / stop / restart / health；restart 与 start 同为前台阻塞） |
 | `easyeda daemon serve-isolated --port <端口> --state-dir <新绝对目录>` | 临时验收服务；不替换既有实例，不写共享 PID/审计，不自动保存或同步 Skill；端口占用直接失败 |
@@ -176,3 +176,20 @@ PCB 保持在 `pcb` 域。CLI → daemon → connector 是唯一运行链路，�
 新增动作必须在 `internal/protocol/actions.go` 的同一条注册中声明 `Access`；目录覆盖测试会拒绝零值、未知类别及与 `mutates` 冲突的读写声明。消费者遇到未知版本、字段或矛盾声明应拒绝；旧 CLI 完全没有权限元数据时，可使用宿主冻结的旧白名单，但不得凭名称通配符开放新动作。权限声明改变后，已展示的确认必须作废并重新确认。
 
 CLI 目录只描述本二进制能力，不证明运行 daemon/连接器同版本、不代表普通人工门禁已批准，也不替代现场动作与保存重载证据。
+
+## 原理图语义审查与 BOM 核对接口（planned）
+
+与现有 `easyeda sch net-audit` 并列分工，当前状态为 `planned`（全部子命令只读；在线采集严格复用或最小扩展 typed actions，禁止 `debug.exec_js` 或桌面 CLI 兜底）：
+
+- **`easyeda sch review`**：原理图语义设计审查子命令族，含 `run` / `collect` / `lint` / `packets` / `ai-done` / `merge` / `capture` / `report`。
+  - 主要参数：`--source live|file`、`--netlist <design.enet>`、`--from <connectivity.json>`、`--bom <bom>`、`--drc <drc.json>`、`--mode quick|standard|strict`、`--no-ai`、`--resume`、`--scope <expr>`、`--focus <expr>`、`--lang zh|en`、`--map-pages`、`--no-screenshots`、`--self-contained`、`--full`、`--max-p0 N`、`--max-p1 N`、`--strict-exit`、`--fail-partial`。
+- **`easyeda bom check`**：独立 BOM 与网表一致性核对入口（缺件/多件/数量不符/料号不符/同料号多值 `R050`）。
+- **退出码契约**（多条件同时成立取高优先级：`10 > 6 > 5 > 4 > 3 > 2 > 1 > 0`）：
+  - `0` 成功
+  - `1` 通用错误
+  - `2` 连接 / 环境错误
+  - `3` 输入缺失或不支持的格式（如 Protel2 `.net`）
+  - `4` 解析失败
+  - `5` 合并失败 / 全部 AI 结论无效
+  - `6` `--fail-partial` 或 `--full` 下覆盖不完整
+  - `10` 超出 P0/P1 CI 阈值（`--max-p0`、`--max-p1`、`--strict-exit`）

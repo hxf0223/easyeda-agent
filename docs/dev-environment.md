@@ -13,32 +13,25 @@ For Codex Desktop's in-app browser and a versioned local test, follow the
 
 ## 任务分支与 worktree
 
-分支规则以 [AGENTS.md 的“分支与提交”](../AGENTS.md#分支与提交)为准；日常任务统一为：
+分支与提交规则以 [AGENTS.md 的“分支与提交”](../AGENTS.md#分支与提交)为准。2026-12-28 起，
+本仓库转为**本地独立开发模式**，不再向 `origin` 推送分支或提交 PR：
 
-`最新 origin/dev → 独立任务分支和 worktree → 验证 → PR 合入 dev → 核对远端 → 清理本任务分支和 worktree`
+`本地最新 dev → 直接在本地 dev（或按需开本地分支/worktree）开发 → 自动验证 → 聚焦本地 commit`
 
-在已有仓库中先检查 `git status --short`、`git worktree list` 和活跃任务，再依次执行以下示例。
-将 `fix/task-id` 和 `../easyeda-agent-wt-task-id` 替换为本任务唯一且尚未使用的名称；
-fetch 失败或远端缺少 `dev` 时停止，不退回本地旧分支或 `main`：
+开始任务前先检查 `git status --short`、`git branch -vv` 和 `git worktree list`，确认保留
+既有 WIP 与其他本地 worktree。小改动或连续多阶段任务可直接在本地 `dev` 做聚焦 commit；
+需要隔离实验或并行工作区时，基于本地最新 `dev` 创建本地 worktree，验证后本地合并回 `dev`：
 
 ```bash
-git fetch origin
-git rev-parse origin/dev
-git worktree add -b fix/task-id ../easyeda-agent-wt-task-id origin/dev
+git rev-parse HEAD
+# 可选：需要隔离工作区时从本地 dev 创建本地 worktree
+git worktree add -b feat/task-id ../easyeda-agent-wt-task-id dev
 cd ../easyeda-agent-wt-task-id
-# 在此开发、运行与改动相关的检查，并只提交本任务文件。
-git push -u origin fix/task-id
-gh pr create --base dev --head fix/task-id --title "修复说明" --body-file pr-description.md
+# 在此开发、运行与改动相关的自动检查，并只提交本任务文件；不 push、不建 PR。
 ```
 
-PR 描述文件是本地交付辅助文件，不纳入无关源码提交；合并和清理前也须处理该文件，
-不能带着未跟踪文件强制移除 worktree。通过审阅和仓库要求的检查后合并 PR，回读合并状态
-与 revision，并 fetch 核对 `origin/dev` 中的结果。主目录的 `dev` 仅在确认无 WIP、无活跃
-会话冲突时用 `git pull --ff-only origin dev` 同步；有分歧则先协调，不 reset 覆盖。
-
-交付记录保留任务 head、PR、合并 revision 和验证结果后，按根规则核对并移除本任务
-worktree、本地及远端任务分支；其他工作树、未整合修改和冻结证据保留。正式发布另走
-[发布集成流程](release-workflow.md#分支集成与发布来源)，任务 PR 不直接合入 `main`。
+清理临时本地 worktree 前须确认无未提交/未跟踪文件且改动已合并到本地 `dev`，再移除本任务
+worktree 和本地临时分支；保留其他工作树、备份分支和冻结证据。
 
 ## The AI-agent automation testing loop (what this whole setup is for)
 
