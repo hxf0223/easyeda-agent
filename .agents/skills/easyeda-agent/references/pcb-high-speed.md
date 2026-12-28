@@ -83,4 +83,21 @@
    ```text
    easyeda pcb hs check --board board.json [--config hs-job.json] --json
    ```
-   汇总 `acute`、`corners`、`tune-audit`，并在提供 `--config` 时联动执行 `fanout-gate` 与 `budget`。输出三态 `verdict: pass | fail | review`；本命令为离线几何/约束门禁，不替代原生 `pcb drc --detailed --json`、Gerber CAM 分层审图或人工目检。
+   汇总 `acute`、`corners`、`tune-audit`，并在提供 `--config` 时联动执行 `fanout-gate`、`budget`、`plane-web` 与 `silk-outlines`。输出三态 `verdict: pass | fail | review`；本命令为离线几何/约束门禁，不替代原生 `pcb drc --detailed --json`、Gerber CAM 分层审图或人工目检。
+
+---
+
+## 7. 钻后孔阵铜颈、封装外框丝印与 2D 阻抗初算（P2-A）
+
+1. **钻后孔阵铜颈筛查（`plane-web`）**：在声明窗口内计算异于目标平面网的普通通孔间剩余铜颈 `pitch - (odA + odB)/2 - 2*radialMm`（`<=0` 为反焊盘合并），支持 `compareMm` 多组径向退铜对照；盒内出现通孔焊盘/槽或非常规过孔时标为 `unresolved`。
+   ```text
+   easyeda pcb hs plane-web --board board.json --config plane-web.json --json
+   ```
+2. **封装原始丝印外框净距与避钻孔（`silk-outlines`）**：直接解析 `.epro2` / `.epru` / `.epcb2` 中封装层 3/4 `LINE`/`ARC`/`POLY`/`FILL` 笔画（忽略位号与文字），底面按 EasyEDA 原生“先 Y 镜像再旋转平移”规则变换；可选叠加 `--board` 与 `--drills` 查普通通孔钻孔壁到外框净距，并可导出 `--svg` 顶底并排冲突视图。
+   ```text
+   easyeda pcb hs silk-outlines --project backup.epro2 [--board board.json --drills drills.json] [--margin-mm 0.10] [--svg out.svg] --json
+   ```
+3. **2D 静电场阻抗与传播延时初算（`impedance`）**：零依赖纯 Go IC(0)-CG 有限差分求解器，支持表层微带、偏移带状线、共面波导（`coplanar`）及对称差分奇/偶模（`mode: "odd" | "even"`），支持单对象或数组 JSON。**边界**：仅针对均匀直线准静态 2D 截面，不含色散、铜粗糙度、玻纤编织、蚀刻侧壁、过孔与焊盘效应；叠层介厚与 $E_r$ 须取自板厂叠层表，不能替代板厂阻抗条/TDR 实测。
+   ```text
+   easyeda pcb hs impedance --from stack.json --json
+   ```

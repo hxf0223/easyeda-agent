@@ -13,11 +13,15 @@ import (
 )
 
 type pcbHSJobConfig struct {
-	Revision string              `json:"revision,omitempty"`
-	Fanout   *pcbhs.FanoutConfig `json:"fanout,omitempty"`
-	Budget   *pcbhs.BudgetConfig `json:"budget,omitempty"`
-	TolDeg   float64             `json:"tolDeg,omitempty"`
-	Nets     []string            `json:"nets,omitempty"`
+	Revision        string                  `json:"revision,omitempty"`
+	Fanout          *pcbhs.FanoutConfig     `json:"fanout,omitempty"`
+	Budget          *pcbhs.BudgetConfig     `json:"budget,omitempty"`
+	PlaneWeb        []pcbhs.PlaneWebWindow  `json:"planeWeb,omitempty"`
+	SilkProject     string                  `json:"silkProject,omitempty"`
+	OutlineMarginMM float64                 `json:"outlineMarginMm,omitempty"`
+	OutlineDrills   *pcbhs.OutlineDrillSpec `json:"outlineDrills,omitempty"`
+	TolDeg          float64                 `json:"tolDeg,omitempty"`
+	Nets            []string                `json:"nets,omitempty"`
 }
 
 type pcbHSRoundSpec struct {
@@ -434,13 +438,197 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 		hs.AddCommand(c)
 	}
 
+	// ── plane-web ─────────────────────────────────────────────────────────
+	{
+		var boardPath, cfgPath string
+		var asJSON bool
+		c := &cobra.Command{
+			Use:   "plane-web",
+			Short: "Screen copper webs between foreign through-via antipads inside declared windows (mm)",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				if boardPath == "" || cfgPath == "" {
+					return fmt.Errorf("--board and --config are required")
+				}
+				board, _, err := loadHSBoardFromFile(boardPath)
+				if err != nil {
+					return err
+				}
+				raw, err := os.ReadFile(cfgPath)
+				if err != nil {
+					return err
+				}
+				var windows []pcbhs.PlaneWebWindow
+				if err := json.Unmarshal(raw, &windows); err != nil {
+					var wrapped struct {
+						PlaneWeb []pcbhs.PlaneWebWindow `json:"planeWeb"`
+					}
+					if err2 := json.Unmarshal(raw, &wrapped); err2 != nil || len(wrapped.PlaneWeb) == 0 {
+						return fmt.Errorf("decode %s: expected []PlaneWebWindow or {\"planeWeb\":[...]}: %w", cfgPath, err)
+					}
+					windows = wrapped.PlaneWeb
+				}
+				rep, err := pcbhs.CheckPlaneWeb(board, windows)
+				if err != nil {
+					return err
+				}
+				if asJSON {
+					if err := writeJSONOut(stdout, rep); err != nil {
+						return err
+					}
+				} else {
+					fmt.Fprintf(stdout, "plane-web: windows=%d below=%d trialBelow=%d blocking=%d unresolved=%d\n",
+						len(rep.Windows), rep.Below, rep.TrialBelow, len(rep.Blocking), len(rep.Unresolved))
+				}
+				if len(rep.Blocking) > 0 {
+					return exitCodeError{code: 2}
+				}
+				if rep.Below > 0 || len(rep.Unresolved) > 0 {
+					return exitCodeError{code: 3}
+				}
+				return nil
+			},
+		}
+		c.Flags().StringVar(&boardPath, "board", "", "path to `pcb dump --include-copper` JSON snapshot")
+		c.Flags().StringVar(&cfgPath, "config", "", "path to PlaneWebWindow array or {\"planeWeb\":[...]} JSON")
+		c.Flags().BoolVar(&asJSON, "json", false, "output structured JSON report")
+		hs.AddCommand(c)
+	}
+
+	// ── silk-outlines ─────────────────────────────────────────────────────
+	{
+		var projectPath, boardPath, pcbUUID, windowCSV, drillsPath, svgOut string
+		var marginMM float64
+		var asJSON bool
+		c := &cobra.Command{
+			Use:   "silk-outlines",
+			Short: "Check component footprint silkscreen outlines and optional via-bore clearance (.epro2/.epcb2)",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				if projectPath == "" {
+					return fmt.Errorf("--project is required")
+				}
+				opts := pcbhs.SilkOutlineOptions{PCB: pcbUUID, MarginMM: marginMM}
+				if windowCSV != "" {
+					var vals [4]float64
+					n, err := fmt.Sscanf(windowCSV, "%f,%f,%f,%f", &vals[0], &vals[1], &vals[2], &vals[3])
+					if err != nil || n != 4 {
+						return fmt.Errorf("--window must be x0,y0,x1,y1 in mm")
+					}
+					opts.WindowMM = &vals
+				}
+				if boardPath != "" {
+					b, _, err := loadHSBoardFromFile(boardPath)
+					if err != nil {
+						return err
+					}
+					opts.Board = b
+				}
+				if drillsPath != "" {
+					spec, err := readJSONFile[pcbhs.OutlineDrillSpec](drillsPath)
+					if err != nil {
+						return err
+					}
+					opts.Drills = &spec
+				}
+				rep, svg, err := pcbhs.AnalyzeSilkOutlinesFile(projectPath, opts)
+				if err != nil {
+					return err
+				}
+				if svgOut != "" && svg != "" {
+					if err := os.WriteFile(svgOut, []byte(svg), 0600); err != nil {
+						return err
+					}
+				}
+				if asJSON {
+					if err := writeJSONOut(stdout, rep); err != nil {
+						return err
+					}
+				} else {
+					fmt.Fprintf(stdout, "silk-outlines: checked=%d/%d pairs=%d contacts=%d issues=%d code=%d\n",
+						rep.Checked, rep.Components, rep.Pairs, rep.Contacts, len(rep.Issues), rep.Code)
+				}
+				if rep.Code != 0 {
+					return exitCodeError{code: rep.Code}
+				}
+				return nil
+			},
+		}
+		c.Flags().StringVar(&projectPath, "project", "", "path to EasyEDA Pro .epro2, .epru, or .epcb2 file")
+		c.Flags().StringVar(&boardPath, "board", "", "optional `pcb dump --include-copper` snapshot (for --drills / PCB UUID)")
+		c.Flags().StringVar(&pcbUUID, "pcb", "", "PCB UUID when archive contains multiple boards")
+		c.Flags().Float64Var(&marginMM, "margin-mm", 0.10, "minimum ink-to-ink clearance between distinct components (mm)")
+		c.Flags().StringVar(&windowCSV, "window", "", "optional origin filter x0,y0,x1,y1 in mm")
+		c.Flags().StringVar(&drillsPath, "drills", "", "optional OutlineDrillSpec JSON (requires --board, no --window)")
+		c.Flags().StringVar(&svgOut, "svg", "", "optional output path for side-by-side T/B SVG visualization")
+		c.Flags().BoolVar(&asJSON, "json", false, "output structured JSON report")
+		hs.AddCommand(c)
+	}
+
+	// ── impedance ─────────────────────────────────────────────────────────
+	{
+		var specPath string
+		var asJSON bool
+		c := &cobra.Command{
+			Use:   "impedance",
+			Short: "Estimate 2D quasi-static impedance (ohms) and delay (ps/mm) via pure Go IC(0)-CG",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				if specPath == "" {
+					return fmt.Errorf("--from is required")
+				}
+				raw, err := os.ReadFile(specPath)
+				if err != nil {
+					return err
+				}
+				var specs []pcbhs.ImpedanceSpec
+				var isArray bool
+				trimmed := strings.TrimSpace(string(raw))
+				if strings.HasPrefix(trimmed, "[") {
+					isArray = true
+					if err := json.Unmarshal(raw, &specs); err != nil {
+						return fmt.Errorf("decode %s: %w", specPath, err)
+					}
+				} else {
+					var single pcbhs.ImpedanceSpec
+					if err := json.Unmarshal(raw, &single); err != nil {
+						return fmt.Errorf("decode %s: %w", specPath, err)
+					}
+					specs = []pcbhs.ImpedanceSpec{single}
+				}
+				results := make([]pcbhs.ImpedanceResult, 0, len(specs))
+				for i, sp := range specs {
+					res, err := pcbhs.EstimateImpedance(sp)
+					if err != nil {
+						return fmt.Errorf("spec[%d]: %w", i, err)
+					}
+					results = append(results, res)
+				}
+				if asJSON {
+					if isArray {
+						return writeJSONOut(stdout, results)
+					}
+					return writeJSONOut(stdout, results[0])
+				}
+				for i, res := range results {
+					fmt.Fprintf(stdout, "impedance[%d] (%s): %.2f ohm (modal %.2f ohm), %.3f ps/mm, epsEff=%.3f, grid=%dx%d, iters=%v\n",
+						i, res.Mode, res.Ohm, res.ModalOhm, res.PsPerMM, res.EpsEff, res.Grid[0], res.Grid[1], res.Iterations)
+				}
+				return nil
+			},
+		}
+		c.Flags().StringVar(&specPath, "from", "", "path to ImpedanceSpec JSON object or array")
+		c.Flags().BoolVar(&asJSON, "json", false, "output structured JSON")
+		hs.AddCommand(c)
+	}
+
 	// ── check (combined gate) ─────────────────────────────────────────────
 	{
 		var boardPath, cfgPath string
 		var asJSON bool
 		c := &cobra.Command{
 			Use:   "check",
-			Short: "Run combined offline high-speed PCB checks (acute, corners, tune-audit, optional fanout/budget)",
+			Short: "Run combined offline high-speed PCB checks (acute, corners, tune-audit, optional fanout/budget/plane-web/silk)",
 			Args:  cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if boardPath == "" {
@@ -484,14 +672,46 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 					}
 					budget = &bg
 				}
+				var planeWeb *pcbhs.PlaneWebReport
+				if len(cfg.PlaneWeb) > 0 {
+					pw, err := pcbhs.CheckPlaneWeb(board, cfg.PlaneWeb)
+					if err != nil {
+						return err
+					}
+					planeWeb = &pw
+				}
+				var silk *pcbhs.SilkOutlineReport
+				if cfg.SilkProject != "" {
+					silkPath := cfg.SilkProject
+					if !filepath.IsAbs(silkPath) && cfgPath != "" {
+						silkPath = filepath.Join(filepath.Dir(cfgPath), silkPath)
+					}
+					margin := cfg.OutlineMarginMM
+					if margin <= 0 {
+						margin = 0.10
+					}
+					sr, _, err := pcbhs.AnalyzeSilkOutlinesFile(silkPath, pcbhs.SilkOutlineOptions{
+						MarginMM: margin,
+						Board:    board,
+						Drills:   cfg.OutlineDrills,
+					})
+					if err != nil {
+						return err
+					}
+					silk = &sr
+				}
 
 				blocking := acute.Blocking > 0 || corners.Blocking > 0 ||
 					(fanout != nil && fanout.Blocked > 0) ||
-					(budget != nil && (len(budget.HardViolations) > 0 || len(budget.HardUnresolved) > 0))
+					(budget != nil && (len(budget.HardViolations) > 0 || len(budget.HardUnresolved) > 0)) ||
+					(planeWeb != nil && len(planeWeb.Blocking) > 0) ||
+					(silk != nil && silk.Code == 2)
 				review := acute.Review > 0 || len(acute.Unsupported) > 0 ||
 					len(corners.Unsupported) > 0 || len(tune) > 0 ||
 					(fanout != nil && fanout.Review > 0) ||
-					(budget != nil && (budget.Outside > 0 || budget.Observed > 0 || len(budget.Unresolved) > 0 || len(budget.UnresolvedBranches) > 0 || len(budget.Ungrouped) > 0))
+					(budget != nil && (budget.Outside > 0 || budget.Observed > 0 || len(budget.Unresolved) > 0 || len(budget.UnresolvedBranches) > 0 || len(budget.Ungrouped) > 0)) ||
+					(planeWeb != nil && (planeWeb.Below > 0 || len(planeWeb.Unresolved) > 0)) ||
+					(silk != nil && silk.Code == 3)
 
 				verdict := "pass"
 				if blocking {
@@ -510,6 +730,12 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 				}
 				if budget != nil {
 					out["budget"] = budget
+				}
+				if planeWeb != nil {
+					out["planeWeb"] = planeWeb
+				}
+				if silk != nil {
+					out["silkOutlines"] = silk
 				}
 				if len(notes) > 0 {
 					out["adapterNotes"] = notes
@@ -532,7 +758,7 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 			},
 		}
 		c.Flags().StringVar(&boardPath, "board", "", "path to `pcb dump --include-copper` JSON snapshot")
-		c.Flags().StringVar(&cfgPath, "config", "", "optional combined job JSON (fanout, budget, tolDeg, nets)")
+		c.Flags().StringVar(&cfgPath, "config", "", "optional combined job JSON (fanout, budget, planeWeb, silkProject, outlineDrills, tolDeg, nets)")
 		c.Flags().BoolVar(&asJSON, "json", false, "output structured JSON report")
 		hs.AddCommand(c)
 	}

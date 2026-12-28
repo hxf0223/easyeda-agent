@@ -1,10 +1,13 @@
 package app
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/zhoushoujianwork/easyeda-agent/pkg/pcbhs"
@@ -216,5 +219,124 @@ func TestPcbHsCLI_AcuteCornersRoundAndCheck(t *testing.T) {
 	}
 	if err := json.Unmarshal(tuneRaw, &tunePB); err != nil || tunePB.Units != "mil" || len(tunePB.Steps) == 0 {
 		t.Fatalf("unexpected tune playbook: units=%q steps=%d err=%v", tunePB.Units, len(tunePB.Steps), err)
+	}
+}
+
+func TestPcbHsCLI_PlaneWebSilkOutlinesAndImpedance(t *testing.T) {
+	dir := t.TempDir()
+	snap := sampleHSSnapshot()
+	snap.Copper.Vias = []any{
+		map[string]any{"primitiveId": "v1", "net": "D0", "x": 100.0, "y": 100.0, "holeDiameter": 8.0, "diameter": 16.0},
+		map[string]any{"primitiveId": "v2", "net": "D1", "x": 124.0, "y": 100.0, "holeDiameter": 8.0, "diameter": 16.0},
+	}
+	boardPath := writeTempJSON(t, dir, "board.json", snap)
+
+	// plane-web: pitch=24mil (0.6096mm), od=16mil (0.4064mm), raw=0.2032mm, radial=0.10 => web=0.0032 < 0.12 => blocking (exit 2)
+	pwCfg := writeTempJSON(t, dir, "pw.json", map[string]any{
+		"planeWeb": []map[string]any{{
+			"name": "w1", "basis": "cli test", "layer": 2, "net": "GND",
+			"boxMm": []float64{0, 0, 10, 10}, "minWebMm": 0.12, "radialMm": 0.10, "hard": true,
+		}},
+	})
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"pcb", "hs", "plane-web", "--board", boardPath, "--config", pwCfg, "--json"}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for thin plane web, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+
+	// silk-outlines: synthetic .epro2 with overlapping footprints + SVG + drills
+	eproPath := filepath.Join(dir, "silk.epro2")
+	var lines []string
+	add := func(typ string, id any, v map[string]any) {
+		h, _ := json.Marshal(map[string]any{"type": typ, "id": id})
+		b, _ := json.Marshal(v)
+		lines = append(lines, string(h)+"||"+string(b)+"|")
+	}
+	add("DOCHEAD", nil, map[string]any{"docType": "FOOTPRINT", "uuid": "FP1"})
+	add("POLY", "p1", map[string]any{"layerId": 3, "width": 4, "path": []any{0, 0, "L", 40, 0}})
+	add("DOCHEAD", nil, map[string]any{"docType": "PCB", "uuid": "hs-test"})
+	add("COMPONENT", "c1", map[string]any{"x": 0, "y": 0, "layerId": 1, "angle": 0})
+	add("ATTR", "a1", map[string]any{"parentId": "c1", "key": "Footprint", "value": "FP1"})
+	add("ATTR", "a2", map[string]any{"parentId": "c1", "key": "Designator", "value": "U1"})
+	add("COMPONENT", "c2", map[string]any{"x": 0, "y": 2, "layerId": 1, "angle": 0})
+	add("ATTR", "a3", map[string]any{"parentId": "c2", "key": "Footprint", "value": "FP1"})
+	add("ATTR", "a4", map[string]any{"parentId": "c2", "key": "Designator", "value": "U2"})
+	f, err := os.Create(eproPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, err := zw.Create("case.epru")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write([]byte(strings.Join(lines, "\n")))
+	_ = zw.Close()
+	_ = f.Close()
+
+	drillsCfg := writeTempJSON(t, dir, "drills.json", pcbhs.OutlineDrillSpec{Basis: "outline-to-drill", GapMM: 0.10, Hard: false})
+	svgPath := filepath.Join(dir, "silk.svg")
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"pcb", "hs", "silk-outlines", "--project", eproPath, "--board", boardPath, "--drills", drillsCfg, "--svg", svgPath, "--json"}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for overlapping silk outlines, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	if st, err := os.Stat(svgPath); err != nil || st.Size() == 0 {
+		t.Fatalf("expected non-empty SVG at %s, err=%v", svgPath, err)
+	}
+
+	// impedance: single object
+	impSingle := writeTempJSON(t, dir, "imp-one.json", pcbhs.ImpedanceSpec{
+		W: 0.16, H: 0.0994, T: 0.035, Er: 4.1, Mask: 0.015, MaskEr: 3.8, Step: 0.004,
+	})
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"pcb", "hs", "impedance", "--from", impSingle, "--json"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0 for impedance single, got %d stderr=%s", code, errBuf.String())
+	}
+	var ir pcbhs.ImpedanceResult
+	if err := json.Unmarshal(out.Bytes(), &ir); err != nil || math.Abs(ir.Ohm-50.4072) > 0.01 {
+		t.Fatalf("unexpected impedance result: %+v err=%v", ir, err)
+	}
+
+	// impedance: array
+	gap := 0.18
+	impArr := writeTempJSON(t, dir, "imp-arr.json", []pcbhs.ImpedanceSpec{
+		{W: 0.16, H: 0.0994, T: 0.035, Er: 4.1, Mask: 0.015, MaskEr: 3.8, Step: 0.004},
+		{W: 0.18, Gap: &gap, H: 0.0994, T: 0.035, Er: 4.1, Mask: 0.015, MaskEr: 3.8, Step: 0.004, Mode: "odd"},
+	})
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"pcb", "hs", "impedance", "--from", impArr, "--json"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0 for impedance array, got %d stderr=%s", code, errBuf.String())
+	}
+	var irs []pcbhs.ImpedanceResult
+	if err := json.Unmarshal(out.Bytes(), &irs); err != nil || len(irs) != 2 || math.Abs(irs[1].Ohm-85.0237) > 0.01 {
+		t.Fatalf("unexpected impedance array: %+v err=%v", irs, err)
+	}
+
+	// check with planeWeb + silkProject integrated
+	jobCfg := writeTempJSON(t, dir, "job.json", map[string]any{
+		"planeWeb": []map[string]any{{
+			"name": "w1", "basis": "cli test", "layer": 2, "net": "GND",
+			"boxMm": []float64{0, 0, 10, 10}, "minWebMm": 0.12, "radialMm": 0.10, "hard": true,
+		}},
+		"silkProject": eproPath,
+	})
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"pcb", "hs", "check", "--board", boardPath, "--config", jobCfg, "--json"}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for integrated check, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	var combined map[string]any
+	if err := json.Unmarshal(out.Bytes(), &combined); err != nil {
+		t.Fatal(err)
+	}
+	if combined["planeWeb"] == nil || combined["silkOutlines"] == nil {
+		t.Fatalf("expected planeWeb and silkOutlines in combined report: %+v", combined)
 	}
 }

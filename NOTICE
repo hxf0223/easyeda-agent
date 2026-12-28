@@ -106,10 +106,15 @@ Changes made vs. upstream (per Apache-2.0 §4b):
   • Removed `eda_session.py` (`49620–49629` `easyeda-bridge` / `/execute` raw
     JS injection) and `cli_snapshot.py` desktop `easyeda-cli` transport; all
     live EDA operations run strictly through `easyeda-agent` typed actions.
+  • Ported P2-A modules with zero new Go dependencies: `plane_web.go`
+    (foreign-via antipad copper-web screening), `silk_outlines.go`
+    (`.epro2`/`.epru`/`.epcb2` footprint ink collision & via-bore check with
+    SVG export), and `impedance.go` (pure Go 2D 5-point IC(0)-CG electrostatic
+    solver matching upstream `microstrip.py` to ~1e-14 relative error on the
+    reference cross-sections).
   • Did not bundle Gerber/Excellon CAM foil registration (`foil.py`,
-    `plane_corridor.py`, `plane_web.py`), `.epro2`/`.epcb2` footprint silk
-    outlines (`silk_outlines.py`), or 2D electrostatic solver (`microstrip.py`)
-    in this phase (tracked as P2).
+    `plane_corridor.py`, `power_path.py`, `gerber_view.py`, `silk_check.py`)
+    in this phase (tracked as P2-B).
   • Distilled high-speed/double-BGA/power-partition/47-scene review rules into
     one self-contained reference `references/pcb-high-speed.md` using typed
     CLI commands and unit conventions.
