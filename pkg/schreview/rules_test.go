@@ -1,6 +1,7 @@
 package schreview
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -373,5 +374,116 @@ func TestRulesExhaustive55Coverage(t *testing.T) {
 	}
 	if !hasR015 {
 		t.Fatal("expected R015 to emit for floating connector power pin")
+	}
+}
+
+func TestR016CategoryAndPartIdentity(t *testing.T) {
+	emptyStr := ""
+	tbdStr := "TBD"
+	comps := []Component{
+		// Part-number components with empty Value + MPN/LCSC -> EXEMPT.
+		{UID: "c_ic_mpn", Designator: "U1", Category: "ic", RawValue: &emptyStr, ManufacturerPart: "ICM-42688-P", AddIntoBom: true, ConvertToPcb: true},
+		{UID: "c_mos_lcsc", Designator: "Q1", Category: "mosfet", RawValue: &emptyStr, SupplierPart: "C238667", AddIntoBom: true, ConvertToPcb: true},
+		{UID: "c_diode_both", Designator: "D1", Category: "diode", RawValue: &emptyStr, ManufacturerPart: "1N4148", SupplierPart: "C970035", AddIntoBom: true, ConvertToPcb: true},
+		// Explicit placeholder on IC with MPN/LCSC -> MUST STILL FIRE.
+		{UID: "c_ic_tbd", Designator: "U2", Category: "ic", RawValue: &tbdStr, ValuePlaceholder: true, ManufacturerPart: "STM32F411", SupplierPart: "C94355", AddIntoBom: true, ConvertToPcb: true},
+		// IC with no Value AND no MPN/LCSC -> MUST STILL FIRE.
+		{UID: "c_ic_bare", Designator: "U3", Category: "ic", RawValue: &emptyStr, AddIntoBom: true, ConvertToPcb: true},
+		// Parametric passives with empty Value even when MPN/LCSC present -> MUST STILL FIRE.
+		{UID: "c_res_empty", Designator: "R1", Category: "resistor", RawValue: &emptyStr, ManufacturerPart: "RC0402FR-0710KL", SupplierPart: "C12345", AddIntoBom: true, ConvertToPcb: true},
+		{UID: "c_cap_empty", Designator: "C1", Category: "capacitor", RawValue: &emptyStr, SupplierPart: "C54321", AddIntoBom: true, ConvertToPcb: true},
+	}
+	m := buildTestModel(comps, nil, nil, false)
+	res := LintModel(m, LintOptions{Mode: "standard"})
+	flagged := map[string]bool{}
+	for _, fd := range res.Findings {
+		if fd.RuleID == "R016" {
+			for _, d := range fd.Location.Designators {
+				flagged[d] = true
+			}
+		}
+	}
+	for _, exempt := range []string{"U1", "Q1", "D1"} {
+		if flagged[exempt] {
+			t.Errorf("expected %s (part-number component with MPN/LCSC and empty Value) to be exempt from R016", exempt)
+		}
+	}
+	for _, want := range []string{"U2", "U3", "R1", "C1"} {
+		if !flagged[want] {
+			t.Errorf("expected %s to trigger R016, flagged=%v", want, flagged)
+		}
+	}
+}
+
+func TestR020ConservativeMultiChannelAndEnumExemption(t *testing.T) {
+	nets := []Net{
+		// Multi-channel numeric family (>=2 pins each and/or >=3 nets) -> EXEMPT.
+		{Name: "SPI1_SCK", PinCount: 2, Pins: []NetPinRef{{UID: "u1", Designator: "U1", Pin: "1"}, {UID: "u2", Designator: "U2", Pin: "1"}}},
+		{Name: "SPI2_SCK", PinCount: 2, Pins: []NetPinRef{{UID: "u1", Designator: "U1", Pin: "2"}, {UID: "u3", Designator: "U3", Pin: "1"}}},
+		{Name: "CH1_H01", PinCount: 1, Pins: []NetPinRef{{UID: "u1", Designator: "U1", Pin: "3"}}},
+		{Name: "CH2_H01", PinCount: 1, Pins: []NetPinRef{{UID: "u1", Designator: "U1", Pin: "4"}}},
+		{Name: "CH3_H01", PinCount: 1, Pins: []NetPinRef{{UID: "u1", Designator: "U1", Pin: "5"}}},
+		// Standard separated enum groups -> EXEMPT.
+		{Name: "PH1_A", PinCount: 2},
+		{Name: "PH1_C", PinCount: 2},
+		{Name: "MOT_U", PinCount: 2},
+		{Name: "MOT_V", PinCount: 2},
+		{Name: "LED_R", PinCount: 2},
+		{Name: "LED_G", PinCount: 2},
+		{Name: "ACC_X", PinCount: 2},
+		{Name: "ACC_Y", PinCount: 2},
+		// 2-net numeric pair where ONE net has only 1 pin (probable typo!) -> MUST FIRE.
+		{Name: "UART1_TX", PinCount: 2},
+		{Name: "UART2_TX", PinCount: 1},
+		// Unseparated letter typo (not an enum suffix) -> MUST FIRE.
+		{Name: "SENSOR_DATA", PinCount: 2},
+		{Name: "SENSOR_DATC", PinCount: 2},
+	}
+	m := &Model{
+		SchemaVersion: "1.0",
+		Capabilities: InputCapabilities{
+			HasRawValue:     true,
+			HasBomFlags:     true,
+			HasPartMetadata: true,
+			HasDiffPairs:    true,
+			HasNoConnect:    true,
+		},
+		Nets: nets,
+	}
+	res := LintModel(m, LintOptions{Mode: "standard"})
+	var pairs []string
+	for _, fd := range res.Findings {
+		if fd.RuleID == "R020" {
+			pairs = append(pairs, strings.Join(fd.Location.Nets, "/"))
+		}
+	}
+	hasPair := func(a, b string) bool {
+		for _, p := range pairs {
+			if p == a+"/"+b || p == b+"/"+a {
+				return true
+			}
+		}
+		return false
+	}
+	for _, ex := range [][2]string{
+		{"SPI1_SCK", "SPI2_SCK"},
+		{"CH1_H01", "CH2_H01"},
+		{"CH1_H01", "CH3_H01"},
+		{"PH1_A", "PH1_C"},
+		{"MOT_U", "MOT_V"},
+		{"LED_R", "LED_G"},
+		{"ACC_X", "ACC_Y"},
+	} {
+		if hasPair(ex[0], ex[1]) {
+			t.Errorf("expected pair %s/%s to be exempt from R020, got pairs=%v", ex[0], ex[1], pairs)
+		}
+	}
+	for _, want := range [][2]string{
+		{"UART1_TX", "UART2_TX"},
+		{"SENSOR_DATA", "SENSOR_DATC"},
+	} {
+		if !hasPair(want[0], want[1]) {
+			t.Errorf("expected pair %s/%s to trigger R020, got pairs=%v", want[0], want[1], pairs)
+		}
 	}
 }

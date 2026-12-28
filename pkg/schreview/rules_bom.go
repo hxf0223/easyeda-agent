@@ -6,6 +6,25 @@ import (
 	"strings"
 )
 
+func isParametricPassiveCategory(cat string) bool {
+	switch cat {
+	case "resistor", "capacitor", "inductor", "crystal":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasPartIdentity(comp Component) bool {
+	if mp := strings.TrimSpace(comp.ManufacturerPart); mp != "" && !IsPlaceholderValue(mp) {
+		return true
+	}
+	if sp := strings.TrimSpace(comp.SupplierPart); sp != "" && !IsPlaceholderValue(sp) {
+		return true
+	}
+	return false
+}
+
 func evalBomRules(ctx *lintCtx, caps InputCapabilities, skip func(ruleID, reason string)) {
 	// R016: missing/placeholder raw Value.
 	if !caps.HasRawValue {
@@ -19,7 +38,14 @@ func evalBomRules(ctx *lintCtx, caps InputCapabilities, skip func(ruleID, reason
 				continue
 			}
 			rawTrim := strings.TrimSpace(comp.RawValueString())
-			if !comp.ValuePlaceholder && rawTrim != "" {
+			if rawTrim != "" && !comp.ValuePlaceholder {
+				continue
+			}
+			// Part-number components (IC/MOSFET/diode/TVS/regulator/LED/etc.) in standard
+			// libraries commonly leave Value empty and identify themselves via MPN or LCSC
+			// supplier part. Keep explicit placeholders (e.g. "TBD"/"?") and parametric
+			// passives strictly checked.
+			if rawTrim == "" && !isParametricPassiveCategory(comp.Category) && hasPartIdentity(comp) {
 				continue
 			}
 			val := "—"

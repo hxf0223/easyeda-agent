@@ -61,7 +61,11 @@ func TestCollectSchReviewLive_SixPageMapAndRestore(t *testing.T) {
 			return &actionResult{OK: true, Result: map[string]any{
 				"raw": []any{map[string]any{
 					"type": "warn", "rule": "SHOWDANDLING",
-					"primitives": []any{map[string]any{"primitiveId": "d1", "sheet": "MCU", "name": "$1N1"}},
+					"primitives": []any{
+						map[string]any{"primitiveId": "d1", "sheet": "MCU", "name": "$1N1"},
+						// EasyEDA Pro 4.1.x returns PageUUID as sheet.
+						map[string]any{"primitiveId": "d2", "sheet": "pg-pwr", "name": "+8V"},
+					},
 				}},
 			}}, nil
 		case "schematic.page.open":
@@ -136,6 +140,15 @@ func TestCollectSchReviewLive_SixPageMapAndRestore(t *testing.T) {
 	}
 	if geo.Pages["AIO_Sch_1__MCU"].SVGViewBox != "-10 -800 1190 840" {
 		t.Fatalf("unexpected svgViewBox: %q", geo.Pages["AIO_Sch_1__MCU"].SVGViewBox)
+	}
+	if len(geo.Pages) != 7 {
+		t.Fatalf("expected exactly 7 named pages (no duplicate __current__), got %d", len(geo.Pages))
+	}
+	if _, ok := geo.Pages["__current__"]; ok {
+		t.Fatal("multi-page geometry must not emit duplicate __current__ alias")
+	}
+	if _, ok := geo.Pages["AIO_Sch_1__POWER"].DrcPrimitives["d2"]; !ok {
+		t.Fatalf("expected DRC primitive d2 mapped via PageUUID pg-pwr, got %+v", geo.Pages["AIO_Sch_1__POWER"].DrcPrimitives)
 	}
 }
 

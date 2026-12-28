@@ -14,6 +14,8 @@ var (
 	earthGroundRe    = regexp.MustCompile(`(?i)^(EARTH|CHASSIS|FG)([_-]|$)`)
 	portStyleNameRe  = regexp.MustCompile(`^[A-Za-z]{1,4}\d+$`)
 	pairSuffixRe     = regexp.MustCompile(`(?i)^(.*?)(DP|DM|DN|SCL|SDA|POS|NEG|TX|RX|P|N|H|L|A|B|\+|-)$`)
+	enumSuffixRe     = regexp.MustCompile(`(?i)^(.*?[_-])(A|B|C|U|V|W|R|G|X|Y|Z)$`)
+	digitSkeletonRe  = regexp.MustCompile(`\d+`)
 	trailingDigitsRe = regexp.MustCompile(`\d+$`)
 	autoShortNameRe  = regexp.MustCompile(`(?i)^[A-Z]{1,3}\d{3,}$`)
 )
@@ -324,11 +326,21 @@ func evalConnectivityRules(ctx *lintCtx) {
 		s = strings.ReplaceAll(s, "_", "")
 		return strings.ReplaceAll(s, "-", "")
 	}
+	skeletonCounts := map[string]int{}
+	for _, n := range candidates {
+		skeletonCounts[digitSkeleton(n.Name)]++
+	}
 	for i := 0; i < len(candidates); i++ {
 		for j := i + 1; j < len(candidates); j++ {
 			a, b := candidates[i].Name, candidates[j].Name
 			if a == b || isIntentionalNetPair(a, b) {
 				continue
+			}
+			ska, skb := digitSkeleton(a), digitSkeleton(b)
+			if ska == skb && strings.Contains(ska, "#") {
+				if (candidates[i].PinCount >= 2 && candidates[j].PinCount >= 2) || skeletonCounts[ska] >= 3 {
+					continue
+				}
 			}
 			na, nb := normName(a), normName(b)
 			if absInt(len([]rune(na))-len([]rune(nb))) > threshold {
@@ -421,21 +433,52 @@ var intentionalPairSuffixes = [][2]string{
 	{"H", "L"}, {"A", "B"}, {"TX", "RX"}, {"SCL", "SDA"}, {"POS", "NEG"},
 }
 
+var intentionalEnumGroups = [][]string{
+	{"A", "B", "C"},
+	{"U", "V", "W"},
+	{"R", "G", "B"},
+	{"X", "Y", "Z"},
+}
+
+func digitSkeleton(name string) string {
+	s := strings.ToUpper(name)
+	s = strings.ReplaceAll(s, "_", "")
+	s = strings.ReplaceAll(s, "-", "")
+	return digitSkeletonRe.ReplaceAllString(s, "#")
+}
+
 func isIntentionalNetPair(a, b string) bool {
 	sa := trailingDigitsRe.ReplaceAllString(a, "")
 	sb := trailingDigitsRe.ReplaceAllString(b, "")
-	ma := pairSuffixRe.FindStringSubmatch(sa)
-	mb := pairSuffixRe.FindStringSubmatch(sb)
-	if len(ma) != 3 || len(mb) != 3 {
-		return false
+	if ma := pairSuffixRe.FindStringSubmatch(sa); len(ma) == 3 {
+		if mb := pairSuffixRe.FindStringSubmatch(sb); len(mb) == 3 && strings.EqualFold(ma[1], mb[1]) {
+			xa, xb := strings.ToUpper(ma[2]), strings.ToUpper(mb[2])
+			for _, p := range intentionalPairSuffixes {
+				if (xa == p[0] && xb == p[1]) || (xa == p[1] && xb == p[0]) {
+					return true
+				}
+			}
+		}
 	}
-	if !strings.EqualFold(ma[1], mb[1]) {
-		return false
-	}
-	xa, xb := strings.ToUpper(ma[2]), strings.ToUpper(mb[2])
-	for _, p := range intentionalPairSuffixes {
-		if (xa == p[0] && xb == p[1]) || (xa == p[1] && xb == p[0]) {
-			return true
+	if ma := enumSuffixRe.FindStringSubmatch(sa); len(ma) == 3 {
+		if mb := enumSuffixRe.FindStringSubmatch(sb); len(mb) == 3 && strings.EqualFold(ma[1], mb[1]) {
+			xa, xb := strings.ToUpper(ma[2]), strings.ToUpper(mb[2])
+			if xa != xb {
+				for _, grp := range intentionalEnumGroups {
+					hasA, hasB := false, false
+					for _, tok := range grp {
+						if xa == tok {
+							hasA = true
+						}
+						if xb == tok {
+							hasB = true
+						}
+					}
+					if hasA && hasB {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false

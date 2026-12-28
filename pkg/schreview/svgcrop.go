@@ -273,6 +273,117 @@ func collectCropBoxes(f Finding, page PageGeometry, model *Model, compByUID map[
 	return uids, boxes
 }
 
+func netCropCategoryPriority(cat string) int {
+	switch cat {
+	case "regulator":
+		return 0
+	case "connector":
+		return 1
+	case "inductor":
+		return 2
+	case "fuse":
+		return 3
+	case "ic":
+		return 4
+	default:
+		return 5
+	}
+}
+
+// chooseHighFanoutNetCrop picks a representative page and up to 6 key source/IC
+// components for net-only findings (such as R007/R040) whose high-fanout power
+// or ground net exceeded the normal 12-pin candidate limit.
+func chooseHighFanoutNetCrop(f Finding, model *Model, compByUID map[string]Component) (key string, page *PageGeometry, uids []string) {
+	if model.Geometry == nil || len(model.Geometry.Pages) == 0 || len(f.Location.Nets) == 0 {
+		return "", nil, nil
+	}
+	netByName := map[string]Net{}
+	for _, n := range model.Nets {
+		netByName[n.Name] = n
+	}
+	targetUIDs := map[string]bool{}
+	for _, netName := range f.Location.Nets {
+		n, ok := netByName[netName]
+		if !ok {
+			continue
+		}
+		for _, p := range n.Pins {
+			if p.UID != "" {
+				targetUIDs[p.UID] = true
+			}
+		}
+	}
+	if len(targetUIDs) == 0 {
+		return "", nil, nil
+	}
+
+	keys := make([]string, 0, len(model.Geometry.Pages))
+	for k := range model.Geometry.Pages {
+		if k == "__current__" && len(model.Geometry.Pages) > 1 {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	bestScore := -1
+	bestCount := -1
+	var bestKey string
+	var bestPage PageGeometry
+	var bestUIDs []string
+	for _, k := range keys {
+		pg := model.Geometry.Pages[k]
+		if pg.SVGPath == "" {
+			continue
+		}
+		var valid []string
+		score := 0
+		for u := range targetUIDs {
+			gc, ok := pg.Components[u]
+			if !ok || !isFiniteBox(gc.BBox) {
+				continue
+			}
+			comp, hasComp := compByUID[u]
+			if hasComp && comp.Designator != "" && gc.Designator != "" && comp.Designator != gc.Designator {
+				continue
+			}
+			valid = append(valid, u)
+			if netCropCategoryPriority(comp.Category) < 5 {
+				score += 100
+			}
+			score++
+		}
+		if len(valid) == 0 {
+			continue
+		}
+		if score > bestScore || (score == bestScore && len(valid) > bestCount) {
+			bestScore = score
+			bestCount = len(valid)
+			bestKey = k
+			bestPage = pg
+			bestUIDs = valid
+		}
+	}
+	if bestScore < 0 || len(bestUIDs) == 0 {
+		return "", nil, nil
+	}
+	sort.Slice(bestUIDs, func(i, j int) bool {
+		ci, cj := compByUID[bestUIDs[i]], compByUID[bestUIDs[j]]
+		pi, pj := netCropCategoryPriority(ci.Category), netCropCategoryPriority(cj.Category)
+		if pi != pj {
+			return pi < pj
+		}
+		if ci.Designator != cj.Designator {
+			return ci.Designator < cj.Designator
+		}
+		return bestUIDs[i] < bestUIDs[j]
+	})
+	if len(bestUIDs) > 6 {
+		bestUIDs = bestUIDs[:6]
+	}
+	return bestKey, &bestPage, bestUIDs
+}
+
 func cropSVGContent(svgText string, region BBox, boxes []BBox, uids []string) (string, string) {
 	width := region.MaxX - region.MinX
 	if width < 1 {
@@ -349,6 +460,13 @@ func CaptureScreenshots(model *Model, findings []Finding, opts CaptureOptions) (
 			continue
 		}
 		key, page, mismatch := chooseCropPage(*f, model, compByUID)
+		var fallbackUIDs []string
+		netOnly := len(f.Location.UIDs) == 0 && len(f.Location.Designators) == 0 && len(f.Location.Nets) > 0
+		if page == nil && netOnly {
+			if fk, fp, fu := chooseHighFanoutNetCrop(*f, model, compByUID); fp != nil {
+				key, page, fallbackUIDs, mismatch = fk, fp, fu, false
+			}
+		}
 		if page == nil {
 			reason := "截图不可用（无几何数据）"
 			failReason := "no geometry"
@@ -360,6 +478,29 @@ func CaptureScreenshots(model *Model, findings []Finding, opts CaptureOptions) (
 			summary.Failed++
 			summary.Items = append(summary.Items, CaptureItem{ID: f.ID, Reason: failReason})
 			continue
+		}
+		var uids []string
+		var boxes []BBox
+		if len(fallbackUIDs) > 0 {
+			for _, u := range fallbackUIDs {
+				if gc, ok := page.Components[u]; ok && isFiniteBox(gc.BBox) {
+					uids = append(uids, u)
+					boxes = append(boxes, *gc.BBox)
+				}
+			}
+		} else {
+			uids, boxes = collectCropBoxes(*f, *page, model, compByUID)
+			if len(boxes) == 0 && netOnly {
+				if fk, fp, fu := chooseHighFanoutNetCrop(*f, model, compByUID); fp != nil {
+					key, page = fk, fp
+					for _, u := range fu {
+						if gc, ok := page.Components[u]; ok && isFiniteBox(gc.BBox) {
+							uids = append(uids, u)
+							boxes = append(boxes, *gc.BBox)
+						}
+					}
+				}
+			}
 		}
 		if page.SVGPath == "" {
 			f.Screenshot = &ScreenshotRef{Status: "failed", Reason: "截图不可用（页面 SVG 缺失）"}
@@ -384,7 +525,6 @@ func CaptureScreenshots(model *Model, findings []Finding, opts CaptureOptions) (
 				continue
 			}
 		}
-		uids, boxes := collectCropBoxes(*f, *page, model, compByUID)
 		if len(boxes) == 0 {
 			f.Screenshot = &ScreenshotRef{Status: "failed", Reason: "截图不可用（BBox 缺失或非法）"}
 			summary.Failed++

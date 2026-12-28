@@ -79,3 +79,71 @@ func TestCaptureScreenshots_SafetyInvariants(t *testing.T) {
 		t.Fatalf("F-004 expected failed placeholder for NaN bbox, got %+v", out[3].Screenshot)
 	}
 }
+
+func TestCaptureScreenshots_HighFanoutPowerNetFallback(t *testing.T) {
+	dir := t.TempDir()
+	svg := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -500 500 500" width="500" height="500"></svg>`
+	_ = os.WriteFile(filepath.Join(dir, "page-S__LOAD.svg"), []byte(svg), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "page-S__POWER.svg"), []byte(svg), 0o644)
+
+	var netPins []NetPinRef
+	var comps []Component
+	loadComps := map[string]ComponentGeometry{}
+	pwrComps := map[string]ComponentGeometry{}
+	for i := 1; i <= 15; i++ {
+		uid := "r_" + string(rune('a'+i-1))
+		des := "R" + string(rune('0'+i%10))
+		cat := "resistor"
+		if i == 15 {
+			uid, des, cat = "u_reg", "U_REG", "regulator"
+		}
+		comps = append(comps, Component{UID: uid, Designator: des, Category: cat})
+		netPins = append(netPins, NetPinRef{UID: uid, Designator: des, Pin: "1"})
+		if i <= 13 {
+			loadComps[uid] = ComponentGeometry{UID: uid, Designator: des, BBox: &BBox{MinX: 10, MinY: 10, MaxX: 30, MaxY: 30}}
+		} else {
+			pwrComps[uid] = ComponentGeometry{UID: uid, Designator: des, BBox: &BBox{MinX: 20, MinY: 20, MaxX: 60, MaxY: 60}}
+		}
+	}
+
+	model := &Model{
+		Components: comps,
+		Nets: []Net{
+			{Name: "+8V", IsPower: true, PinCount: len(netPins), Pins: netPins},
+		},
+		Geometry: &Geometry{
+			Pages: map[string]PageGeometry{
+				"S__LOAD": {
+					PageName: "LOAD", SchematicName: "S", PageFileKey: "S__LOAD",
+					SVGPath: "page-S__LOAD.svg", SVGViewBox: "0 -500 500 500",
+					Components: loadComps,
+				},
+				"S__POWER": {
+					PageName: "POWER", SchematicName: "S", PageFileKey: "S__POWER",
+					SVGPath: "page-S__POWER.svg", SVGViewBox: "0 -500 500 500",
+					Components: pwrComps,
+				},
+				"__current__": {
+					PageName: "LOAD", SchematicName: "S", PageFileKey: "S__LOAD",
+					SVGPath: "page-S__LOAD.svg", SVGViewBox: "0 -500 500 500",
+					Components: loadComps,
+				},
+			},
+		},
+	}
+
+	findings := []Finding{
+		{ID: "F-007", Severity: "P2", RuleID: "R007", Location: Location{Nets: []string{"+8V"}}},
+	}
+	out, sum := CaptureScreenshots(model, findings, CaptureOptions{OutDir: dir, MaxScreenshots: 10})
+	if sum.Generated != 1 || sum.Failed != 0 {
+		t.Fatalf("expected high-fanout power net crop to succeed, got %+v", sum)
+	}
+	if out[0].Screenshot.Status != "ok" || out[0].Screenshot.Page != "S / POWER" {
+		t.Fatalf("expected representative source page S / POWER, got %+v", out[0].Screenshot)
+	}
+	cropBytes, _ := os.ReadFile(filepath.Join(dir, out[0].Screenshot.Path))
+	if !strings.Contains(string(cropBytes), `data-uid="u_reg"`) {
+		t.Fatalf("expected regulator u_reg red box in cropped SVG, got:\n%s", string(cropBytes))
+	}
+}

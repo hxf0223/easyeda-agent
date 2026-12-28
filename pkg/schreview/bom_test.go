@@ -107,6 +107,33 @@ func TestBomCompareColumnShiftWarningAndIssues(t *testing.T) {
 			t.Fatalf("missing issue kind %s in %+v", want, res.Issues)
 		}
 	}
+
+	// Verify extra-in-bom distinguishes Add into BOM=false vs absent from .enet.
+	dir2 := t.TempDir()
+	path2 := filepath.Join(dir2, "bom2.csv")
+	_ = os.WriteFile(path2, []byte("Designator,Quantity\nDNP1,1\nTP1,1\n"), 0o644)
+	bom2 := ReadBomFile(path2)
+	model2 := &Model{
+		Components: []Component{
+			{UID: "u_dnp", Designator: "DNP1", AddIntoBom: false},
+		},
+	}
+	res2 := CompareBOM(model2, bom2)
+	var sawNoBom, sawAbsent bool
+	for _, is := range res2.Issues {
+		if is.Kind != "extra-in-bom" {
+			continue
+		}
+		if containsAll(is.Detail, "DNP1", "Add into BOM=false") {
+			sawNoBom = true
+		}
+		if containsAll(is.Detail, "TP1", "未出现在网表") {
+			sawAbsent = true
+		}
+	}
+	if !sawNoBom || !sawAbsent {
+		t.Fatalf("expected distinct extra-in-bom messages, got %+v", res2.Issues)
+	}
 }
 
 func containsAll(s string, subs ...string) bool {

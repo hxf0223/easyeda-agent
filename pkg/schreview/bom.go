@@ -330,7 +330,13 @@ func CompareBOM(model *Model, bom BomData) BomCompareResult {
 	issues := []BomIssue{}
 
 	expected := map[string]Component{}
+	allByDes := map[string]Component{}
 	for _, c := range model.Components {
+		if c.Designator != "" {
+			if _, ok := allByDes[c.Designator]; !ok {
+				allByDes[c.Designator] = c
+			}
+		}
 		if c.AddIntoBom && c.Designator != "" {
 			expected[c.Designator] = c
 		}
@@ -381,11 +387,15 @@ func CompareBOM(model *Model, bom BomData) BomCompareResult {
 		for _, d := range row.Designators {
 			if _, ok := expected[d]; !ok && !seenExtra[d] {
 				seenExtra[d] = true
+				detail := fmt.Sprintf("BOM 位号 %s 未出现在网表（未导出到 .enet，如单脚测试点/机械件或原理图已删）", d)
+				if _, inNetlist := allByDes[d]; inNetlist {
+					detail = fmt.Sprintf("BOM 位号 %s 在网表中存在但 Add into BOM=false", d)
+				}
 				issues = append(issues, BomIssue{
 					Kind:        "extra-in-bom",
 					Designators: []string{d},
 					Line:        row.Line,
-					Detail:      fmt.Sprintf("BOM 位号 %s 不在网表 addIntoBom 集合中", d),
+					Detail:      detail,
 				})
 			}
 		}

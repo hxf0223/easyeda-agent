@@ -282,6 +282,16 @@ func collectSchReviewLive(req reviewActionRequester, opts schReviewCollectOption
 
 	collectOnePage := func(pe pageEntry, isCurrent bool) {
 		key := schreview.PageFileKey(pe.schematicName, pe.name, pe.uuid, usedPageKeys)
+		drcPrims := drcPrimsBySheet[pe.uuid]
+		if len(drcPrims) == 0 {
+			drcPrims = drcPrimsBySheet[pe.name]
+		}
+		if len(drcPrims) == 0 {
+			label := schreview.PageLabel(pe.schematicName, pe.name)
+			if label != "" && len(drcPrimsBySheet[label]) > 0 {
+				drcPrims = drcPrimsBySheet[label]
+			}
+		}
 		pg := schreview.PageGeometry{
 			PageUUID:        pe.uuid,
 			PageName:        pe.name,
@@ -290,13 +300,7 @@ func collectSchReviewLive(req reviewActionRequester, opts schReviewCollectOption
 			SchematicName:   pe.schematicName,
 			Components:      map[string]schreview.ComponentGeometry{},
 			DesignatorIndex: map[string][]string{},
-			DrcPrimitives:   drcPrimsBySheet[pe.name],
-		}
-		if len(pg.DrcPrimitives) == 0 {
-			label := schreview.PageLabel(pe.schematicName, pe.name)
-			if label != "" && len(drcPrimsBySheet[label]) > 0 {
-				pg.DrcPrimitives = drcPrimsBySheet[label]
-			}
+			DrcPrimitives:   drcPrims,
 		}
 
 		compRes, err := req("schematic.components.list", opts.Window, map[string]any{
@@ -382,7 +386,7 @@ func collectSchReviewLive(req reviewActionRequester, opts schReviewCollectOption
 		}
 
 		geo.Pages[key] = pg
-		if isCurrent {
+		if isCurrent && (!opts.MapPages || len(pages) <= 1) && key != "__current__" {
 			geo.Pages["__current__"] = pg
 		}
 		ret.PagesCollected++
