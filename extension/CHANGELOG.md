@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [1.29.0-dev.2] - 2026-12-29
+
+- 本地开发版快照（`offline-verified`，待现场复测，非正式对外发布）。
+- 修复 D-13：`pcb hs round`（`mode: "tune"`）保留 `job.net`、`layer` 与 `widthMm` 并透传至 `roundedLegsToPlaybook`。
+- 修复 D-14：`pcb.track.lock` 在 `toAsync().reset()` 之前捕获原始度制 `arcAngle` 扫角，避免 4.1.97~4.1.148 宿主 `reset()` 返回极角弧度而写坏圆弧。
+- 修复 D-09：`pcb.import_changes` 适配 4.1.148 无弹窗直导路径，经未超时、双读稳定与唯一 ID 核验后返回 `directApplied: true, verified: true` 并由 CLI 透传确认。
+- 修复 D-06：`pkg/schreview` 排除 `PWR_LED*` / `PWR_KEY*` / `PWR_BTN*` / `PWR_IND*` 及带限定后缀的 LED/排除词中间节点，消除 `R013`/`R025` 误报。
+- 修复 D-17：`pcb layout render --actual` 放行含 `copperLayerCount`/`layers` 的新版 `pcb dump` `stackup`，继续拒绝 `pcbmodel.Board` 及 `schemaVersion` 模型信封。
+
 ## [1.29.0-dev.1] - 2026-12-29
 
 - 本地开发版快照（`offline-verified`，非正式对外发布）。
