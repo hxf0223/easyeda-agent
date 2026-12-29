@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [1.29.0-dev.3] - 2026-12-29
+
+- 本地开发版快照（`offline-verified`，待现场复测，非正式对外发布）。
+- Batch P1（`5c72c889`）：
+  - 修复 D-11：支持解码平坦 `CIRCLE`、不相交多圆及双半圆 `ARC` 填充的多轮廓安装孔并输出结构化诊断。
+  - 修复 D-18：`pcb route solve` 透传 `snap.Partial` 与 `pcbRouteGeometryIssues` 逐项明细。
+  - 修复 D-19：`pcb route batch` 支持纯内层参考平面 4 层板（自动识别及 `--signal-layers 1,2`）。
+  - 修复 D-15：`pcb tidy --apply` 对未布线板透明跳过走线无关孔限制并透传回滚原因与差值。
+- Batch P2（`a84e638b`）：
+  - 修复 D-21：`pcb route batch` 新增 `--via-dia`、`--write-partial`、`--escape-guard` 及 `blocked pairs` 提前切入 `level 1`。
+  - 修复 D-22：`pcb plan-apply` 兼容过孔尺寸 JSON、新增 `--via-diameter`/`--via-hole` 并回退读取板级活跃规则。
+  - 修复 D-02：`easyeda lib datasheet` 支持新版立创预览页相对路径 PDF 直链解析。
+- Windows 稳定性修复（`dcaadd6a`）：
+  - 修复粗粒度时钟下 checkpoint ID 冲突导致自环，以及临时目录向上穿透读取宿主机 `~/.agents/skills`。
+- Batch P3（`9510d06b`）：
+  - 修复 D-07 / D-08：`sch review lint` 收敛 `R020` 对称功能网与 `R023` 上游已保护稳压输出轨误报。
+  - 修复 D-05：新增统一 `stripUTF8BOM`/`readUTF8File`/`readJSONFile`，覆盖 60 个文件的 109 处 JSON/文本输入及板快照读取。
+  - 修复 D-03：`sch list` 为图框记录标注 `isSheetFrame:true` 与计数汇总，新增 `--component-type`、`--parts-only`、`--exclude-sheet`。
+  - 修复 D-23：新增 `pcb arc-delete`，`pcb track-delete` 支持 `--kind track|arc|any`。
+  - 修复 D-24：`health`/`daemon health` 及只读 `pcb` JSON 子命令统一兼容 `--json`。
+  - 修复 D-25：`pcb.track.lock` 仅改元数据免标 stale（几何失真仍告警），`warnStaleRisk` 按变更前缀去重。
+  - 修复 D-26：`pcb hs corners` 将整板内层/平面矩形铺铜 90° 外角标为 `advisory`（非阻断）；`route.ToPlan` 新增离格焊盘出口 0°/45°/90° 规整化。
+
 ## [1.29.0-dev.2] - 2026-12-29
 
 - 本地开发版快照（`offline-verified`，待现场复测，非正式对外发布）。
