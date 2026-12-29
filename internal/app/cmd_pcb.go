@@ -613,6 +613,12 @@ response-shape failures preserve the original response instead of a flat report.
 					}
 				}
 				timeout := time.Duration(timeoutSec) * time.Second
+				needTarget := flatJSON || outFull != ""
+				var preSnap *boardSnapshot
+				var preErr error
+				if needTarget {
+					preSnap, preErr = fetchBoardSnapshot(cfg, window, boardSnapshotOpts{withSilk: true, withRules: true, withLayers: true, withCopper: true})
+				}
 				var response bytes.Buffer
 				err := dispatchTimed(cfg, "pcb.drc.check", window, payload, timeout, &response, stderr)
 				if (!flatJSON && !digest) || err != nil {
@@ -624,6 +630,7 @@ response-shape failures preserve the original response instead of a flat report.
 					return drcTimeoutHint(err, stderr)
 				}
 				var envelope struct {
+					ReloadID  string         `json:"pcbReloadId"`
 					Result    map[string]any `json:"result"`
 					Context   *actionContext `json:"context"`
 					WindowID  string         `json:"windowId"`
@@ -637,16 +644,47 @@ response-shape failures preserve the original response instead of a flat report.
 					}
 					return fmt.Errorf("decode PCB DRC verdict: %w", err)
 				}
-				// Keep the document identity so drc.json alone says which board
-				// it judged (#407).
-				if outFull != "" || flatJSON {
+				var targetErr string
+				if needTarget {
+					// Bind this evidence to the board version judged by the native
+					// DRC: full snapshot before and after, same identity + digest.
+					var target *riskTarget
+					if preErr != nil {
+						targetErr = "pre-DRC board snapshot: " + preErr.Error()
+					} else if preTarget, e := buildRiskTarget(window, preSnap); e != nil {
+						targetErr = "pre-DRC board snapshot: " + e.Error()
+					} else if postSnap, postErr := fetchBoardSnapshot(cfg, window, boardSnapshotOpts{withSilk: true, withRules: true, withLayers: true, withCopper: true}); postErr != nil {
+						targetErr = "post-DRC board snapshot: " + postErr.Error()
+					} else if postTarget, e := buildRiskTarget(window, postSnap); e != nil {
+						targetErr = "post-DRC board snapshot: " + e.Error()
+					} else if fields := riskTargetMismatchFields(*preTarget, *postTarget); len(fields) > 0 {
+						targetErr = fmt.Sprintf("board target drifted during native DRC (before=%s after=%s; changed: %s)",
+							shortDigest(preTarget.SnapshotDigest), shortDigest(postTarget.SnapshotDigest), strings.Join(fields, ", "))
+					} else if envelope.ReloadID != preTarget.ReloadID {
+						targetErr = "reload changed during native DRC"
+					} else if e := riskDrcResponseMatchesTarget(envelope.WindowID, envelope.Context, preTarget); e != nil {
+						targetErr = e.Error()
+					} else {
+						target = preTarget
+					}
+					// Keep the document identity so drc.json alone says which board
+					// it judged (#407).
 					report := struct {
-						Context   *actionContext `json:"context,omitempty"`
-						WindowID  string         `json:"windowId,omitempty"`
-						CreatedAt string         `json:"createdAt,omitempty"`
+						SchemaVersion int            `json:"schemaVersion"`
+						ReportKind    string         `json:"reportKind"`
+						Context       *actionContext `json:"context,omitempty"`
+						WindowID      string         `json:"windowId,omitempty"`
+						CreatedAt     string         `json:"createdAt,omitempty"`
 						drcFlatReport
 						NativeResult map[string]any `json:"nativeResult"`
-					}{envelope.Context, envelope.WindowID, envelope.CreatedAt, flattenDrcResult(envelope.Result), envelope.Result}
+						Target       *riskTarget    `json:"target,omitempty"`
+						TargetError  string         `json:"targetError,omitempty"`
+					}{
+						SchemaVersion: 1, ReportKind: drcReportKindPCBDrc,
+						Context: envelope.Context, WindowID: envelope.WindowID, CreatedAt: envelope.CreatedAt,
+						drcFlatReport: flattenDrcResult(envelope.Result), NativeResult: envelope.Result,
+						Target: target, TargetError: targetErr,
+					}
 					if outFull != "" {
 						if werr := writeFullJSONFile(outFull, report); werr != nil {
 							return werr
@@ -667,7 +705,14 @@ response-shape failures preserve the original response instead of a flat report.
 					}
 					fmt.Fprintln(stdout, string(out))
 				}
-				return pcbDrcVerdictError(envelope.Result)
+				verdictErr := pcbDrcVerdictError(envelope.Result)
+				if needTarget && targetErr != "" {
+					if verdictErr != nil {
+						return fmt.Errorf("%v; target snapshot unavailable: %s", verdictErr, targetErr)
+					}
+					return fmt.Errorf("pcb drc: target snapshot unavailable: %s", targetErr)
+				}
+				return verdictErr
 			},
 		}
 		c.Flags().BoolVar(&strict, "strict", false, "treat warnings as errors")
@@ -4595,7 +4640,7 @@ short/overlap/off-board errors still exit non-zero.`,
 	{
 		var strict, asJSON, digest, preSim, preSimAll bool
 		var couplingW float64
-		var checkSpecPath, preSimConfigPath, outFullPath string
+		var checkSpecPath, preSimConfigPath, outFullPath, drcEvidencePath, routingEvidencePath string
 		c := &cobra.Command{
 			Use:   "check",
 			Short: "DFM audit: acute angles / dangling copper / bad vias / neck-down / 3W coupling (read-only)",
@@ -4714,7 +4759,25 @@ Pre-simulation heuristic layer (default ON, high/medium-confidence subset only):
   currentInnerCopperThicknessOz / currentMaxTempRiseC / minReferenceGapMil /
   referenceModel / coplanarMaxGapMil / referenceNets / netReferenceDomains
   (exact net names or '*' wildcard patterns; VSS aliases count as ground)
-  (coverageStepMil is accepted for compatibility and ignored by exact geometry).`,
+  (coverageStepMil is accepted for compatibility and ignored by exact geometry).
+
+Risk grade (always reported; existing passed/--strict semantics unchanged):
+  - L1 DRC pass: requires fresh 'easyeda pcb drc --json' evidence supplied via
+    --drc-evidence <file>; the evidence must structurally match the current
+    save/reload board target (windowId, context, snapshotDigest).
+  - L2 heuristic/pre-sim risk pass (no high-risk): requires L1 pass, pre-sim run,
+    high-severity hints = 0, no disabled rules and complete geometry inputs.
+  - L3 prototyping advice: requires L1+L2 pass, no DFM ERROR findings and no DFM
+    incomplete coverage. It carries the verbatim disclaimer
+    "未做完整 SI/PI/热仿真、未做实物验证".
+  Use the same daemon within 10 minutes of save/close/reopen. Actual poured
+  geometry and reloadId must match. --routing-evidence accepts a pcb-routing
+  report with schemaVersion 1, the same target and checks [{kind,status,detail}].
+  Fixed order (no writes in between):
+    save -> doc reload -> easyeda pcb drc --json > drc.json
+         -> easyeda pcb check --json --drc-evidence drc.json
+  A non-zero exit from 'pcb drc --json' still writes drc.json; do not use
+  '&&' to chain the two commands, otherwise the failed-DRC risk report is skipped.`,
 			Args: cobra.NoArgs,
 			Example: `  easyeda pcb check
   easyeda pcb check --json
@@ -4722,7 +4785,8 @@ Pre-simulation heuristic layer (default ON, high/medium-confidence subset only):
   easyeda pcb check --coupling-w 2.5
   easyeda pcb check --pre-sim-all
   easyeda pcb check --pre-sim=false
-  easyeda pcb check --pre-sim-all --pre-sim-config pre-sim.json --json`,
+  easyeda pcb check --pre-sim-all --pre-sim-config pre-sim.json --json
+  easyeda pcb check --json --drc-evidence drc.json`,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				var checkSpec *spec.Spec
 				if checkSpecPath != "" {
@@ -4736,10 +4800,12 @@ Pre-simulation heuristic layer (default ON, high/medium-confidence subset only):
 					}
 				}
 				opts := pcbCheckOptions{
-					DisablePreSim: !preSim,
-					PreSimAll:     preSimAll,
-					Digest:        digest,
-					OutFullPath:   outFullPath,
+					DisablePreSim:       !preSim,
+					PreSimAll:           preSimAll,
+					Digest:              digest,
+					OutFullPath:         outFullPath,
+					DrcEvidencePath:     drcEvidencePath,
+					RoutingEvidencePath: routingEvidencePath,
 				}
 				if preSimAll && !preSim {
 					return fmt.Errorf("--pre-sim-all requires the pre-sim layer (remove --pre-sim=false)")
@@ -4769,6 +4835,8 @@ Pre-simulation heuristic layer (default ON, high/medium-confidence subset only):
 		c.Flags().BoolVar(&preSim, "pre-sim", true, "run the separate advisory pre-simulation layer (default ON, high/medium confidence only; disable with --pre-sim=false)")
 		c.Flags().BoolVar(&preSimAll, "pre-sim-all", false, "also include low-confidence name-heuristic rules in the pre-sim layer")
 		c.Flags().StringVar(&preSimConfigPath, "pre-sim-config", "", "JSON config for the pre-sim layer (thresholds, disabledRules, includeNameHeuristics)")
+		c.Flags().StringVar(&routingEvidencePath, "routing-evidence", "", "same-target pcb-routing JSON checks (ground, crossLayer, critical, returnPath); fail or incomplete blocks L2/L3")
+		c.Flags().StringVar(&drcEvidencePath, "drc-evidence", "", "fresh `easyeda pcb drc --json` output used as L1 DRC evidence for the current saved board")
 		c.Flags().StringVar(&checkSpecPath, "spec", "", "S0 spec JSON — lets the connector rules (internal-on-edge) read the declared facing\n"+
 			"instead of guessing. A spec-declared internal connector reports WARN; a heuristic\n"+
 			"guess only reports INFO, because being wrong about someone's intent should not\n"+

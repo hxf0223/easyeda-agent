@@ -213,6 +213,9 @@ func Solve(full *board.Board, requested []NetSpec, opt Options) (Result, error) 
 						count++
 					}
 				}
+				if full.DualLayer && len(nn)-count >= 2 && time.Now().Before(stageEnd) {
+					escapeBlocked(p, "keep partial search", log)
+				}
 				if count > 0 && count < len(nn) {
 					if fastForwardOnBlocked {
 						log("skip %d blocked pairs in mixed group; advancing early to movable-net expansion\n", count)

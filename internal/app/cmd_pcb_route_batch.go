@@ -364,6 +364,19 @@ func batchBoardWithOptions(raw []byte, nets []string, o *negotiated.Options, sig
 	rules.Clr = math.Max(rules.Clr, r.ClearanceMil)
 	rules.ClrTT = math.Max(rules.ClrTT, r.ClearanceTrackTrackMil)
 	rules.Edge = math.Max(rules.Edge, r.CopperToEdgeMil)
+	// 铜皮网格只有一个间距参数。取参与栅格化的铜面规则中最严格者，
+	// 不用线到线间距代替铺铜间距，也不把板边规则混入铜间距。
+	const zone = "Copper/Plane Zone"
+	clearance := plane.DefaultOptions().Clr
+	for _, kind := range []string{"Track", "Via", "SMD Pad", "TH Pad"} {
+		clearance = max(clearance, r.SpacingMil[zone+"↔"+kind], r.SpacingMil[kind+"↔"+zone])
+	}
+	if clearance > plane.DefaultOptions().Clr {
+		if o.Classes == nil {
+			o.Classes = &board.RuleSet{}
+		}
+		o.Classes.PourClearance = max(o.Classes.PourClearance, clearance)
+	}
 	b, err := board.ParseEasyEDAWithOptions(raw, parseOpts)
 	if err != nil {
 		return nil, meta, err

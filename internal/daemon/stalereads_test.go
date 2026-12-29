@@ -3,6 +3,7 @@ package daemon
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zhoushoujianwork/easyeda-agent/internal/protocol"
 )
@@ -328,5 +329,48 @@ func TestStaleGuard_TrackLockMetadataDoesNotMarkOrClear(t *testing.T) {
 	})
 	if resp := runStale(g2, "pcb.drc.check", "w1", true, nil); !strings.Contains(resp.StaleRisk, "pcb.track.lock") {
 		t.Errorf("unverified pcb.track.lock must arm staleRisk, got %q", resp.StaleRisk)
+	}
+}
+
+func TestPCBReloadEvidenceLifecycle(t *testing.T) {
+	g := newStaleGuard()
+	ctx := &protocol.Context{ProjectUUID: "p", DocumentUUID: "board", DocumentType: "pcb", TabID: "old"}
+	observe := func(action string, ok bool) string {
+		q := staleReq(action, "w", map[string]any{"uuid": "board", "tabId": "old"})
+		q.CreatedAt = time.Now()
+		r := &protocol.Response{Context: ctx, OK: ok, Result: map[string]any{"saved": true, "closed": true}, PCBReloadID: "untrusted"}
+		g.observe(q, r)
+		return r.PCBReloadID
+	}
+	for _, stage := range []string{"pcb.save", "document.close", "document.open", ""} {
+		for _, a := range []string{"pcb.save", "document.close", "document.open"} {
+			observe(a, a != stage)
+		}
+		id := observe("pcb.components.list", true)
+		if (id != "") != (stage == "") {
+			t.Fatalf("failed stage %s, id=%q", stage, id)
+		}
+	}
+	ctx.DocumentUUID = "other"
+	if observe("pcb.drc", true) != "" {
+		t.Fatal("receipt leaked to another document")
+	}
+	ctx.DocumentUUID = "board"
+	if observe("pcb.drc", true) == "" {
+		t.Fatal("receipt lost on read")
+	}
+	observe("pcb.track.lock", true)
+	if observe("pcb.drc", true) != "" {
+		t.Fatal("receipt survived track.lock")
+	}
+	for _, a := range []string{"pcb.save", "document.close", "document.open"} {
+		observe(a, true)
+	}
+	if observe("pcb.drc", true) == "" {
+		t.Fatal("receipt not restored after reload")
+	}
+	observe("pcb.pour.rebuild", true)
+	if observe("pcb.drc", true) != "" {
+		t.Fatal("receipt survived rebuild")
 	}
 }

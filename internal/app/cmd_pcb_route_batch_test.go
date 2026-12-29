@@ -232,3 +232,30 @@ func TestPCBRouteBatchViaDiaWritePartialAndEscapeGuard(t *testing.T) {
 		t.Fatalf("partial plan must be loadable by plan-apply: %v", err)
 	}
 }
+
+func TestPCBRouteBatchPourClearance(t *testing.T) {
+	for _, tt := range []struct {
+		cell        string
+		value, want float64
+	}{
+		{"Copper/Plane Zone↔Track", 10, 10},
+		{"Via↔Copper/Plane Zone", 12, 12},
+		{"Copper/Plane Zone↔TH Pad", 11, 11},
+		{"Board Outline↔Copper/Plane Zone", 20, 0},
+		{"Copper/Plane Zone↔Track", 5, 0},
+	} {
+		s := batchFixture()
+		s.Rules.SpacingMil = map[string]float64{tt.cell: tt.value}
+		o := negotiated.Options{Rules: route.DefaultRules()}
+		if _, err := batchBoard(routeJSON(t, s), []string{"A"}, &o); err != nil {
+			t.Fatal(err)
+		}
+		got := 0.
+		if o.Classes != nil {
+			got = o.Classes.PourClearance
+		}
+		if got != tt.want {
+			t.Fatalf("%s: override %g, want %g", tt.cell, got, tt.want)
+		}
+	}
+}
