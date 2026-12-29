@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [1.29.0-dev.1] - 2026-12-29
+
+- 本地开发版快照（`offline-verified`，非正式对外发布）。
+- 高速 PCB 检查与门禁：`pcb hs` / `pkg/pcbhs`（含 P2-A 平面网格、丝印外框与 2D 阻抗求解）及 V4.1.140 连接器原语（`arc create`、`ratlines` 分页、细粒度 DRC、`pour rebuild --layer`、`waitConsistent`）。
+- 原理图审阅与连接器增强：新增 `sch review` / `pkg/schreview`、连接器 V4 DRC / `pinType` / 过滤支持，并将 `extension` 开发依赖 `ws` 升级至 `8.23.4`（`GHSA-37g9-w4hg-h9qr`）。
+- 同步上游 `dev`（#562–#575）：协商布线共享间距重试、双首孔三网优先分配通道、按实际铜皮断开层重布与 hotspot 诊断、双层板地铜跨层连通诊断。
+- 修复 `pkg/jlcdfm` 中 `Track`/`Via`/`SilkText` 坐标字段重复 JSON tag 问题（`Y1`/`Y2`/`Y`）。
+
 ## [1.28.0] - 2026-12-27
 
 - 连接器修复了原理图带标记导线整体移动后出现重复网名的问题（#519）。侧载用户请导入本版连接器，保存并重开编辑器。
