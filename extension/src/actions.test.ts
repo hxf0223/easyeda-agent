@@ -5092,6 +5092,59 @@ for (const mode of ['api-timeout', 'duplicates', 'unreadable-identities', 'unsta
 	});
 }
 
+for (const mode of ['in-place-swap', 'net-only', 'unchanged'] as const) {
+	test(`PCB import without dialog detects ${mode} changes accurately`, async t => {
+		const g = globalThis as any, previousDocument = g.document, previousEda = g.eda;
+		t.after(() => { g.document = previousDocument; g.eda = previousEda; });
+		let now = 0, compReads = 0, padReads = 0;
+		const scheduled: number[] = [];
+		t.mock.method(Date, 'now', () => now);
+		t.mock.method(globalThis, 'setTimeout', (callback: () => void, ms: number) => {
+			scheduled.push(ms);
+			return setImmediate(() => { if (ms < 12_000) now += ms; callback(); }) as unknown as ReturnType<typeof setTimeout>;
+		});
+		g.document = { querySelectorAll: () => [] };
+		const makeComp = (pid: string, supplierId: string) => ({
+			getState_PrimitiveId: () => pid,
+			getState_UniqueId: () => 'gge43',
+			getState_Designator: () => 'U4',
+			getState_SupplierId: () => supplierId,
+			getState_Footprint: () => ({ uuid: 'fp-1' }),
+		});
+		const makePad = (net: string) => ({
+			getState_PrimitiveId: () => 'pad-1',
+			getState_PadNumber: () => '1',
+			getState_Net: () => net,
+		});
+		g.eda = {
+			dmt_Board: { getCurrentBoardInfo: async () => ({ name: 'board', schematic: { uuid: 'sch' }, pcb: { uuid: 'pcb' } }) },
+			pcb_PrimitiveComponent: {
+				getAll: async () => {
+					const i = compReads++;
+					if (mode === 'in-place-swap' && i >= 2) return [makeComp('new-pid', 'C97521')];
+					return [makeComp('old-pid', 'C179171')];
+				},
+			},
+			pcb_PrimitivePad: {
+				getAll: async () => {
+					const i = padReads++;
+					// First pad read belongs to inventoryBefore; later reads see the applied net change.
+					if (mode === 'net-only' && i >= 1) return [makePad('SPI2_CS')];
+					return [makePad('SPI1_CS')];
+				},
+			},
+			pcb_Document: { importChanges: async () => true, startCalculatingRatline: async () => true },
+		};
+		const result: any = (await runAction('pcb.import_changes', {})).result;
+		const changed = mode !== 'unchanged';
+		assert.equal(result.confirm, 'no-dialog');
+		assert.equal(result.verified, true);
+		assert.equal(result.directApplied, changed);
+		assert.equal(result.noChanges, !changed);
+		if (changed) assert.ok(now < 8_000, `expected early exit before 8s dialog wait, got now=${now} scheduled=${JSON.stringify(scheduled)}`);
+	});
+}
+
 test('prim-delete waits for observed sync before the first official delete', async t => {
 	const g = globalThis as any, fx = edaWithUndeletableText([], ['w1']);
 	g.eda = fx; t.after(() => { delete g.eda; });

@@ -37,6 +37,8 @@ interface Options {
 	deviceFields?: boolean;
 	/** Live platform drops one restored entry. */
 	dropKept?: string;
+	/** Simulate host 4.1.x create() storing rotation=90 as 270. */
+	mirrorCreateRotation90?: boolean;
 }
 
 function harness(options: Options = {}) {
@@ -108,9 +110,10 @@ function harness(options: Options = {}) {
 				const replacement = device.uuid === NEW_DEVICE, id = replacement ? CANDIDATE_ID : RESTORED_ID;
 				log('component.create', device, id);
 				const source = { uuid: replacement ? NEW_ASSET : OLD_ASSET, libraryUuid: device.libraryUuid };
+				const storedRotation = options.mirrorCreateRotation90 && rotation === 90 ? 270 : rotation;
 				const state: State = {
 					...clone(original), ...part(replacement), primitiveId: id, designator: 'U?', uniqueId: `synthetic-created-${id}`,
-					x, y, subPartName, rotation, mirror, addIntoBom, addIntoPcb,
+					x, y, subPartName, rotation: storedRotation, mirror, addIntoBom, addIntoPcb,
 					otherProperty: options.deviceFields ? { 'Manufacturer Part': part(replacement).manufacturerId, Datasheet: replacement ? 'new.pdf' : 'old.pdf' } : {},
 					device: { uuid: replacement ? CANDIDATE_DEVICE_INSTANCE : RESTORED_DEVICE_INSTANCE, libraryUuid: device.libraryUuid, name: part(replacement).name },
 					footprint: { uuid: replacement ? CANDIDATE_FP_INSTANCE : RESTORED_FP_INSTANCE, libraryUuid: device.libraryUuid, name: 'Synthetic created package' },
@@ -245,4 +248,26 @@ test('keepProperties still fails closed when a kept entry is not restored', asyn
 	const f = harness({ deviceFields: true, dropKept: 'Voltage' });
 	await assert.rejects(() => replace(t, f), (error: any) => /replacement-restore/.test(error.message) && /otherProperty\.Voltage was not restored/.test(String(error.detail)));
 	assert.equal(f.states.has(CANDIDATE_ID), false);
+});
+
+test('native16 replace corrects mirrored host rotation 90->270 on both replacement and rollback', async t => {
+	await t.test('replacement', async sub => {
+		const f = harness({ mirrorCreateRotation90: true }), result = await replace(sub, f);
+		assert.equal(result.result.component.rotation, 90);
+		assert.equal(f.states.get(CANDIDATE_ID)?.rotation, 90);
+		assert.ok(f.events.some(event => event.kind === 'component.modify' && event.args[0] === CANDIDATE_ID && (event.args[1] as State).rotation === 90));
+	});
+	await t.test('rollback', async sub => {
+		const f = harness({ mirrorCreateRotation90: true, wrongCandidateSource: true });
+		await assert.rejects(() => replace(sub, f), (error: any) => {
+			const report = facts(error);
+			assert.equal(report.rollback.attempted, true);
+			assert.equal(report.rollback.verified, true);
+			assert.equal(report.rollback.restoredOriginal.primitiveId, RESTORED_ID);
+			assert.equal(report.rollback.restoredOriginal.verified, true);
+			return true;
+		});
+		assert.equal(f.states.get(RESTORED_ID)?.rotation, 90);
+		assert.ok(f.events.some(event => event.kind === 'component.modify' && event.args[0] === RESTORED_ID && (event.args[1] as State).rotation === 90));
+	});
 });

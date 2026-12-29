@@ -554,21 +554,18 @@ func runAutoconnectOpts(cfg *appConfig, window string, conns []acConnSpec, rules
 				report.Connections = append(report.Connections, cr)
 				continue
 			}
-			// --replace: on a real run, remove the old stub (wire+flag together, so
-			// no orphan wire — see #51) before reconnecting. In dry-run we only
-			// report the intent.
+			// --replace is planned first against a pruned copy of scene and only
+			// executes schematic.pin.disconnect once a safe replacement is proven.
+		}
+
+		// Plan against a scene that excludes the stub we are about to replace
+		// (when --replace handles a conflict), so the old wire never triggers a
+		// false foreign-wire hard-reject and an unroutable replacement never
+		// destructively disconnects the pin first.
+		planScene := scene
+		if state == acStateConflict && replace {
 			cr.Replaced = true
-			if !dryRun {
-				if _, derr := requestAction(cfg, "schematic.pin.disconnect", window, map[string]any{
-					"pinX": pin.X,
-					"pinY": pin.Y,
-				}); derr != nil {
-					cr.Error = fmt.Sprintf("replace: failed to disconnect old net %q: %v", pin.Net, derr)
-					report.OK = false
-					report.Connections = append(report.Connections, cr)
-					continue
-				}
-			}
+			planScene = prunePinStubFromScene(scene, pin)
 		}
 
 		// 这一侧已经排到哪儿了,决定候选要铺多远:布局推开器件腾出的空间,只有被
@@ -583,7 +580,7 @@ func runAutoconnectOpts(cfg *appConfig, window string, conns []acConnSpec, rules
 				laneFloor = need
 			}
 		}
-		all := planConnection(pin, canonicalKind, c.Net, scene, rules, laneFloor)
+		all := planConnection(pin, canonicalKind, c.Net, planScene, rules, laneFloor)
 		selected := applyLaneStagger(all, lanes, pin.Designator, c.Net, canonicalKind)
 		cr.Selected = &selected
 		cr.Rejected = summarizeRejected(all, selected)
@@ -606,6 +603,22 @@ func runAutoconnectOpts(cfg *appConfig, window string, conns []acConnSpec, rules
 			report.OK = false
 			report.Connections = append(report.Connections, cr)
 			continue
+		}
+
+		if !dryRun && state == acStateConflict && replace {
+			// --replace: remove the old stub (wire+flag together, so no orphan
+			// wire — see #51) only AFTER planning proved a safe replacement,
+			// then drop the removed stub+marker from the in-memory scene.
+			if _, derr := requestAction(cfg, "schematic.pin.disconnect", window, map[string]any{
+				"pinX": pin.X,
+				"pinY": pin.Y,
+			}); derr != nil {
+				cr.Error = fmt.Sprintf("replace: failed to disconnect old net %q: %v", pin.Net, derr)
+				report.OK = false
+				report.Connections = append(report.Connections, cr)
+				continue
+			}
+			scene = planScene
 		}
 
 		if !dryRun {
@@ -689,6 +702,53 @@ func runAutoconnectOpts(cfg *appConfig, window string, conns []acConnSpec, rules
 		return report, fmt.Errorf("autoconnect: %d connection(s) failed", countFailed(report))
 	}
 	return report, nil
+}
+
+// prunePinStubFromScene returns a shallow copy of scene with the stub wire(s)
+// touching pin (and the net marker bboxes anchored on their free ends) removed.
+// Used by `sch autoconnect --replace` so a conflict pin is planned against the
+// post-disconnect geometry without mutating scene before disconnect succeeds.
+func prunePinStubFromScene(scene acScene, pin acPin) acScene {
+	nearPin := func(x, y float64) bool {
+		return math.Abs(x-pin.X) <= acCoordEps && math.Abs(y-pin.Y) <= acCoordEps
+	}
+	var keptWires []wireSegment
+	var removedEnds []acPoint
+	for _, w := range scene.Wires {
+		aPin := nearPin(w.X0, w.Y0)
+		bPin := nearPin(w.X1, w.Y1)
+		if (aPin || bPin) && (w.Net == "" || pin.Net == "" || w.Net == pin.Net) {
+			if aPin {
+				removedEnds = append(removedEnds, acPoint{X: w.X1, Y: w.Y1})
+			}
+			if bPin {
+				removedEnds = append(removedEnds, acPoint{X: w.X0, Y: w.Y0})
+			}
+			continue
+		}
+		keptWires = append(keptWires, w)
+	}
+	if len(removedEnds) == 0 {
+		return scene
+	}
+	var keptFlags []layoutBBox
+	for _, f := range scene.Flags {
+		removed := false
+		for _, pt := range removedEnds {
+			if pt.X >= f.MinX-acCoordEps && pt.X <= f.MaxX+acCoordEps &&
+				pt.Y >= f.MinY-acCoordEps && pt.Y <= f.MaxY+acCoordEps {
+				removed = true
+				break
+			}
+		}
+		if !removed {
+			keptFlags = append(keptFlags, f)
+		}
+	}
+	out := scene
+	out.Wires = keptWires
+	out.Flags = keptFlags
+	return out
 }
 
 // acScoreWarnThreshold 是「选中候选也要打 WARN」的软阈值。依据成本表

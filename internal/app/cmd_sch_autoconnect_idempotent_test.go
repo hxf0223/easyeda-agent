@@ -169,3 +169,130 @@ func TestAutoconnect_ReplaceOverwritesConflict(t *testing.T) {
 		t.Errorf("replace run should report 'replaced', got:\n%s", out.String())
 	}
 }
+
+func TestAutoconnect_ReplacePrunesOldStubFromScene(t *testing.T) {
+	// Include the pin's existing old-net stub wires in ALL 4 directions plus
+	// their free-end flags: before the fix, disconnecting without pruning the
+	// in-memory scene caused every replacement candidate to hard-reject on its
+	// own deleted wire.
+	var disconnects, connects int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"service":"easyeda-agent","windows":[]}`))
+			return
+		}
+		var req struct {
+			Action  string         `json:"action"`
+			Payload map[string]any `json:"payload"`
+		}
+		body, _ := readAllBody(r)
+		_ = json.Unmarshal(body, &req)
+		var result map[string]any
+		switch req.Action {
+		case "schematic.components.list":
+			result = map[string]any{"components": []any{
+				map[string]any{
+					"componentType": "part", "designator": "U1",
+					"bbox": map[string]any{"minX": 90.0, "minY": 90.0, "maxX": 110.0, "maxY": 110.0},
+					"pins": []any{
+						map[string]any{"pinNumber": "1", "pinName": "PA4", "x": 100.0, "y": 115.0, "net": "OLD_NET"},
+					},
+				},
+				map[string]any{
+					"componentType": "netport", "net": "OLD_NET",
+					"bbox": map[string]any{"minX": 95.0, "minY": 130.0, "maxX": 105.0, "maxY": 145.0},
+				},
+			}, "wires": []any{
+				map[string]any{"net": "OLD_NET", "x0": 100.0, "y0": 115.0, "x1": 100.0, "y1": 135.0},
+				map[string]any{"net": "OLD_NET", "x0": 100.0, "y0": 115.0, "x1": 80.0, "y1": 115.0},
+				map[string]any{"net": "OLD_NET", "x0": 100.0, "y0": 115.0, "x1": 120.0, "y1": 115.0},
+				map[string]any{"net": "OLD_NET", "x0": 100.0, "y0": 115.0, "x1": 100.0, "y1": 95.0},
+			}}
+		case "schematic.pin.disconnect":
+			disconnects++
+			result = map[string]any{"disconnected": true, "deletedWires": []string{"w_old_up"}, "deletedFlags": []string{"f_old"}}
+		case "schematic.power.connect_pin":
+			connects++
+			result = map[string]any{"wirePrimitiveId": "w_new", "flagPrimitiveId": "f_new"}
+		default:
+			result = map[string]any{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": result})
+	}))
+	defer srv.Close()
+	host, portStr, _ := strings.Cut(strings.TrimPrefix(srv.URL, "http://"), ":")
+	port, _ := strconv.Atoi(portStr)
+	cfg := &appConfig{host: host, ports: fmt.Sprintf("%d-%d", port, port)}
+
+	var out bytes.Buffer
+	conns := []acConnSpec{{PinRef: "U1:1", Kind: "net_port_bi", Net: "NEW_NET"}}
+	if err := runAutoconnect(cfg, "", conns, defaultAutoconnectRules(), false, false, true, false, &out, &out); err != nil {
+		t.Fatalf("replace with old stub in scene should succeed, got: %v\n%s", err, out.String())
+	}
+	if disconnects != 1 || connects != 1 {
+		t.Fatalf("expected 1 disconnect and 1 connect, got disconnect=%d connect=%d", disconnects, connects)
+	}
+}
+
+func TestAutoconnect_ReplaceBlockedDoesNotDisconnect(t *testing.T) {
+	// Surround the pin with foreign-net wires that do NOT touch (pinX, pinY),
+	// so every direction hard-rejects even after pruning the pin's own stub.
+	// --replace must NOT disconnect the existing net when no safe replacement exists.
+	var disconnects, connects int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"service":"easyeda-agent","windows":[]}`))
+			return
+		}
+		var req struct {
+			Action string `json:"action"`
+		}
+		body, _ := readAllBody(r)
+		_ = json.Unmarshal(body, &req)
+		var result map[string]any
+		switch req.Action {
+		case "schematic.components.list":
+			result = map[string]any{"components": []any{
+				map[string]any{
+					"componentType": "part", "designator": "U1",
+					"bbox": map[string]any{"minX": 90.0, "minY": 90.0, "maxX": 110.0, "maxY": 110.0},
+					"pins": []any{
+						map[string]any{"pinNumber": "1", "pinName": "PA4", "x": 100.0, "y": 115.0, "net": "OLD_NET"},
+					},
+				},
+			}, "wires": []any{
+				map[string]any{"net": "OLD_NET", "x0": 100.0, "y0": 115.0, "x1": 100.0, "y1": 130.0},
+				map[string]any{"net": "FOREIGN", "x0": 50.0, "y0": 120.0, "x1": 150.0, "y1": 120.0},
+				map[string]any{"net": "FOREIGN", "x0": 50.0, "y0": 110.0, "x1": 150.0, "y1": 110.0},
+				map[string]any{"net": "FOREIGN", "x0": 95.0, "y0": 80.0, "x1": 95.0, "y1": 150.0},
+				map[string]any{"net": "FOREIGN", "x0": 105.0, "y0": 80.0, "x1": 105.0, "y1": 150.0},
+			}}
+		case "schematic.pin.disconnect":
+			disconnects++
+			result = map[string]any{"disconnected": true}
+		case "schematic.power.connect_pin":
+			connects++
+			result = map[string]any{"wirePrimitiveId": "w_new", "flagPrimitiveId": "f_new"}
+		default:
+			result = map[string]any{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": result})
+	}))
+	defer srv.Close()
+	host, portStr, _ := strings.Cut(strings.TrimPrefix(srv.URL, "http://"), ":")
+	port, _ := strconv.Atoi(portStr)
+	cfg := &appConfig{host: host, ports: fmt.Sprintf("%d-%d", port, port)}
+
+	var out bytes.Buffer
+	conns := []acConnSpec{{PinRef: "U1:1", Kind: "net_port_bi", Net: "NEW_NET"}}
+	err := runAutoconnect(cfg, "", conns, defaultAutoconnectRules(), false, false, true, false, &out, &out)
+	if err == nil {
+		t.Fatalf("expected hard-reject error when boxed in by foreign wires\n%s", out.String())
+	}
+	if disconnects != 0 {
+		t.Fatalf("must NOT disconnect existing net when no safe replacement exists, disconnects=%d", disconnects)
+	}
+	if connects != 0 {
+		t.Fatalf("must NOT connect when hard-rejected, connects=%d", connects)
+	}
+}

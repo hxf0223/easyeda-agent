@@ -8827,6 +8827,36 @@ const schematicComponentReplace: Handler = async (payload) => {
 				if (modified) c = modified;
 			}
 		}
+		if (c && rotation !== undefined) {
+			const wantRot = quarterTurn(rotation);
+			const readForRot = async (): Promise<SchComponent | undefined> => {
+				if (nativeInstanceDomain) {
+					await assertReplaceContext();
+					const r = await readRebindComponent(c!.getState_PrimitiveId());
+					await assertReplaceContext();
+					return r.present === true ? r.component : undefined;
+				}
+				return rereadSchComponent(c!.getState_PrimitiveId());
+			};
+			try {
+				const current = await readForRot();
+				if (current) {
+					c = current;
+					if (quarterTurn(Number(c.getState_Rotation())) !== wantRot) {
+						for (const writtenAs of [...new Set([wantRot, quarterTurn(-wantRot)])]) {
+							if (nativeInstanceDomain) await assertReplaceContext();
+							const m = await eda.sch_PrimitiveComponent.modify(c.getState_PrimitiveId(), { rotation: writtenAs });
+							if (nativeInstanceDomain) await assertReplaceContext();
+							if (m) c = m;
+							const afterRot = await readForRot();
+							if (afterRot) c = afterRot;
+							if (quarterTurn(Number(c.getState_Rotation())) === wantRot) break;
+						}
+					}
+				}
+			}
+			catch (err) { if (nativeInstanceDomain) throw err; }
+		}
 		if (c && nativeInstanceDomain) {
 			await assertReplaceContext();
 			const fresh = await readRebindComponent(c.getState_PrimitiveId());
@@ -8849,7 +8879,10 @@ const schematicComponentReplace: Handler = async (payload) => {
 				if (exactJSON(observed[key]) !== exactJSON(value)) throw new ActionError(ErrorCodes.EDA_CALL_FAILED, `Replacement or rollback-original property ${key} was not restored.`);
 			}
 			for (const key of ['x', 'y', 'rotation', 'mirror', 'addIntoBom', 'addIntoPcb']) {
-				if (exactJSON(observed[key]) !== exactJSON(snapshot[key])) throw new ActionError(ErrorCodes.EDA_CALL_FAILED, `Replacement or rollback-original pose ${key} differs from the original.`);
+				const same = key === 'rotation' && typeof observed[key] === 'number' && typeof snapshot[key] === 'number'
+					? quarterTurn(observed[key] as number) === quarterTurn(snapshot[key] as number)
+					: exactJSON(observed[key]) === exactJSON(snapshot[key]);
+				if (!same) throw new ActionError(ErrorCodes.EDA_CALL_FAILED, `Replacement or rollback-original pose ${key} differs from the original.`);
 			}
 			c = fresh.component;
 		}
@@ -12748,8 +12781,47 @@ const pcbImportChanges: Handler = async (payload) => {
 	const componentsBefore = await countComponents();
 	const inventorySignature = async (): Promise<string | undefined> => {
 		try {
-			return ((await eda.pcb_PrimitiveComponent.getAll()) ?? [])
-				.map(c => c.getState_UniqueId() || c.getState_PrimitiveId()).sort().join('|');
+			const comps = (await eda.pcb_PrimitiveComponent.getAll()) ?? [];
+			const safeStr = (fn: (() => unknown) | undefined): string => {
+				if (typeof fn !== 'function') return '';
+				try {
+					const v = fn();
+					return v === undefined || v === null ? '' : String(v);
+				}
+				catch { return ''; }
+			};
+			const compSig = comps.map(c => {
+				let fp = '';
+				if (typeof c.getState_Footprint === 'function') {
+					try {
+						const rawFp = c.getState_Footprint() as unknown;
+						fp = typeof rawFp === 'string'
+							? rawFp
+							: (rawFp && typeof rawFp === 'object' ? String((rawFp as Record<string, unknown>).uuid ?? (rawFp as Record<string, unknown>).name ?? '') : '');
+					}
+					catch { fp = ''; }
+				}
+				return [
+					safeStr(c.getState_UniqueId ? () => c.getState_UniqueId() : undefined),
+					safeStr(c.getState_PrimitiveId ? () => c.getState_PrimitiveId() : undefined),
+					safeStr(c.getState_Designator ? () => c.getState_Designator() : undefined),
+					safeStr(c.getState_SupplierId ? () => c.getState_SupplierId() : undefined),
+					fp,
+				].join(':');
+			}).sort().join('|');
+			let padSig = '';
+			if (typeof eda.pcb_PrimitivePad?.getAll === 'function') {
+				try {
+					const pads = (await eda.pcb_PrimitivePad.getAll()) ?? [];
+					padSig = pads.map(p => [
+						safeStr(p.getState_PrimitiveId ? () => p.getState_PrimitiveId() : undefined),
+						safeStr(p.getState_PadNumber ? () => p.getState_PadNumber() : undefined),
+						safeStr(p.getState_Net ? () => p.getState_Net() : undefined),
+					].join(':')).sort().join('|');
+				}
+				catch { padSig = ''; }
+			}
+			return padSig ? `${compSig}#${padSig}` : compSig;
 		}
 		catch { return undefined; }
 	};
