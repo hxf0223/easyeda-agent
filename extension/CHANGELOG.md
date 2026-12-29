@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [1.29.0-dev.6] - 2026-12-29
+
+- 本地开发版快照（`offline-verified`，待现场复测，非正式对外发布）。
+- `fix(audit,pcb)`（`5d890084`）：
+  - `easyeda audit tail` 与 `readAuditRows` 移除 `bufio.Scanner` `1 MiB`/`4 MiB` 行长上限，改用流式读取与环形缓冲；`auditRow` 补充 `warnings`。
+  - `pcb.track.lock` 在发起任何 `modify()` 前预读导线精确几何，支持验证宿主自动合并共线线段（记录 `merged`），并保持 `#403` 丢锁/取整护栏。
+  - `writeHealth` 与 `easyeda audit cost` 共享 `daemon.EffectNotLandedFromResult`，将 `verified: false`、`saved: false`、非空 `failures` 与 `geometryChanged` 纳入假成功/效果失败统计并统计 `warnings`。
+  - `pcb.pour.rebuild`（逐个模式）在 `rebuilt < pours` 时报告 `unpoured` 与 `warnings`；`pcb.pour.create` 在边框已校验但 `poured=false` 时附带 `warnings`。
+  - `pcb.snapshot` 在无 WebCrypto（`crypto.subtle`）宿主下回退纯 JS `sha256BytesHex`，daemon `persistArtifacts` 兼容回填 `result.sha256` 空值。
+
 ## [1.29.0-dev.5] - 2026-12-29
 
 - 本地开发版快照（`offline-verified`，待现场复测，非正式对外发布）。
