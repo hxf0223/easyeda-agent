@@ -143,7 +143,7 @@ func runStartupSkillSync(parent context.Context, log io.Writer) {
 	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
 	defer cancel()
 	selfupdate.StartupSync(ctx, version.Version, func(format string, a ...any) {
-		fmt.Fprintf(log, "%s daemon: %s\n", daemon.Service, fmt.Sprintf(format, a...))
+		fmt.Fprintf(log, "%s %s daemon: %s\n", daemon.LogTimestamp(), daemon.Service, fmt.Sprintf(format, a...))
 	})
 }
 
@@ -317,11 +317,11 @@ func writeDaemonPID(log io.Writer) func() {
 		return func() {}
 	}
 	if err := os.MkdirAll(filepath.Dir(pidFile), 0755); err != nil {
-		fmt.Fprintf(log, "easyeda-agent: create pid dir: %v\n", err)
+		fmt.Fprintf(log, "%s easyeda-agent: create pid dir: %v\n", daemon.LogTimestamp(), err)
 		return func() {}
 	}
 	if err := os.WriteFile(pidFile, fmt.Appendf(nil, "%d\n", os.Getpid()), 0644); err != nil {
-		fmt.Fprintf(log, "easyeda-agent: write pid file %s: %v; check ownership/write permission of this file and its parent directory. Lifecycle commands use health/port identity instead.\n", pidFile, err)
+		fmt.Fprintf(log, "%s easyeda-agent: write pid file %s: %v; check ownership/write permission of this file and its parent directory. Lifecycle commands use health/port identity instead.\n", daemon.LogTimestamp(), pidFile, err)
 		return func() {}
 	}
 	return func() { _ = os.Remove(pidFile) }

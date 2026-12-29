@@ -149,8 +149,62 @@ func TestRunServesAndShutsDown(t *testing.T) {
 			if !strings.Contains(logBuf.String(), wantLine) {
 				t.Fatalf("startup log %q does not contain %q", logBuf.String(), wantLine)
 			}
+			assertLogLinesTimestamped(t, logBuf.String())
 		})
 	}
+}
+
+func assertLogLinesTimestamped(t *testing.T, output string) {
+	t.Helper()
+	lines := 0
+	for _, raw := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		lines++
+		fields := strings.Fields(line)
+		if _, err := time.Parse(LogTimeLayout, fields[0]); err != nil {
+			t.Fatalf("log line missing valid %s timestamp: %q (%v)", LogTimeLayout, line, err)
+		}
+	}
+	if lines == 0 {
+		t.Fatal("expected at least one daemon log line")
+	}
+}
+
+func TestServerLogLinesIncludeTimestamp(t *testing.T) {
+	port := freePort(t)
+	srv := New(Options{
+		Host:             "127.0.0.1",
+		PortStart:        port,
+		PortEnd:          port,
+		Version:          "1.29.0-dev.5",
+		Commit:           "1234abcd",
+		AutosaveDebounce: time.Second,
+	})
+
+	var logBuf bytes.Buffer
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Run(ctx, &logBuf)
+	}()
+
+	waitForHealth(t, fmt.Sprintf("http://127.0.0.1:%d/health", port))
+	srv.logf("runtime sample %d", 42)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned error on shutdown: %v", err)
+	}
+
+	got := logBuf.String()
+	for _, want := range []string{"listening on", "autosave on", "runtime sample 42", "shutting down"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("log output %q missing %q", got, want)
+		}
+	}
+	assertLogLinesTimestamped(t, got)
 }
 
 // freePort reserves an OS-assigned port, then releases it so the daemon can

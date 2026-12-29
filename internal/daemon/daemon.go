@@ -19,6 +19,15 @@ import (
 // talking to an easyeda-agent daemon rather than some other local server.
 const Service = "easyeda-agent"
 
+// LogTimeLayout is the RFC3339 millisecond local timestamp prefix on every
+// daemon log line (e.g. "2026-12-29T17:05:56.123+08:00").
+const LogTimeLayout = "2006-01-02T15:04:05.000Z07:00"
+
+// LogTimestamp returns the current local time formatted with LogTimeLayout.
+func LogTimestamp() string {
+	return time.Now().Format(LogTimeLayout)
+}
+
 // Lifecycle identifies an opt-in service owned through a live stdin pipe.
 // These public identifiers describe ownership; they are not authentication secrets.
 type Lifecycle struct {
@@ -159,13 +168,17 @@ func (s *Server) clientActionsInFlight(windowID string) int64 {
 	return counter.Load()
 }
 
-// logf writes a diagnostic line to the server log, if one is set.
-func (s *Server) logf(format string, args ...any) {
+func (s *Server) writeLogf(format string, args ...any) {
 	s.logMu.Lock()
 	defer s.logMu.Unlock()
 	if s.log != nil {
-		fmt.Fprintf(s.log, "%s daemon: "+format+"\n", append([]any{Service}, args...)...)
+		fmt.Fprintf(s.log, "%s "+format+"\n", append([]any{LogTimestamp()}, args...)...)
 	}
+}
+
+// logf writes a diagnostic line to the server log, if one is set.
+func (s *Server) logf(format string, args ...any) {
+	s.writeLogf("%s daemon: "+format, append([]any{Service}, args...)...)
 }
 
 // New builds a Server. It does not bind a port until Run is called.
@@ -310,18 +323,14 @@ func (s *Server) Run(ctx context.Context, log io.Writer) error {
 	if commit == "" {
 		commit = "unknown"
 	}
-	s.logMu.Lock()
-	fmt.Fprintf(log, "%s daemon %s (commit %s) listening on http://%s:%d (health: /health, connector: /eda, action: /action)\n", Service, ver, commit, s.opts.Host, port)
-	s.logMu.Unlock()
+	s.writeLogf("%s daemon %s (commit %s) listening on http://%s:%d (health: /health, connector: /eda, action: /action)", Service, ver, commit, s.opts.Host, port)
 	if s.autosave != nil {
 		s.logf("autosave on (debounce %s)", s.opts.AutosaveDebounce)
 	}
 
 	select {
 	case <-ctx.Done():
-		s.logMu.Lock()
-		fmt.Fprintf(log, "%s daemon shutting down\n", Service)
-		s.logMu.Unlock()
+		s.writeLogf("%s daemon shutting down", Service)
 		s.autosave.stop()
 		// Unblock connector read loops so their handlers return and Shutdown
 		// does not wait the full timeout on long-lived WebSockets.
