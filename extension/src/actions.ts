@@ -1421,6 +1421,74 @@ export const schematicDesignatorsList: Handler = async () => {
 // Wire guards consume part bodies, world-space pins and wire topology only.
 // SDK component.getAll() additionally hydrates three library records per object;
 // none of that metadata participates in these checks.
+export const schematicVisualSurveyRead: Handler = async (payload) => {
+	const rawParents = payload.parentIds;
+	let parentIds: string[] = [];
+	if (rawParents !== undefined && rawParents !== null) {
+		if (!Array.isArray(rawParents) || rawParents.some(id => typeof id !== 'string' || !id)) {
+			throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, 'parentIds must be an array of non-empty strings.');
+		}
+		parentIds = [...new Set(rawParents)].sort();
+	}
+	const rectangles = await eda.sch_PrimitiveRectangle.getAll();
+	const texts = await eda.sch_PrimitiveText.getAll();
+	if (!Array.isArray(rectangles) || !Array.isArray(texts)) {
+		throw new ActionError(ErrorCodes.EDA_CALL_FAILED, 'graphics inventory unavailable');
+	}
+	const rs = rectangles.map(r => ({
+		id: r.getState_PrimitiveId(),
+		x: r.getState_TopLeftX(),
+		y: r.getState_TopLeftY(),
+		width: r.getState_Width(),
+		height: r.getState_Height(),
+		rotation: r.getState_Rotation(),
+		cornerRadius: r.getState_CornerRadius(),
+		color: r.getState_Color(),
+		lineWidth: r.getState_LineWidth(),
+		lineType: r.getState_LineType(),
+		fillStyle: r.getState_FillStyle(),
+		fillColor: r.getState_FillColor(),
+	}));
+	const ts: Array<Record<string, unknown>> = [];
+	for (const t of texts) {
+		const id = t.getState_PrimitiveId();
+		ts.push({
+			id,
+			content: t.getState_Content(),
+			x: t.getState_X(),
+			y: t.getState_Y(),
+			rotation: t.getState_Rotation(),
+			color: t.getState_TextColor(),
+			fontSize: t.getState_FontSize(),
+			alignMode: t.getState_AlignMode(),
+			bold: t.getState_Bold(),
+			italic: t.getState_Italic(),
+			underLine: t.getState_UnderLine(),
+			bbox: await eda.sch_Primitive.getPrimitivesBBox([id]),
+		});
+	}
+	const designators: Array<Record<string, unknown>> = [];
+	for (const parentId of parentIds) {
+		const attrs = await eda.sch_PrimitiveAttribute.getAll(parentId);
+		if (!Array.isArray(attrs)) {
+			throw new ActionError(ErrorCodes.EDA_CALL_FAILED, `designator inventory unavailable: ${parentId}`);
+		}
+		for (const a of attrs) {
+			if (a.getState_Key() !== 'Designator') continue;
+			const id = a.getState_PrimitiveId();
+			designators.push({
+				id,
+				parentId: a.getState_ParentPrimitiveId(),
+				key: a.getState_Key(),
+				value: a.getState_Value(),
+				visible: a.getState_ValueVisible(),
+				bbox: await eda.sch_Primitive.getPrimitivesBBox([id]),
+			});
+		}
+	}
+	return { result: { rectangles: rs, texts: ts, designators } };
+};
+
 export const schematicGeometryRead: Handler = async () => {
 	const kind = 'part' as Parameters<typeof eda.sch_PrimitiveComponent.getAllPrimitiveId>[0];
 	const ids = await eda.sch_PrimitiveComponent.getAllPrimitiveId(kind, false);
@@ -9588,7 +9656,7 @@ export const schematicPinDisconnect: Handler = async (payload) => {
 
 	if (stubWires.length === 0) {
 		throw new ActionError(
-			ErrorCodes.EDA_CALL_FAILED,
+			ErrorCodes.PRECONDITION_REFUSED,
 			'No stub wire found on the target pin — nothing to disconnect (already clean?).',
 		);
 	}
@@ -18815,6 +18883,7 @@ const HANDLERS: Record<string, Handler> = {
 	'schematic.titleblock.modify': schematicTitleBlockModify,
 	'schematic.components.list': schematicComponentsList,
 	'schematic.geometry.read': schematicGeometryRead,
+	'schematic.visual_survey.read': schematicVisualSurveyRead,
 	'schematic.attribute.inspect': schematicAttributeInspect,
 	'schematic.attribute.move': payload => moveSchematicAttribute(payload, attribute => schAttributeStateRecord(attribute, readCurrentNativePageAttributes)),
 	'schematic.designators.list': schematicDesignatorsList,

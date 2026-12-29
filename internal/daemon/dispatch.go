@@ -385,7 +385,15 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	if resp.OK {
 		s.maybeAutosave(&req, resp, autosaveMark)
 	}
-	s.audit.Append(fromResponse(started, &req, resp))
+	entry := fromResponse(started, &req, resp)
+	if !entry.OK || entry.DurationMs >= 1000 {
+		if entry.OK {
+			s.logf("action %s %s ok=true dur=%dms", req.ID, req.Action, entry.DurationMs)
+		} else {
+			s.logf("action %s %s ok=false dur=%dms code=%s", req.ID, req.Action, entry.DurationMs, entry.ErrorCode)
+		}
+	}
+	s.audit.Append(entry)
 	writeJSON(w, http.StatusOK, resp)
 }
 

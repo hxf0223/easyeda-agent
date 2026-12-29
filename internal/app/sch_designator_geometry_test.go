@@ -3,7 +3,10 @@ package app
 import (
 	"encoding/json"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -234,5 +237,80 @@ func TestDesignatorSurveyReadsPerParentAndFiltersBeforeBBox(t *testing.T) {
 	measure := strings.LastIndex(js, "getPrimitivesBBox([id])});")
 	if filter < 0 || measure < filter {
 		t.Fatal("must exclude property text before measuring")
+	}
+}
+
+func TestLiveSchFrameCollisionPrefersVisualSurveyAndFallsBack(t *testing.T) {
+	run := func(t *testing.T, unknownAction bool) (actions []string, findings []checkFinding) {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				_, _ = w.Write([]byte(`{"service":"easyeda-agent","windows":[{"windowId":"w1","context":{"projectUuid":"p1","documentUuid":"d1","documentType":"schematic"}}]}`))
+				return
+			}
+			var req struct {
+				Action  string         `json:"action"`
+				Payload map[string]any `json:"payload"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			actions = append(actions, req.Action)
+			ctx := map[string]any{"projectUuid": "p1", "documentUuid": "d1", "documentType": "schematic"}
+			switch req.Action {
+			case "document.current":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok": true, "context": ctx,
+					"result": map[string]any{"uuid": "d1", "documentType": "schematic", "parentProjectUuid": "p1"},
+				})
+			case "schematic.visual_survey.read":
+				if unknownAction {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"ok": false, "context": ctx,
+						"error": map[string]any{"code": "UNKNOWN_ACTION", "message": "unknown action: schematic.visual_survey.read"},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok": true, "context": ctx,
+					"result": map[string]any{"rectangles": []any{}, "texts": []any{}, "designators": []any{}},
+				})
+			case "debug.exec_js":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok": true, "context": ctx,
+					"result": map[string]any{"value": map[string]any{"rectangles": []any{}, "texts": []any{}, "designators": []any{}}},
+				})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "context": ctx, "result": map[string]any{}})
+			}
+		}))
+		defer srv.Close()
+		host, portStr, _ := strings.Cut(strings.TrimPrefix(srv.URL, "http://"), ":")
+		port, _ := strconv.Atoi(portStr)
+		cfg := &appConfig{host: host, ports: strconv.Itoa(port) + "-" + strconv.Itoa(port), doc: "d1"}
+		findings = liveSchFrameCollisionFindings(cfg, "w1", nil, nil)
+		return actions, findings
+	}
+
+	acts, findings := run(t, false)
+	if len(findings) != 0 {
+		t.Fatalf("expected clean visual survey, got %+v", findings)
+	}
+	for _, a := range acts {
+		if a == "debug.exec_js" {
+			t.Fatalf("must not invoke debug.exec_js when schematic.visual_survey.read is supported; actions=%v", acts)
+		}
+	}
+
+	actsFallback, findingsFallback := run(t, true)
+	if len(findingsFallback) != 0 {
+		t.Fatalf("expected clean fallback visual survey, got %+v", findingsFallback)
+	}
+	sawFallback := false
+	for _, a := range actsFallback {
+		if a == "debug.exec_js" {
+			sawFallback = true
+		}
+	}
+	if !sawFallback {
+		t.Fatalf("expected debug.exec_js fallback on UNKNOWN_ACTION; actions=%v", actsFallback)
 	}
 }

@@ -35,6 +35,7 @@ import { armDeadline, sweepDeadlines, type DeadlineHandle } from './deadlines';
 import { buildContextFrame, hostUserAgent, readEasyEdaVersion } from './eda-context';
 import { runAction } from './actions';
 import { createWebSocketId } from './transport-identity';
+import { recordConnectorDiag } from './connector-logs';
 import { startWatchdogClock, type WatchdogClock } from './watchdog-clock';
 import {
 	ActionError,
@@ -894,6 +895,7 @@ function sendFrame(frame: unknown): void {
  * all. The WebSocket send is kept as the online path (daemon-side log frames).
  */
 function diag(msg: string): void {
+	recordConnectorDiag('info', msg);
 	try {
 		eda.sys_Log.add(`[easyeda-agent] ${msg}`);
 	}
@@ -1100,6 +1102,7 @@ async function handleRequest(request: RequestFrame): Promise<void> {
 		version: request.version ?? PROTOCOL_VERSION,
 	};
 
+	const startedAt = Date.now();
 	// 入队是**同步**发生的(submit 在第一个 await 之前就把任务挂上了链),
 	// 所以入队顺序 === 消息到达顺序。这一点是整个 happens-before 的地基:
 	// 换成先 await 再入队,FIFO 立刻退化回原来的并发。
@@ -1110,6 +1113,7 @@ async function handleRequest(request: RequestFrame): Promise<void> {
 		holdAfterAbandon: mustHoldAfterAbandon(request.action),
 		run: () => runAction(request.action, request.payload),
 	});
+	const durMs = Math.max(0, Date.now() - startedAt);
 
 	let response: ResponseFrame;
 	switch (outcome.status) {
@@ -1174,6 +1178,17 @@ async function handleRequest(request: RequestFrame): Promise<void> {
 	}
 	if (outcome.stamp.abandonedIds !== undefined && outcome.stamp.abandonedIds.length > 0) {
 		response.abandonedIds = outcome.stamp.abandonedIds;
+	}
+
+	if (response.ok) {
+		if (durMs >= 1000) {
+			recordConnectorDiag('warn', `slow action id=${request.id} action=${request.action} dur=${durMs}ms`);
+		}
+	}
+	else {
+		const errCode = response.error?.code ?? 'UNKNOWN';
+		const errMsg = String(response.error?.message ?? '').slice(0, 240);
+		recordConnectorDiag('error', `action failed id=${request.id} action=${request.action} code=${errCode} dur=${durMs}ms msg=${errMsg}`);
 	}
 
 	sendFrame(response);

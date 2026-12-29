@@ -7406,3 +7406,62 @@ test('pcb.pour.rebuild all mode, pcb.drc.rules padPairGroups, and waitConsistent
 	}
 	finally { delete (globalThis as any).eda; }
 });
+
+test('schematic.pin.disconnect refuses clean pin with PRECONDITION_REFUSED', async t => {
+	installDisconnectStub();
+	t.after(() => { delete (globalThis as any).eda; });
+	(globalThis as any).eda.sch_PrimitiveWire.getAll = async () => [];
+	await assert.rejects(
+		() => schematicPinDisconnect({ pinX: 100, pinY: 100 }),
+		(err: any) => err?.code === 'PRECONDITION_REFUSED' && /No stub wire found/i.test(err?.message ?? ''),
+	);
+});
+
+test('schematic.visual_survey.read returns rectangles, texts, and Designator bboxes for empty/null/non-empty parentIds', async t => {
+	const g = globalThis as any, prev = g.eda;
+	t.after(() => { g.eda = prev; });
+	const attrCalls: string[] = [];
+	g.eda = {
+		sch_PrimitiveRectangle: {
+			getAll: async () => [{
+				getState_PrimitiveId: () => 'r1',
+				getState_TopLeftX: () => 10, getState_TopLeftY: () => 100,
+				getState_Width: () => 80, getState_Height: () => 50,
+				getState_Rotation: () => 0, getState_CornerRadius: () => 0,
+				getState_Color: () => '#AA00AA', getState_LineWidth: () => 1,
+				getState_LineType: () => 0, getState_FillStyle: () => 'None', getState_FillColor: () => 'none',
+			}],
+		},
+		sch_PrimitiveText: {
+			getAll: async () => [{
+				getState_PrimitiveId: () => 't1',
+				getState_Content: () => 'MCU', getState_X: () => 20, getState_Y: () => 95,
+				getState_Rotation: () => 0, getState_TextColor: () => '#AA00AA',
+				getState_FontSize: () => 12, getState_AlignMode: () => 0,
+				getState_Bold: () => false, getState_Italic: () => false, getState_UnderLine: () => false,
+			}],
+		},
+		sch_PrimitiveAttribute: {
+			getAll: async (parentId: string) => {
+				attrCalls.push(parentId);
+				return [
+					{ getState_Key: () => 'Value', getState_PrimitiveId: () => 'a-val' },
+					{ getState_Key: () => 'Designator', getState_PrimitiveId: () => 'a-des', getState_ParentPrimitiveId: () => parentId, getState_Value: () => 'U1', getState_ValueVisible: () => true },
+				];
+			},
+		},
+		sch_Primitive: {
+			getPrimitivesBBox: async (ids: string[]) => ({ minX: 1, minY: 2, maxX: 3, maxY: 4, id: ids[0] }),
+		},
+	};
+	const resNull: any = (await runAction('schematic.visual_survey.read', { parentIds: null })).result;
+	assert.equal(resNull.rectangles.length, 1);
+	assert.equal(resNull.texts.length, 1);
+	assert.deepEqual(resNull.designators, []);
+	const resEmpty: any = (await runAction('schematic.visual_survey.read', { parentIds: [] })).result;
+	assert.deepEqual(resEmpty.designators, []);
+	const resFull: any = (await runAction('schematic.visual_survey.read', { parentIds: ['u1', 'u1'] })).result;
+	assert.deepEqual(attrCalls, ['u1']);
+	assert.equal(resFull.designators.length, 1);
+	assert.equal(resFull.designators[0].value, 'U1');
+});

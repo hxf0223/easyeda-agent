@@ -337,6 +337,16 @@ func AllActions() []ActionSpec {
 			Outputs:     []string{"scope", "components (parts only)", "count", "wires", "wiresAvailable"},
 		},
 		{
+			Name: "schematic.visual_survey.read", Access: accessDocumentRead,
+			Domain:      DomainSchematic,
+			Phase:       1,
+			Mutates:     false,
+			NeedsWindow: true,
+			Description: "Read current-page rectangles, free texts (with bboxes), and per-parent Designator attribute geometries (with bboxes) for module-frame and label collision checks without debug.exec_js.",
+			Inputs:      []string{"parentIds (optional string[]; component primitiveIds whose Designator attributes should be measured)"},
+			Outputs:     []string{"rectangles", "texts", "designators"},
+		},
+		{
 			Name: "schematic.attribute.inspect", Access: accessDocumentRead,
 			Domain:      DomainSchematic,
 			Phase:       1,

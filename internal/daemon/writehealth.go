@@ -795,9 +795,43 @@ func (t *writeHealthTracker) annotateDegraded(req *protocol.Request, resp *proto
 	if len(h.DegradedActions) > 0 {
 		deg["degradedActions"] = h.DegradedActions
 	}
+	windowTriggered := (h.Samples >= writeHealthMinSamples && h.FailureRate >= writeHealthDegradedRate) ||
+		h.ConsecutiveFailures >= writeHealthConsecFails
+	var advice string
+	if !windowTriggered && len(h.DegradedActions) > 0 {
+		worstName := ""
+		var worst ActionWriteHealth
+		for _, name := range h.DegradedActions {
+			a, ok := h.Actions[name]
+			if !ok {
+				continue
+			}
+			if worstName == "" ||
+				a.FailureRate > worst.FailureRate ||
+				(a.FailureRate == worst.FailureRate && a.ConsecutiveFailures > worst.ConsecutiveFailures) ||
+				(a.FailureRate == worst.FailureRate && a.ConsecutiveFailures == worst.ConsecutiveFailures && name < worstName) {
+				worstName = name
+				worst = a
+			}
+		}
+		if worstName != "" {
+			deg["worstAction"] = worstName
+			deg["worstActionFailureRate"] = worst.FailureRate
+			deg["worstActionConsecutiveFailures"] = worst.ConsecutiveFailures
+			advice = fmt.Sprintf(
+				"connector looks DEGRADED under load (action %s EFFECT failure rate %.0f%%, %d consecutive failures; window overall %.0f%%)",
+				worstName, worst.FailureRate*100, worst.ConsecutiveFailures, h.FailureRate*100,
+			)
+		}
+	}
+	if advice == "" {
+		advice = fmt.Sprintf(
+			"connector looks DEGRADED under load (recent EFFECT failure rate %.0f%%, %d consecutive failures)",
+			h.FailureRate*100, h.ConsecutiveFailures,
+		)
+	}
 	resp.Result["degraded"] = deg
 
-	advice := "connector looks DEGRADED under load (recent EFFECT failure rate %.0f%%, %d consecutive failures)"
 	switch {
 	case fakeSuccess:
 		advice += " — this call returned ok but the connector's own re-read proves part of it did NOT land (假成功): treat it as a failed write, re-read and re-apply the missing part"
@@ -809,7 +843,7 @@ func (t *writeHealthTracker) annotateDegraded(req *protocol.Request, resp *proto
 	if len(h.DegradedActions) > 0 {
 		advice += fmt.Sprintf(". Worst road(s): %s", strings.Join(h.DegradedActions, ", "))
 	}
-	resp.Warnings = append(resp.Warnings, fmt.Sprintf(advice, h.FailureRate*100, h.ConsecutiveFailures))
+	resp.Warnings = append(resp.Warnings, advice)
 }
 
 // dispatchFn matches (*conn).dispatch — injected so the retry protocol is

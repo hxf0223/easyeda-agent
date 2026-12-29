@@ -204,6 +204,8 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(data, &typed)
 		if typed.Type == protocol.TypePing {
 			watcher.markPing()
+		} else if typed.Type == protocol.TypeResponse {
+			s.logResponseFrameSummary(remote, data)
 		} else {
 			preview := string(data)
 			if len(preview) > 80 {
@@ -213,6 +215,40 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 		s.handleFrame(ctx, c, data)
 	}
+}
+
+// logResponseFrameSummary logs a structured summary for connector response
+// frames so error codes and truncated messages stay legible in daemon.log
+// without dumping raw oversized JSON payloads.
+func (s *Server) logResponseFrameSummary(remote string, data []byte) {
+	var summary struct {
+		ID    string `json:"id"`
+		OK    bool   `json:"ok"`
+		Error *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(data, &summary); err != nil {
+		s.logf("connector %s resp (%d bytes): <unparseable>", remote, len(data))
+		return
+	}
+	if summary.OK {
+		s.logf("connector %s resp id=%s ok=true bytes=%d", remote, summary.ID, len(data))
+		return
+	}
+	code := "UNKNOWN"
+	msg := ""
+	if summary.Error != nil {
+		if summary.Error.Code != "" {
+			code = summary.Error.Code
+		}
+		msg = summary.Error.Message
+		if r := []rune(msg); len(r) > 240 {
+			msg = string(r[:240]) + "…"
+		}
+	}
+	s.logf("connector %s resp id=%s ok=false bytes=%d code=%s msg=%s", remote, summary.ID, len(data), code, msg)
 }
 
 // handleFrame decodes one connector frame by its "type" discriminator and acts

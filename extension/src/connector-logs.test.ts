@@ -1,7 +1,7 @@
 /// <reference types="@jlceda/pro-api-types" />
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readConnectorLogs } from './connector-logs';
+import { readConnectorLogs, recordConnectorDiag, resetConnectorDiagForTest } from './connector-logs';
 
 test('connector diagnostics are bounded, detached and exclude unrelated log messages', async () => {
 	const rows = [{ timestamp: 1, type: 'info', message: 'private project message' },
@@ -23,4 +23,32 @@ test('connector diagnostics refuse missing or malformed observations and bound e
 	await assert.rejects(readConnectorLogs(3), /incomplete/);
 	(globalThis as any).eda.sys_Log.sort = async () => [{ timestamp: 1, type: 'info', message: '[easyeda-agent] ' + 'x'.repeat(3000) }];
 	assert.equal((await readConnectorLogs(1))[0].message.length, 2000);
+});
+
+test('connector diagnostics merge runtime ring buffer with sys_Log, deduplicate, and bound to 200 entries', async t => {
+	t.after(() => resetConnectorDiagForTest());
+	resetConnectorDiagForTest();
+	const realNow = Date.now;
+	let tick = 1000;
+	t.mock.method(Date, 'now', () => tick++);
+	t.after(() => { Date.now = realNow; });
+	(globalThis as any).eda = {
+		sys_Log: {
+			sort: async () => [
+				{ timestamp: 999, type: 'info', message: '[easyeda-agent] lifecycle start' },
+				{ timestamp: 1000, type: 'error', message: '[easyeda-agent] action failed dup' },
+			],
+		},
+	};
+	recordConnectorDiag('error', 'action failed dup');
+	recordConnectorDiag('warn', 'slow action id=req_1 action=pcb.import_changes dur=1500ms');
+	const merged = await readConnectorLogs(10);
+	assert.equal(merged.length, 3);
+	assert.equal(merged[0].message, '[easyeda-agent] lifecycle start');
+	assert.equal(merged[1].message, '[easyeda-agent] action failed dup');
+	assert.equal(merged[2].type, 'warn');
+	for (let i = 0; i < 250; i++) recordConnectorDiag('info', `entry-${i}`);
+	const capped = await readConnectorLogs(100);
+	assert.equal(capped.length, 100);
+	assert.equal(capped[capped.length - 1].message, '[easyeda-agent] entry-249');
 });

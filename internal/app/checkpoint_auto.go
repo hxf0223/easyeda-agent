@@ -20,6 +20,14 @@ var checkpointNavigation = map[string]bool{
 	"schematic.page.create": true, "schematic.page.delete": true,
 }
 
+// checkpointExempt lists catalog-mutating actions that do not alter schematic
+// page content (saving/closing/opening), so they must not capture redundant
+// document.source.get snapshots.
+var checkpointExempt = map[string]bool{
+	"schematic.save": true, "pcb.save": true,
+	"document.close": true, "document.open": true,
+}
+
 type checkpointState struct {
 	mu      sync.Mutex
 	settled map[string]bool // window → the active page is known and handled
@@ -41,7 +49,7 @@ func autoCheckpoint(cfg *appConfig, action, window string, payload any) {
 	if checkpointNavigation[action] {
 		delete(st.settled, window)
 	}
-	skip := st.busy || os.Getenv(envCheckpoint) == "off" || !actionMutates(action) || payloadIsDryRun(payload) || st.settled[window]
+	skip := st.busy || os.Getenv(envCheckpoint) == "off" || !actionMutates(action) || checkpointExempt[action] || payloadIsDryRun(payload) || st.settled[window]
 	if !skip {
 		st.busy = true // the reads below re-enter postAction
 	}

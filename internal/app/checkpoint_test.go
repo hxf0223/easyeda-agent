@@ -251,9 +251,12 @@ func TestAutoCheckpointRecordsThePageOnceBeforeTheFirstWrite(t *testing.T) {
 		docType, mode string
 		action        [2]any
 	}{
-		"disabled": {"schematic", "off", write},
-		"dry run":  {"schematic", "", [2]any{"schematic.text.create", map[string]any{"dryRun": true}}},
-		"pcb page": {"pcb", "", write},
+		"disabled":       {"schematic", "off", write},
+		"dry run":        {"schematic", "", [2]any{"schematic.text.create", map[string]any{"dryRun": true}}},
+		"pcb page":       {"pcb", "", write},
+		"schematic save": {"schematic", "", [2]any{"schematic.save", nil}},
+		"document close": {"schematic", "", [2]any{"document.close", map[string]any{"uuid": "d"}}},
+		"document open":  {"schematic", "", [2]any{"document.open", map[string]any{"uuid": "d"}}},
 	} {
 		if _, entries = run(t, tc.docType, tc.mode, tc.action); len(entries) != 0 {
 			t.Errorf("%s recorded a checkpoint: %+v", name, entries)

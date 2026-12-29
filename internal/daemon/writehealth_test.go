@@ -791,3 +791,49 @@ func TestWriteHealthReportsLastFailureError(t *testing.T) {
 		t.Fatalf("error message must be bounded to 300 runes + ellipsis, got %d", len(got))
 	}
 }
+
+func TestWriteHealthAnnotateDegradedReportsWorstActionMetrics(t *testing.T) {
+	tr := newWriteHealthTracker()
+	// Fill a 20-sample mixed window with 17 ok calls (including 2 ok disconnects so
+	// the per-action bucket meets writeHealthActionMinSamples=5) + 3 disconnect
+	// failures separated by reads so window FailureRate=0.15 and window
+	// ConsecutiveFailures=1, while schematic.pin.disconnect has 60% / 3 consecutive failures.
+	for i := 0; i < 9; i++ {
+		tr.observe("w1", outcome{Action: "document.current", OK: true})
+	}
+	for i := 0; i < 2; i++ {
+		tr.observe("w1", outcome{Action: "schematic.pin.disconnect", OK: true})
+	}
+	for i := 0; i < 3; i++ {
+		tr.observe("w1", outcome{Action: "schematic.pin.disconnect", OK: false, ErrorCode: "EDA_CALL_FAILED"})
+		tr.observe("w1", outcome{Action: "document.current", OK: true})
+		tr.observe("w1", outcome{Action: "schematic.pages.list", OK: true})
+	}
+	resp := failResp("r", "EDA_CALL_FAILED")
+	tr.annotateDegraded(&protocol.Request{
+		Envelope: protocol.Envelope{ID: "r", WindowID: "w1"},
+		Action:   "schematic.pin.disconnect",
+	}, resp)
+	deg, _ := resp.Result["degraded"].(map[string]any)
+	if deg == nil || deg["degraded"] != true {
+		t.Fatalf("expected degraded annotation, got %+v", resp.Result)
+	}
+	if deg["worstAction"] != "schematic.pin.disconnect" || deg["worstActionFailureRate"] != 0.6 || deg["worstActionConsecutiveFailures"] != 3 {
+		t.Fatalf("unexpected worstAction metrics: %+v", deg)
+	}
+	joined := strings.Join(resp.Warnings, "\n")
+	if !strings.Contains(joined, "action schematic.pin.disconnect EFFECT failure rate 60%, 3 consecutive failures; window overall 15%") {
+		t.Fatalf("warning must report worst-action metrics and window overall, got: %s", joined)
+	}
+}
+
+func TestWriteHealthDisconnectPreconditionRefusedStaysHealthy(t *testing.T) {
+	tr := newWriteHealthTracker()
+	for i := 0; i < 10; i++ {
+		tr.observe("w1", outcome{Action: "schematic.pin.disconnect", OK: false, ErrorCode: "PRECONDITION_REFUSED"})
+	}
+	h := tr.snapshot("w1")
+	if h.Degraded || h.Samples != 0 || h.Failures != 0 {
+		t.Fatalf("PRECONDITION_REFUSED disconnect calls must not degrade health: %+v", h)
+	}
+}

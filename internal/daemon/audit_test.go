@@ -1,9 +1,11 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -130,5 +132,63 @@ func TestAudit_EnvDirOverride(t *testing.T) {
 	explicit := t.TempDir()
 	if got := newAuditWriter(explicit).Dir(); got != explicit {
 		t.Fatalf("explicit dir = %q, want %q (must win over %s)", got, explicit, EnvAuditDir)
+	}
+}
+
+func TestCompactAuditResultAndResponseLogSummary(t *testing.T) {
+	// 1) document.source.get prunes source body without mutating original response map.
+	srcResp := map[string]any{
+		"source":       strings.Repeat("x", 1024),
+		"bytes":        1024,
+		"sha256":       "abc",
+		"verified":     true,
+		"incomplete":   false,
+		"availability": map[string]any{"getDocumentSource": true},
+	}
+	compactedSrc := compactAuditResult("document.source.get", srcResp)
+	if _, stillHas := srcResp["source"]; !stillHas {
+		t.Fatal("compactAuditResult must NOT mutate original response map")
+	}
+	if _, has := compactedSrc["source"]; has {
+		t.Fatal("document.source.get audit entry must omit raw source")
+	}
+	if compactedSrc["bytes"] != 1024 || compactedSrc["sha256"] != "abc" || compactedSrc["verified"] != true {
+		t.Fatalf("metadata dropped: %+v", compactedSrc)
+	}
+
+	// 2) Oversized non-whitelisted slice is summarized; EffectNotLandedFromResult fields stay intact.
+	bigItems := make([]any, 0, 200)
+	for i := 0; i < 200; i++ {
+		bigItems = append(bigItems, map[string]any{"pad": strings.Repeat("a", 256)})
+	}
+	pcbResp := map[string]any{
+		"lines":      bigItems,
+		"verified":   false,
+		"partial":    true,
+		"notApplied": []string{"x"},
+		"failures":   []string{"f1"},
+		"saved":      false,
+	}
+	compactedPcb := compactAuditResult("pcb.line.list", pcbResp)
+	trunc, ok := compactedPcb["lines"].(map[string]any)
+	if !ok || trunc["_auditTruncated"] != true || trunc["count"] != 200 {
+		t.Fatalf("expected truncated summary for lines, got %+v", compactedPcb["lines"])
+	}
+	if !EffectNotLandedFromResult(compactedPcb) {
+		t.Fatal("compacted audit result must preserve EffectNotLandedFromResult evidence")
+	}
+	if len(pcbResp["lines"].([]any)) != 200 {
+		t.Fatal("original pcbResp slice must stay intact")
+	}
+
+	// 3) logResponseFrameSummary prints full error code and message (not 80-byte raw JSON truncation).
+	var buf bytes.Buffer
+	s := New(Options{})
+	s.log = &buf
+	rawFail := `{"type":"response","id":"req_283","version":"v1","ok":false,"error":{"code":"EDA_CALL_FAILED","message":"Schematic replacement failed during phase replacement-restore"}}`
+	s.logResponseFrameSummary("127.0.0.1:52918", []byte(rawFail))
+	got := buf.String()
+	if !strings.Contains(got, "id=req_283 ok=false") || !strings.Contains(got, "code=EDA_CALL_FAILED") || !strings.Contains(got, "replacement-restore") {
+		t.Fatalf("response summary lost diagnostic detail: %q", got)
 	}
 }

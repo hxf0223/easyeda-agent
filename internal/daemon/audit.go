@@ -118,6 +118,76 @@ func (a *auditWriter) Path(day time.Time) string {
 // Dir returns the audit directory the writer is using.
 func (a *auditWriter) Dir() string { return a.dir }
 
+const auditMaxFieldBytes = 32 * 1024
+
+// auditPreservedFields are always kept verbatim in audit JSONL so
+// EffectNotLandedFromResult, audit cost, and audit export keep full fidelity.
+var auditPreservedFields = map[string]bool{
+	"ok": true, "verified": true, "partial": true, "saved": true,
+	"deleted": true, "disconnected": true,
+	"survivedTotal": true, "survived": true, "survivedIds": true,
+	"notApplied": true, "failures": true, "geometryChanged": true,
+	"primitiveId": true, "primitiveIds": true,
+	"passed": true, "count": true, "total": true,
+	"rebuilt": true, "unpoured": true,
+	"imported": true, "noChanges": true, "directApplied": true, "confirm": true,
+	"degraded": true, "artifactId": true, "artifactPath": true,
+	"bytes": true, "sha256": true, "summary": true,
+	"warnings": true, "errors": true, "connectorLogs": true,
+}
+
+// compactAuditResult returns a shallow pruned copy of result for audit logging
+// without ever mutating the response sent back to the CLI caller.
+func compactAuditResult(action string, result map[string]any) map[string]any {
+	if len(result) == 0 {
+		return result
+	}
+	var out map[string]any
+	ensureCopy := func() {
+		if out != nil {
+			return
+		}
+		out = make(map[string]any, len(result)+1)
+		for k, v := range result {
+			out[k] = v
+		}
+	}
+	if action == "document.source.get" {
+		if _, hasSource := result["source"]; hasSource {
+			ensureCopy()
+			delete(out, "source")
+			out["_auditPruned"] = []string{"source"}
+		}
+	}
+	for k, v := range result {
+		if auditPreservedFields[k] || (action == "document.source.get" && k == "source") {
+			continue
+		}
+		if v == nil {
+			continue
+		}
+		b, err := json.Marshal(v)
+		if err != nil || len(b) <= auditMaxFieldBytes {
+			continue
+		}
+		ensureCopy()
+		switch c := v.(type) {
+		case []any:
+			out[k] = map[string]any{"_auditTruncated": true, "count": len(c)}
+		case []map[string]any:
+			out[k] = map[string]any{"_auditTruncated": true, "count": len(c)}
+		case []string:
+			out[k] = map[string]any{"_auditTruncated": true, "count": len(c)}
+		default:
+			out[k] = map[string]any{"_auditTruncated": true, "bytes": len(b)}
+		}
+	}
+	if out != nil {
+		return out
+	}
+	return result
+}
+
 // fromResponse builds an auditEntry from the dispatched request and the
 // connector's response (or daemon-local error). started is the wall-clock
 // at which the daemon accepted the action.
@@ -134,7 +204,7 @@ func fromResponse(started time.Time, req *protocol.Request, resp *protocol.Respo
 	}
 	if resp != nil {
 		e.OK = resp.OK
-		e.Result = resp.Result
+		e.Result = compactAuditResult(req.Action, resp.Result)
 		e.Warnings = resp.Warnings
 		e.Context = resp.Context
 		e.MutationContext = resp.MutationContext

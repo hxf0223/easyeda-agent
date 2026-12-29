@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -47,10 +48,29 @@ func schFrameCollisionFindings(s schFrameSurvey) []checkFinding {
 func liveSchFrameCollisionFindings(cfg *appConfig, window string, comps []layoutComp, wires []schGroupWire) []checkFinding {
 	pinned, win, doc, err := pinZonePage(cfg, window)
 	if err == nil {
-		var value map[string]any
-		value, err = execAutolayoutZoneJS(pinned, win, doc, "visual-survey", buildSchVisualSurveyJS(comps))
-		if err == nil {
-			return schVisualSurveyFindings(value, comps, wires)
+		parentIDs := []string{}
+		for _, c := range comps {
+			if c.ComponentType == "part" && c.ID != "" {
+				parentIDs = append(parentIDs, c.ID)
+			}
+		}
+		sort.Strings(parentIDs)
+		res, rerr := requestAction(pinned, "schematic.visual_survey.read", win, map[string]any{"parentIds": parentIDs})
+		if rerr == nil && res != nil && res.Result != nil {
+			return schVisualSurveyFindings(res.Result, comps, wires)
+		}
+		// Fallback to legacy debug.exec_js only when talking to an older connector
+		// that does not register schematic.visual_survey.read yet.
+		var ae *actionError
+		isUnknown := rerr != nil && ((errors.As(rerr, &ae) && ae.Code == "UNKNOWN_ACTION") || strings.Contains(rerr.Error(), "UNKNOWN_ACTION"))
+		if isUnknown {
+			var value map[string]any
+			value, err = execAutolayoutZoneJS(pinned, win, doc, "visual-survey", buildSchVisualSurveyJS(comps))
+			if err == nil {
+				return schVisualSurveyFindings(value, comps, wires)
+			}
+		} else if rerr != nil {
+			err = rerr
 		}
 	}
 	return []checkFinding{{Type: "partition-geometry-unavailable", Level: "ERROR", Message: fmt.Sprintf("live visual check could not run: %v", err)}}
