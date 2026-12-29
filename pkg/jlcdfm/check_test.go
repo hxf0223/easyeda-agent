@@ -1,6 +1,7 @@
 package jlcdfm
 
 import (
+	"encoding/json"
 	"testing"
 )
 
@@ -198,5 +199,56 @@ func TestNormalizeEIAPackage(t *testing.T) {
 		if got := NormalizeEIAPackage(in); got != want {
 			t.Errorf("NormalizeEIAPackage(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestBoardInput_JSONRoundTripPreservesCoordinates(t *testing.T) {
+	in := BoardInput{
+		Tracks: []Track{
+			{ID: "t1", Net: "SIG", Layer: 1, X1: 1.25, Y1: 2.5, X2: 3.75, Y2: 4.5, WidthMM: 0.2},
+		},
+		Vias: []Via{
+			{ID: "v1", Net: "GND", X: 5.25, Y: 6.75, DrillMM: 0.3, DiameterMM: 0.6},
+		},
+		Silk: []SilkText{
+			{ID: "s1", Text: "R1", Layer: 3, X: 7.5, Y: 8.25, HeightMM: 1.0, StrokeMM: 0.18, Visible: true},
+		},
+	}
+
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+
+	var doc struct {
+		Tracks []map[string]any `json:"tracks"`
+		Vias   []map[string]any `json:"vias"`
+		Silk   []map[string]any `json:"silk"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("json.Unmarshal raw map: %v", err)
+	}
+	if got := doc.Tracks[0]; got["x1"] != 1.25 || got["y1"] != 2.5 || got["x2"] != 3.75 || got["y2"] != 4.5 {
+		t.Fatalf("unexpected track json keys/values: %+v", got)
+	}
+	if got := doc.Vias[0]; got["x"] != 5.25 || got["y"] != 6.75 {
+		t.Fatalf("unexpected via json keys/values: %+v", got)
+	}
+	if got := doc.Silk[0]; got["x"] != 7.5 || got["y"] != 8.25 {
+		t.Fatalf("unexpected silk json keys/values: %+v", got)
+	}
+
+	var out BoardInput
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("json.Unmarshal BoardInput: %v", err)
+	}
+	if out.Tracks[0] != in.Tracks[0] {
+		t.Fatalf("track round-trip mismatch: got %+v, want %+v", out.Tracks[0], in.Tracks[0])
+	}
+	if out.Vias[0] != in.Vias[0] {
+		t.Fatalf("via round-trip mismatch: got %+v, want %+v", out.Vias[0], in.Vias[0])
+	}
+	if out.Silk[0] != in.Silk[0] {
+		t.Fatalf("silk round-trip mismatch: got %+v, want %+v", out.Silk[0], in.Silk[0])
 	}
 }

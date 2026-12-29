@@ -83,8 +83,10 @@ type Track struct {
 	ID      string  `json:"id"`
 	Net     string  `json:"net"`
 	Layer   int     `json:"layer"`
-	X1, Y1  float64 `json:"x1"`
-	X2, Y2  float64 `json:"x2"`
+	X1      float64 `json:"x1"`
+	Y1      float64 `json:"y1"`
+	X2      float64 `json:"x2"`
+	Y2      float64 `json:"y2"`
 	WidthMM float64 `json:"widthMm"`
 }
 
@@ -92,7 +94,8 @@ type Track struct {
 type Via struct {
 	ID         string  `json:"id"`
 	Net        string  `json:"net"`
-	X, Y       float64 `json:"x"`
+	X          float64 `json:"x"`
+	Y          float64 `json:"y"`
 	DrillMM    float64 `json:"drillMm"`
 	DiameterMM float64 `json:"diameterMm"`
 }
@@ -102,7 +105,8 @@ type SilkText struct {
 	ID       string  `json:"id"`
 	Text     string  `json:"text"`
 	Layer    int     `json:"layer"`
-	X, Y     float64 `json:"x"`
+	X        float64 `json:"x"`
+	Y        float64 `json:"y"`
 	HeightMM float64 `json:"heightMm"`
 	StrokeMM float64 `json:"strokeMm"` // 0 = unknown
 	Visible  bool    `json:"visible"`
