@@ -42,6 +42,7 @@ PCB 自动布局/布线算法、最优性、KiCad MCP/Skill 与二层协同求�
 |---|---|---|
 | **eext-run-api-gateway** | AI 编程工具的 WebSocket API 网关 | 架构撞型参照(已验证我们方向) |
 | **eext-kirouting-integration** | KiCad Rust A* 自动布线接入 | 🔥 真实布线原语 + 外部引擎接入范式 |
+| **eext-rubberband-autorouter** | PCB 拓扑橡皮筋自动布线（MoonBit WASM） | 🔥 真机规则/写回避坑、多层连通与脱敏摘要（见 §15） |
 | **eext-balance-copper** | 空白区自动均衡铺铜 | 🔥 铺铜/填充的源码注入路径(也是泪滴潜在唯一路径) |
 | **eext-ai-device-standardization** | AI 自动匹配器件信息/符号/封装 | 🔥 `lib_Device.search/getByLcscIds` + 五步绑定法 |
 | **eext-ai-library-builder / eext-ai-symbol-builder** | AI 建库/建符号(视觉 LLM 识 PDF) | 程序化建符号/建焊盘 API |
@@ -803,8 +804,36 @@ client/updateTime/version 三值重新生成。原文 SHA 不稳定，默认 exa
 
 上游许可证为 Apache-2.0（与本仓库 MIT 兼容）；移植代码、规则或规范时按 `NOTICE` 登记来源、基线 `e1bf594`、Apache-2.0 许可证与改动说明，并在 `pkg/pcbhs/LICENSE` 保留许可证原文。
 
+## 15. 官方拓扑橡皮筋自动布线扩展：eext-rubberband-autorouter（2026-12-28，源码调研与高密多层吸收）
+
+固定基线：`easyeda/eext-rubberband-autorouter`（`v0.1.0`，2026-12-27，HEAD `18f0bd7864b57c52978dcd71ca237bd11af44a24`，Apache-2.0）。嘉立创官方开源 PCB 拓扑橡皮筋自动布线扩展；无现成 Agent Skill，无 `eda.sys_MessageBus` 外部 RPC 控制口；5 组求解内核已全面迁入 MoonBit WASM（`wasm/src/solver/*.mbt` → `rb-solver.wasm`）且已移除 TS 回退。本仓库不引入其 WASM 引擎，仅吸收真机踩坑结论、工程不变量与局部算法思想以加固高密多层板自动化能力。
+
+### 值得吸收的能力与落地状态
+
+1. **动态 DRC 规则表、`hole2Hole` 与逐网络 `netSizing`（已吸收，`offline-verified`）**：参考上游 `src/router/drc-rules.ts`（L105–L275），按 `isSetDefault == true` 动态定位 Track / Via Size / Safe Spacing / Other Spacing 默认表（替代硬编码 `copperThickness1oz` / `viaSize`，避免自定义规则表名回落 2 层默认值）；`Spacing["Other Spacing"].hole2Hole` 按条目自身声明的 `unit: mm|mil` 换算为 `holeToHoleMil`（缺或非法 `unit` 沿用 fail-closed 报错，防止 `mil` 值被误按 `mm` 放大 `39.37×`）；`pcb.drc.rules` best-effort 附加 `eda.pcb_Drc.getNetRules()` 解析单网覆写与网络类 `sub` 继承（成员自身非 `"default"` 优先、类规则兜底）。已落地于 `extension/src/actions.ts`、`internal/app/pcb_rules.go`、`pkg/pcbrouting/negotiated/board/rules.go`，并接入 `pcb check`、`pcb route solve/check`、`pcb route-short` 与 `pcb via-stitch` / `via-fence`（提交 `ae1ae875`、`56bab584`）。
+2. **画布写回直折线规范化、防碎片/防双胞胎与浏览器节流加固（已吸收，`offline-verified`）**：参考上游 `src/router/tighten-writeback.ts`（L1–L120）的不变式 A–E 与 `breathe()`，`internal/app/pcb_plan_apply.go` 新增写前直线规范化（`0.1 mil` 端点吸附、剔除 `< 0.1 mil` 退化微段、仅对度为 2 且同网同层同宽无同网过孔分支顶点做 `< 1.5°` 且弦偏离 `≤ 0.02 mil` 预合并，绝不插圆弧）与写后双向连续几何覆盖校验（`TOL_MIL = 0.3` 容差，检出 `coverage-missing` / `coverage-extra`）；`extension/src/beautify/index.ts` 与独立实现的 `extension/src/runtime-pace.ts` 改为删旧线前现读 `(net, layer)` 铜皮按几何匹配分批删除（防 EDA `create` 就地合并/拆分重分配 ID），浏览器宿主（`isClient() === false`）降批量写并发至 `4` 并经 `globalThis.MessageChannel` 让出宏任务（避开后台标签页 `setTimeout` 节流及 Electron 假让出 `scheduler.yield`），同时补齐 `CommandGroup` 完整特征探测与 `commitCommandGroup() === false` 显式告警（提交 `ba6a3afa`、`73123285`，宿主契约见 [connector-contract.md](connector-contract.md)）。
+3. **多层板 `FILL` / `POURED` / POFV 盘中孔连通与 NPTH 封装钻孔净距修复（已吸收，`offline-verified`）**：参考铜皮级几何连通判定（`wasm/src/solver/geo_wasm.mbt` 与多层 `FILL`/`POURED` 二维环多边形连通模型），`internal/app/pcb_check.go` 与 `internal/app/pcb_check_bond.go` 纳入静态 `FILL`（支持二维环与 `netName` 归属，空 `netName` 不猜测并如实提示）、物化 `POUR`、POFV 盘中过孔锚定焊盘、走线本体穿盘及缝合过孔端点判定，消除高密多层 POFV 板上的 `floating-track-island`、`dangling-end` 与 `power-not-poured` 误报；同步在 `pcb check` 与布线求解中纳入 `footprintHoles` 圆形 NPTH 封装钻孔全层净距检查（提交 `e908d8f0`、`418dd386`、`56bab584`）。
+4. **`pcb check` / `pcb drc` `<5KB` 脱敏 `digest` 摘要模式（已吸收，`offline-verified`）**：参考上游 `digest.json`（`<5KB` 专供 AI 读取）与 `result.json`（全量落盘供脚本消费）分离设计，为 `easyeda pcb check` 与 `easyeda pcb drc` 新增 `--digest` 与 `--out-full <path>`（`internal/app/pcb_digest.go`）：完整明细静默写盘，stdout 仅输出规则分类计数、结合板级过孔网络拆分的 H2H `sameNet`/`crossNet`/`unknown` 统计与 Top-N 典型坐标/网名摘要，剥离成批十六进制 `primitiveId`，降低高密大板上下文占用并避免触发流式安全过滤误报（提交 `0156172c`、`73123285`）。
+5. **P2 远期候选：45° 拓扑保持同层拉紧与并排焊盘法向出线预留（`planned` / 暂缓）**：仅在确有消除宏观绕远路需求时评估，可借鉴局部障碍包络拉紧（`wasm/src/solver/t*.mbt`）、线段级快扫（`quick sweep`）、并排焊盘出线预留（`prioritizeRowInteriorPads` / `rowEscapeRoute`）、过孔槽位驱逐与零净损失回滚（上游 `docs/prd.md`）。架构约束：必须用纯 Go 实现在 `pkg/pcbrouting/`，**强制输出 `45° LINE`（复用现有 `Optimize45`）、禁止输出 `ARC`、不动过孔、支持传入冻结参考层 / 屏蔽区 / 泪滴进线焊盘白名单**。
+
+### 真机几何误差与宿主避坑情报
+
+1. **EDA 读回与 DRC 几何口径固有偏差**：上游在 `lceda-pro 4.1.99` 实测（`src/router/tighten-core.ts` L43–L44）观测到 EDA 读回与 DRC 几何之间存在 **`0.058 ~ 0.119 mil`** 固有偏差，其误差预算链为 `WRITER_ERR = 0.1 → MIN_MARGIN = 0.15 → RENDER_MARGIN = 0.20 mil`。在高密多层板上做受控改线时，若在板规基础上仅留 `+0.05 mil` 余量可能落在边缘误差带内，建议先通过 `--dry-run` 对比 `+0.05 mil` 与 `+0.12 ~ +0.15 mil` 余量下的边缘 DRC 表现后再决定配置值。
+2. **扩展沙箱与浏览器写回陷阱**：Web V4 扩展沙箱可能遮蔽裸全局标识符（`MessageChannel`/`URL`/`Blob`/`Worker` 应经 `globalThis` 读取并带安全回退）；浏览器宿主批量写入须限低并发并让出宏任务；`CommandGroup` 须同时特征探测 `begin/commit/rollback`，且 `commitCommandGroup() === false` 时视为未证实、须新鲜回读（详见 [connector-contract.md](connector-contract.md)）。
+
+### 明确不吸收的边界
+
+1. **不整仓合并扩展，不引入 MoonBit / WASM 求解内核**：重计算坚持留在本地 Go daemon / 纯 Go 包，连接器保持轻薄。
+2. **不直接用于多层（>2 层）或全 `45° LINE` 高密板自动改线**：上游源码硬编码仅识别 L1/L2 双铜层（如 `topological-router.ts` 的 `const isCu = (ly) => ly === 1 || ly === 2`），对内层走线与参考面不可见，挪孔会破坏内层结构；输出含大量 `ARC`，违背全 `45° LINE` 约束；且缺少泪滴、POFV、屏蔽地岛及差分/开尔文拓扑保护。
+3. **不照搬对 `eda.pcb_Document.getAutoRoutingUserConfig` 的临时 monkey-patch**：本仓库在 EDA `>= 4.1.79` 已优先采用官方 `startAutoRouting` 异步作业模型（见 §7.9）。
+
+### 合规要求
+
+上游许可证为 Apache-2.0（与本仓库 MIT 兼容）；本轮仅吸收真机避坑结论、工程不变量与设计思路并在本仓库独立实现（`extension/src/runtime-pace.ts` 已注明思路参考），未移植上游源码；若后续 P2 移植具体代码片段，须按本仓库 `NOTICE` 惯例登记来源、基线 `18f0bd78`、Apache-2.0 许可证与改动说明。
+
 ## 来源
 
+- [eext-rubberband-autorouter](https://github.com/easyeda/eext-rubberband-autorouter) — 官方 PCB 拓扑橡皮筋自动布线扩展（Apache-2.0）
 - [easyeda-enhanced-pcb-skill](https://github.com/easyeda/easyeda-enhanced-pcb-skill) — 官方高速 PCB 增强 Skill（Apache-2.0）
 - [easyeda-schematic-review-skill](https://github.com/easyeda/easyeda-schematic-review-skill) — 官方只读原理图审查 Skill（Apache-2.0）
 - [EasyEDA 官方 GitHub 组织](https://github.com/easyeda) — 全部 eext-* 扩展开源
