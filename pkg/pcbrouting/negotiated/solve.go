@@ -154,8 +154,11 @@ func Solve(full *board.Board, requested []NetSpec, opt Options) (Result, error) 
 	start := time.Now()
 	final := start.Add(opt.Budget)
 	timedOut := false
-	// attempt routes specs on b (already stripped of them) until deadline
-	attempt := func(b *board.Board, specs []NetSpec, deadline time.Time) []route.PlanNet {
+	// attempt routes specs on b (already stripped of them) until deadline.
+	// When fastForwardOnBlocked is true and a mixed group already has blocked
+	// pairs, negotiation is skipped early so the remaining budget goes to
+	// movable-net expansion.
+	attempt := func(b *board.Board, specs []NetSpec, deadline time.Time, fastForwardOnBlocked bool) ([]route.PlanNet, []string, bool) {
 		pristine := b.Clone()
 		// a stage is one level and one track width; within a level wider tracks go first
 		type stage struct {
@@ -179,6 +182,8 @@ func Solve(full *board.Board, requested []NetSpec, opt Options) (Result, error) 
 		})
 
 		var all []route.PlanNet
+		var fastForwardFailed []string
+		skippedBlocked := false
 		done := 0
 		for li, lv := range order {
 			group := levels[lv]
@@ -209,6 +214,16 @@ func Solve(full *board.Board, requested []NetSpec, opt Options) (Result, error) 
 					}
 				}
 				if count > 0 && count < len(nn) {
+					if fastForwardOnBlocked {
+						log("skip %d blocked pairs in mixed group; advancing early to movable-net expansion\n", count)
+						for i, n := range nn {
+							if blocked[i] {
+								fastForwardFailed = append(fastForwardFailed, n)
+							}
+						}
+						skippedBlocked = true
+						break
+					}
 					log("skip %d blocked pairs in mixed group\n", count)
 				}
 				if count == len(nn) {
@@ -274,6 +289,10 @@ func Solve(full *board.Board, requested []NetSpec, opt Options) (Result, error) 
 			done += len(group)
 			log("level %d done: unrouted %d of %d (seed %d)\n", lv.level, results[best].st.Unrouted, len(nn), best)
 		}
+		if skippedBlocked {
+			sort.Strings(fastForwardFailed)
+			return nil, fastForwardFailed, true
+		}
 		hasCopper := false
 		for _, pn := range all {
 			if !pn.Failed {
@@ -289,7 +308,7 @@ func Solve(full *board.Board, requested []NetSpec, opt Options) (Result, error) 
 				log("plane repair: %d net(s) cut a power plane and were rerouted off it: %v\n", len(pulled), pulled)
 			}
 		}
-		return all
+		return all, nil, false
 	}
 	movable := map[string]bool{}
 	for _, n := range opt.Movable {
@@ -300,7 +319,7 @@ func Solve(full *board.Board, requested []NetSpec, opt Options) (Result, error) 
 	rejected := map[string]bool{}
 	// Every attempt starts from the original board. Never let a failed
 	// expansion replace a checked result from a smaller neighbourhood.
-	evaluate := func(trial []NetSpec, moved []string, deadline time.Time) []string {
+	evaluate := func(trial []NetSpec, moved []string, deadline time.Time, fastForwardOnBlocked bool) ([]string, bool) {
 		// Every expansion appends its movable nets after the requests.
 		// Re-freeze unrepairable copper and rebuild: restoring it may
 		// disconnect another pair that looked reachable on the open grid.
@@ -322,13 +341,16 @@ func Solve(full *board.Board, requested []NetSpec, opt Options) (Result, error) 
 				trial = kept
 				moved = names(trial[len(requested):])
 				if len(moved) == 0 || !time.Now().Before(deadline) {
-					return best.Failed
+					return best.Failed, false
 				}
 			}
 		}
 		working := full.Clone()
 		stripSpecs(working, trial)
-		plans := attempt(working, trial, deadline)
+		plans, blockedEarly, skipped := attempt(working, trial, deadline, fastForwardOnBlocked)
+		if skipped {
+			return blockedEarly, true
+		}
 		gains, losses := changes(plans, moved)
 		var failed []string
 		for _, p := range plans {
@@ -342,10 +364,10 @@ func Solve(full *board.Board, requested []NetSpec, opt Options) (Result, error) 
 			for _, n := range losses {
 				rejected[n] = true
 			}
-			return failed
+			return failed, false
 		}
 		if best.Plans != nil && len(best.Violations) == 0 && len(gains) <= len(best.Gained) {
-			return failed
+			return failed, false
 		}
 		pristine := full.Clone()
 		stripSpecs(pristine, trial)
@@ -356,16 +378,22 @@ func Solve(full *board.Board, requested []NetSpec, opt Options) (Result, error) 
 		if best.Plans == nil || len(r.Violations) == 0 {
 			best = r
 		}
-		return failed
+		return failed, false
 	}
+	origSpecs := append([]NetSpec(nil), specs...)
+	fastForwardedRound0 := false
 	var moved []string
 	const rounds = 3
 	for round := 0; round < rounds; round++ {
 		deadline := final
-		if len(movable) > 0 && round < rounds-1 {
+		fastForward := len(movable) > 0 && round < rounds-1
+		if fastForward {
 			deadline = time.Now().Add(time.Until(final) / 2)
 		}
-		failed := evaluate(specs, moved, deadline)
+		failed, skipped := evaluate(specs, moved, deadline, fastForward)
+		if round == 0 && skipped {
+			fastForwardedRound0 = true
+		}
 		if len(failed) == 0 || len(movable) == 0 || round == rounds-1 || !time.Now().Before(final) {
 			break
 		}
@@ -385,7 +413,7 @@ func Solve(full *board.Board, requested []NetSpec, opt Options) (Result, error) 
 				}
 				log("try %s with reachable requests %v\n", n, names(unlocked))
 				if len(specs) == 1 && len(add) < 2 {
-					evaluate(append(specs, extra), []string{n}, stop)
+					evaluate(append(specs, extra), []string{n}, stop, false)
 				} else {
 					for i, target := range unlocked {
 						remaining := time.Until(stop)
@@ -427,6 +455,9 @@ func Solve(full *board.Board, requested []NetSpec, opt Options) (Result, error) 
 			specs = append(specs, movableSpec(full, n, opt))
 		}
 		moved = append(moved, add...)
+	}
+	if fastForwardedRound0 && len(best.Gained) == 0 && len(best.Plans) == 0 && time.Now().Before(final) {
+		evaluate(origSpecs, nil, final, false)
 	}
 	for n := range rejected {
 		best.RejectedLosses = append(best.RejectedLosses, n)

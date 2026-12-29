@@ -14,7 +14,9 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/zhoushoujianwork/easyeda-agent/pkg/pcbrouting/negotiated"
 	"github.com/zhoushoujianwork/easyeda-agent/pkg/pcbrouting/negotiated/board"
+	"github.com/zhoushoujianwork/easyeda-agent/pkg/pcbrouting/negotiated/check"
 	"github.com/zhoushoujianwork/easyeda-agent/pkg/pcbrouting/negotiated/geom"
+	"github.com/zhoushoujianwork/easyeda-agent/pkg/pcbrouting/negotiated/plane"
 	"github.com/zhoushoujianwork/easyeda-agent/pkg/pcbrouting/negotiated/route"
 )
 
@@ -22,10 +24,13 @@ import (
 func newPCBRouteBatchCmd(stdout, stderr io.Writer) *cobra.Command {
 	var input, out, signalLayersFlag string
 	var nets, movable []string
+	var writePartial bool
+	var escapeGuardMil float64
 	var opts negotiated.Options
 	opts.Rules = route.DefaultRules()
+	opts.Rules.ViaD = 0 // 0 uses the board's measured ViaDiameterMil (do not inflate to 24)
 	cmd := &cobra.Command{Use: "batch", Args: cobra.NoArgs, Short: "Offline experimental two-layer negotiated routing with optional local rip-up",
-		Long:    "Read a complete pcb dump --include-copper (2-layer, or 4-layer whose inner layers are pure reference planes with signals on L1/L2). Route the named nets together. Only movable nets may be additionally rerouted. Prints a JSON summary even for partial search results. Writes a new plan-apply candidate only on complete offline success. Never edits the board. Review widths, vias and pours, then require dry-run, approval and native DRC.",
+		Long:    "Read a complete pcb dump --include-copper (2-layer, or 4-layer whose inner layers are pure reference planes with signals on L1/L2). Route the named nets together. Only movable nets may be additionally rerouted. Prints a JSON summary even for partial search results. Writes a new plan-apply candidate on complete offline success (or a verified conflict-free subset with --write-partial). Never edits the board. Review widths, vias and pours, then require dry-run, approval and native DRC.",
 		Example: "  easyeda pcb route batch --board board.json --net PA2 --net PA3 --movable PA1 --width 6 --out candidate.json",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if input == "" || out == "" || len(nets) == 0 {
@@ -34,6 +39,9 @@ func newPCBRouteBatchCmd(stdout, stderr io.Writer) *cobra.Command {
 			sigLayers, err := parseBatchSignalLayers(signalLayersFlag)
 			if err != nil {
 				return err
+			}
+			if !allFinite(escapeGuardMil) || escapeGuardMil < 0 {
+				return fmt.Errorf("--escape-guard must be finite and >= 0")
 			}
 			if err := pcbRouteOutputSafe(out, []string{input}); err != nil {
 				return err
@@ -50,6 +58,19 @@ func newPCBRouteBatchCmd(stdout, stderr io.Writer) *cobra.Command {
 			b, meta, err := batchBoardWithOptions(raw, append(append([]string{}, nets...), movable...), &opts, sigLayers)
 			if err != nil {
 				return err
+			}
+			protectedPads := 0
+			if escapeGuardMil > 0 {
+				active := map[string]bool{}
+				for _, n := range nets {
+					active[n] = true
+				}
+				for _, n := range movable {
+					active[n] = true
+				}
+				guards := negotiated.ReserveUnroutedFinePitchEscapes(b, active, escapeGuardMil, opts.Rules.Width, opts.Rules.Clr)
+				protectedPads = len(guards)
+				b.Blocks = append(b.Blocks, guards...)
 			}
 			var req []negotiated.NetSpec
 			for _, n := range nets {
@@ -68,9 +89,16 @@ func newPCBRouteBatchCmd(stdout, stderr io.Writer) *cobra.Command {
 					complete = false
 				}
 			}
-			status := "incomplete"
-			if complete {
-				data, err := json.MarshalIndent(res.Plans, "", "  ")
+			stampVia := func(plans []route.PlanNet) {
+				for i := range plans {
+					if !plans[i].Failed {
+						plans[i].ViaDiameter = opts.Rules.ViaD
+						plans[i].ViaDrill = meta.viaDrillMil
+					}
+				}
+			}
+			writePlan := func(plans []route.PlanNet) error {
+				data, err := json.MarshalIndent(plans, "", "  ")
 				if err != nil {
 					return err
 				}
@@ -87,15 +115,72 @@ func newPCBRouteBatchCmd(stdout, stderr io.Writer) *cobra.Command {
 					}
 					return closeErr
 				}
+				return nil
+			}
+			status := "incomplete"
+			planWritten := false
+			partialWritten := false
+			writtenNets := 0
+			violations := res.Violations
+			if complete {
+				stampVia(res.Plans)
+				if err := writePlan(res.Plans); err != nil {
+					return err
+				}
 				status = "candidate"
+				planWritten = true
+				writtenNets = len(res.Plans)
+			} else if writePartial && len(res.Violations) == 0 && len(res.Lost) == 0 && len(res.Gained) > 0 {
+				var routedPlans []route.PlanNet
+				strip := map[string]bool{}
+				for _, p := range res.Plans {
+					if !p.Failed && len(p.Lines) > 0 {
+						routedPlans = append(routedPlans, p)
+						strip[p.Net] = true
+					}
+				}
+				if len(routedPlans) > 0 {
+					partialBoard := b.Clone()
+					partialBoard.Strip(strip)
+					po := plane.DefaultOptions()
+					po.ViaD = opts.Rules.ViaD
+					if opts.Classes != nil && opts.Classes.PourClearance > 0 {
+						po.Clr = opts.Classes.PourClearance
+					}
+					limits := check.Limits{Clr: opts.Rules.Clr, ClrTT: opts.Rules.ClrTT, Edge: opts.Rules.Edge, ViaD: opts.Rules.ViaD, Plane: &po, MinWidth: opts.Classes.WidthFor}
+					pv := check.Plan(partialBoard, routedPlans, limits)
+					if len(pv) == 0 {
+						stampVia(routedPlans)
+						if err := writePlan(routedPlans); err != nil {
+							return err
+						}
+						status = "partial-candidate"
+						planWritten = true
+						partialWritten = true
+						writtenNets = len(routedPlans)
+						fmt.Fprintf(stderr, "batch: wrote partial conflict-free candidate (%d routed net(s), %d failed)\n", writtenNets, len(res.Failed))
+					} else {
+						violations = pv
+						fmt.Fprintf(stderr, "batch: refused --write-partial because subset check found %d violation(s)\n", len(pv))
+					}
+				}
 			}
 			summary := map[string]any{
 				"status": status, "boardSha256": sha256String(raw),
 				"copperLayers": meta.copperLayers, "signalLayers": meta.signalLayers,
+				"viaDiameterMil": opts.Rules.ViaD, "viaDrillMil": meta.viaDrillMil,
 				"requested": len(nets), "routedRequested": res.Gained,
 				"moved": res.Moved, "lost": res.Lost, "rejectedLosses": res.RejectedLosses,
-				"failed": res.Failed, "violations": res.Violations, "timedOut": res.TimedOut,
-				"planWritten": complete, "nativeDRC": "not-run",
+				"failed": res.Failed, "violations": violations, "timedOut": res.TimedOut,
+				"planWritten": planWritten, "nativeDRC": "not-run",
+			}
+			if partialWritten {
+				summary["partial"] = true
+				summary["writtenNets"] = writtenNets
+			}
+			if escapeGuardMil > 0 {
+				summary["escapeGuardMil"] = escapeGuardMil
+				summary["protectedPads"] = protectedPads
 			}
 			if len(b.InnerPlaneNets) > 0 {
 				summary["innerPlaneNets"] = b.InnerPlaneNets
@@ -103,7 +188,7 @@ func newPCBRouteBatchCmd(stdout, stderr io.Writer) *cobra.Command {
 			if err := json.NewEncoder(stdout).Encode(summary); err != nil {
 				return err
 			}
-			if !complete {
+			if !complete && !partialWritten {
 				return fmt.Errorf("incomplete or invalid batch; no plan written")
 			}
 			return nil
@@ -115,6 +200,9 @@ func newPCBRouteBatchCmd(stdout, stderr io.Writer) *cobra.Command {
 	f.StringArrayVar(&nets, "net", nil, "signal to route (repeatable, replaces this net's copper in the candidate)")
 	f.StringArrayVar(&movable, "movable", nil, "additional routed signal allowed to move (repeatable)")
 	f.Float64Var(&opts.Rules.Width, "width", 0, "signal width in mil (0 uses measured minimum)")
+	f.Float64Var(&opts.Rules.ViaD, "via-dia", 0, "via outer diameter in mil (0 uses measured Via Size rule)")
+	f.BoolVar(&writePartial, "write-partial", false, "write a conflict-free routed subset if independent check.Plan passes")
+	f.Float64Var(&escapeGuardMil, "escape-guard", 0, "keepout stub length in mil protecting unrouted fine-pitch SMD pad exits (0 disables)")
 	f.IntVar(&opts.Seeds, "seeds", 1, "parallel orderings (1-8)")
 	f.DurationVar(&opts.Budget, "budget", time.Minute, "negotiation budget; final checks may run longer")
 	return cmd
@@ -123,6 +211,7 @@ func newPCBRouteBatchCmd(stdout, stderr io.Writer) *cobra.Command {
 type batchBoardMeta struct {
 	copperLayers int
 	signalLayers []int
+	viaDrillMil  float64
 }
 
 func parseBatchSignalLayers(spec string) ([]int, error) {
@@ -262,10 +351,19 @@ func batchBoardWithOptions(raw []byte, nets []string, o *negotiated.Options, sig
 	if !allFinite(rules.Width) || rules.Width < r.TrackWidthMinMil {
 		return nil, meta, fmt.Errorf("invalid or undersized track width")
 	}
+	if rules.ViaD == 0 {
+		rules.ViaD = r.ViaDiameterMil
+	}
+	if !allFinite(rules.ViaD) || rules.ViaD < r.ViaDiameterMil || rules.ViaD <= r.ViaDrillMil {
+		return nil, meta, fmt.Errorf("invalid or undersized via diameter %.2f mil (measured min %.2f mil, drill %.2f mil)", rules.ViaD, r.ViaDiameterMil, r.ViaDrillMil)
+	}
+	if rules.PadVia > rules.ViaD/2+1 {
+		rules.PadVia = rules.ViaD/2 + 1
+	}
+	meta.viaDrillMil = r.ViaDrillMil
 	rules.Clr = math.Max(rules.Clr, r.ClearanceMil)
 	rules.ClrTT = math.Max(rules.ClrTT, r.ClearanceTrackTrackMil)
 	rules.Edge = math.Max(rules.Edge, r.CopperToEdgeMil)
-	rules.ViaD = math.Max(rules.ViaD, r.ViaDiameterMil)
 	b, err := board.ParseEasyEDAWithOptions(raw, parseOpts)
 	if err != nil {
 		return nil, meta, err

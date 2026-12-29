@@ -323,6 +323,20 @@ func TestPdfLinkFromPreview(t *testing.T) {
 	if got := pdfLinkFromPreview(`<html><a href="/x.pdf">x</a></html>`, base); got != "" {
 		t.Fatalf("no datasheet entry → %q", got)
 	}
+	// D-02: new Next.js preview page drops id="myPdfIframe".
+	nextIframe := `<!DOCTYPE html><html><body><div class="min-h-0 flex-1"><iframe src="https://atta.szlcsc.com/upload/public/pdf/source/20151026/1457707507170.pdf#page=1&amp;view=fitH" title="STM32F411CEU6" class="h-full w-full border-0"></iframe></div></body></html>`
+	if got := pdfLinkFromPreview(nextIframe, "https://item.szlcsc.com/datasheet/STM32F411CEU6/61472.html"); got != "https://atta.szlcsc.com/upload/public/pdf/source/20151026/1457707507170.pdf" {
+		t.Fatalf("next iframe → %q", got)
+	}
+	// D-02: Next.js JSON-only fallback with relative pdf_property fileUrl (RoHS cert ignored).
+	nextJSON := `<!DOCTYPE html><html><body><script id="__NEXT_DATA__" type="application/json">{"props":{"fileTypeVOList":[{"detailVOList":[{"fileName":"rohs.pdf","fileUrl":"/upload/public/pdf/source/20260509/ROHS.pdf"}],"fileType":"certification_data_property"},{"detailVOList":[{"fileName":"wj327474","fileUrl":"/upload/public/pdf/source/20151026/1457707507170.pdf"}],"fileType":"pdf_property"}]}}</script></body></html>`
+	if got := pdfLinkFromPreview(nextJSON, "https://item.szlcsc.com/datasheet/STM32F411CEU6/61472.html"); got != "https://atta.szlcsc.com/upload/public/pdf/source/20151026/1457707507170.pdf" {
+		t.Fatalf("next relative pdf_property → %q", got)
+	}
+	// Negative: untrusted iframe without id="myPdfIframe" and non-PDF iframe are ignored.
+	if got := pdfLinkFromPreview(`<html><iframe src="https://evil.example/a.pdf"></iframe><iframe src="https://atta.szlcsc.com/page.html"></iframe></html>`, base); got != "" {
+		t.Fatalf("untrusted/non-pdf iframe accepted → %q", got)
+	}
 }
 
 func TestLibDatasheetFollowsLCSCPreviewPage(t *testing.T) {

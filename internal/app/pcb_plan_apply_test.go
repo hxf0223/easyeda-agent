@@ -1,8 +1,12 @@
 package app
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -423,5 +427,122 @@ func TestPlanApplyPremergeIsDeterministicAndBoundsChainedDrift(t *testing.T) {
 				t.Fatalf("non-deterministic merge output on iter %d seg %d: %+v vs %+v", iter, i, again[i], first[i])
 			}
 		}
+	}
+}
+
+func TestLoadPlanApplyTargetViaFormatsAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vias.json")
+	lm := map[int]int{0: 1, 1: 2}
+	raw := `[
+		{"net":"A","width":5,"viaDiameter":22,"viaDrill":12,"lines":[],"vias":[
+			[10, 20],
+			[30, 40, 20, 10],
+			{"x": 50, "y": 60, "diameter": 26, "holeDiameter": 14}
+		]},
+		{"net":"B","width":5,"lines":[],"vias":[[70, 80]]}
+	]`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tg, err := loadPlanApplyTarget(path, lm, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tg.Vias) != 4 {
+		t.Fatalf("want 4 vias, got %+v", tg.Vias)
+	}
+	want := [][2]float64{{22, 12}, {20, 10}, {26, 14}, {0, 0}}
+	for i, w := range want {
+		if tg.Vias[i].DiameterMil != w[0] || tg.Vias[i].HoleMil != w[1] {
+			t.Fatalf("via[%d] = %+v, want dia=%v hole=%v", i, tg.Vias[i], w[0], w[1])
+		}
+	}
+	// Invalid size (diameter <= hole) is rejected.
+	if err := os.WriteFile(path, []byte(`[{"net":"A","width":5,"lines":[],"vias":[[10,20,12,12]]}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadPlanApplyTarget(path, lm, nil); err == nil {
+		t.Fatal("expected diameter <= hole rejection")
+	}
+}
+
+func TestPlanApplyViaFallbackAndLiveRulePropagation(t *testing.T) {
+	// Live daemon returns 22/12 Via Size rule and records pcb.via.create payload.
+	var createdPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			fmt.Fprint(w, `{"service":"easyeda-agent","status":"ok","windows":[{"windowId":"w1","context":{"projectUuid":"proj-1","projectName":"test","documentType":"pcb"}}]}`)
+			return
+		}
+		var req struct {
+			Action  string         `json:"action"`
+			Payload map[string]any `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		ctx := `"context":{"projectUuid":"proj-1","projectName":"test","documentType":"pcb"}`
+		switch req.Action {
+		case "pcb.line.list":
+			fmt.Fprintf(w, `{"ok":true,%s,"result":{"lines":[],"arcs":[],"arcsAvailable":true}}`, ctx)
+		case "pcb.via.list":
+			vias := `[]`
+			if createdPayload != nil {
+				vias = fmt.Sprintf(`[{"primitiveId":"v1","net":"A","x":10,"y":20,"diameter":%v,"holeDiameter":%v,"locked":false}]`,
+					createdPayload["diameter"], createdPayload["holeDiameter"])
+			}
+			fmt.Fprintf(w, `{"ok":true,%s,"result":{"vias":%s}}`, ctx, vias)
+		case "pcb.drc.rules":
+			fmt.Fprintf(w, `{"ok":true,%s,"result":{"rules":{"config":{"Physics":{"Via Size":{"viaSize":{"isSetDefault":true,"unit":"mil","form":{"viaOuterdiameterDefault":22,"viaInnerdiameterDefault":12}}}}}}}}`, ctx)
+		case "pcb.via.create":
+			createdPayload = req.Payload
+			fmt.Fprintf(w, `{"ok":true,%s,"result":{"primitiveId":"v1"}}`, ctx)
+		default:
+			fmt.Fprintf(w, `{"ok":true,%s,"result":{}}`, ctx)
+		}
+	}))
+	defer srv.Close()
+	host, port, _ := strings.Cut(strings.TrimPrefix(srv.URL, "http://"), ":")
+	cfg := &appConfig{host: host, ports: port + "-" + port}
+
+	dir := t.TempDir()
+	planPath := filepath.Join(dir, "plan.json")
+	if err := os.WriteFile(planPath, []byte(`[{"net":"A","width":5,"lines":[],"vias":[[10,20]]}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	win := "w1"
+	cmd := newPcbPlanApplyCmd(cfg, &win, &stdout, &stderr)
+	cmd.SetArgs([]string{"--plan", planPath, "--project-uuid", "proj-1"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("plan-apply failed: %v\nout=%s", err, stdout.String())
+	}
+	if createdPayload["diameter"] != 22.0 || createdPayload["holeDiameter"] != 12.0 {
+		t.Fatalf("expected pcb.via.create to receive 22/12 from live rule, got %+v", createdPayload)
+	}
+
+	// Unmeasured Via Size rule must fail closed when neither plan nor CLI supplies sizes.
+	tg := &planApplyTarget{Replace: map[string]bool{"A": true}, Vias: []planApplyVia{{Net: "A", X: 10, Y: 20}}}
+	if err := applyPlanViaFallback(tg, 0, 0, func(string) (float64, float64, error) { return 0, 0, nil }); err == nil {
+		t.Fatal("expected fail-closed when via size is missing")
+	}
+	// CLI override wins when plan omits size.
+	if err := applyPlanViaFallback(tg, 20, 10, nil); err != nil || tg.Vias[0].DiameterMil != 20 || tg.Vias[0].HoleMil != 10 {
+		t.Fatalf("CLI override failed: err=%v via=%+v", err, tg.Vias[0])
+	}
+}
+
+func TestPlanApplyDiffReplacesMismatchedViaSize(t *testing.T) {
+	f := &planApplyFake{}
+	f.vias = []planApplyLiveVia{{ID: "v-old", planApplyVia: planApplyVia{Net: "A", X: 100, Y: 0, DiameterMil: 24, HoleMil: 12}}}
+	tg := &planApplyTarget{
+		Replace: map[string]bool{"A": true},
+		Vias:    []planApplyVia{{Net: "A", X: 100, Y: 0, DiameterMil: 22, HoleMil: 12}},
+	}
+	rep, err := runPlanApply(f, tg, 2, false)
+	if err != nil || !rep.OK || !rep.Reconciled || rep.ViasDeleted != 1 || rep.ViasCreated != 1 {
+		t.Fatalf("expected 24/12 via replaced by 22/12, got err=%v rep=%+v", err, rep)
+	}
+	if len(f.vias) != 1 || f.vias[0].DiameterMil != 22 || f.vias[0].HoleMil != 12 {
+		t.Fatalf("unexpected live vias after replace: %+v", f.vias)
 	}
 }

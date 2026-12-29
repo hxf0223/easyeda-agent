@@ -143,6 +143,21 @@ func (b *planApplyLive) AddLine(t planApplyTrack) error {
 	return err
 }
 
+func (b *planApplyLive) ReadRules() (pcbRules, error) {
+	env, err := b.call("pcb.drc.rules", map[string]any{})
+	if err != nil {
+		return pcbRules{}, err
+	}
+	if err := b.checkTarget(env, "pcb.drc.rules"); err != nil {
+		return pcbRules{}, err
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(env.Result, &raw); err != nil {
+		return pcbRules{}, fmt.Errorf("pcb.drc.rules: decode result: %w", err)
+	}
+	return parsePcbRules(raw)
+}
+
 func (b *planApplyLive) AddVia(v planApplyVia) error {
 	payload := map[string]any{"x": v.X, "y": v.Y, "net": v.Net}
 	if v.HoleMil > 0 && v.DiameterMil > 0 {
@@ -184,6 +199,7 @@ func newPcbPlanApplyCmd(cfg *appConfig, window *string, stdout, stderr io.Writer
 		planPath, projectUUID, layerMap string
 		replace                         []string
 		passes                          int
+		viaDia, viaHole                 float64
 		dryRun                          bool
 	)
 	c := &cobra.Command{
@@ -200,7 +216,9 @@ func newPcbPlanApplyCmd(cfg *appConfig, window *string, stdout, stderr io.Writer
 			"The command does not save, rebuild pours or run DRC: do those explicitly afterwards.\n" +
 			"Exit status is non-zero unless the board was proven to match the plan.\n\n" +
 			"Plan file: a JSON array, one entry per net:\n" +
-			`  {"net":"SDA","width":5,"lines":[{"Layer":0,"X1":..,"Y1":..,"X2":..,"Y2":..}],"vias":[[x,y]],"failed":false}` + "\n" +
+			`  {"net":"SDA","width":5,"viaDiameter":22,"viaDrill":12,"lines":[{"Layer":0,"X1":..,"Y1":..,"X2":..,"Y2":..}],"vias":[[x,y]],"failed":false}` + "\n" +
+			"Vias may also be [x,y,diameter,hole] or {\"x\":..,\"y\":..,\"diameter\":..,\"holeDiameter\":..}.\n" +
+			"Missing sizes use --via-diameter/--via-hole, else the board's measured Via Size rule.\n" +
 			"Units are mil, y up. Layer is a plan index mapped to an EasyEDA layer id by --layer-map.",
 		Example: "  easyeda pcb plan-apply --plan plan.json --project-uuid <uuid> --dry-run\n" +
 			"  easyeda pcb plan-apply --plan plan.json --project-uuid <uuid>\n" +
@@ -222,6 +240,25 @@ func newPcbPlanApplyCmd(cfg *appConfig, window *string, stdout, stderr io.Writer
 				return err
 			}
 			live := &planApplyLive{cfg: cfg, window: *window, projectUUID: strings.TrimSpace(projectUUID)}
+			var rulesLoaded bool
+			var liveRules pcbRules
+			err = applyPlanViaFallback(target, viaDia, viaHole, func(net string) (float64, float64, error) {
+				if !rulesLoaded {
+					r, rerr := live.ReadRules()
+					if rerr != nil {
+						return 0, 0, rerr
+					}
+					if !containsString(r.measured, pcbRuleFieldViaDiameter) || !containsString(r.measured, pcbRuleFieldViaDrill) {
+						return 0, 0, fmt.Errorf("board Via Size rule is not measured; pass --via-diameter/--via-hole or include sizes in the plan JSON")
+					}
+					liveRules, rulesLoaded = r, true
+				}
+				d, h := liveRules.viaSizeForNet(net)
+				return d, h, nil
+			})
+			if err != nil {
+				return err
+			}
 			rep, runErr := runPlanApply(live, target, passes, dryRun)
 			enc := json.NewEncoder(stdout)
 			enc.SetIndent("", "  ")
@@ -236,6 +273,8 @@ func newPcbPlanApplyCmd(cfg *appConfig, window *string, stdout, stderr io.Writer
 	c.Flags().StringSliceVar(&replace, "replace-nets", nil, "nets whose existing copper is replaced (default: the plan's nets); must include every plan net")
 	c.Flags().StringVar(&layerMap, "layer-map", "0=1,1=2,2=16", "plan layer index → EasyEDA layer id")
 	c.Flags().IntVar(&passes, "passes", 3, "maximum clear-and-rewrite passes (1..5)")
+	c.Flags().Float64Var(&viaDia, "via-diameter", 0, "default via outer diameter in mil when omitted in the plan (0 reads live Via Size rule)")
+	c.Flags().Float64Var(&viaHole, "via-hole", 0, "default via drill diameter in mil when omitted in the plan (0 reads live Via Size rule)")
 	c.Flags().BoolVar(&dryRun, "dry-run", false, "read and compare only; report what would be deleted and created")
 	return c
 }

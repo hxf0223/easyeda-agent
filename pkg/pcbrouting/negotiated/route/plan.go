@@ -10,13 +10,15 @@ type Line struct {
 
 // PlanNet is the copper to add for one net.
 type PlanNet struct {
-	Net    string       `json:"net"`
-	Width  float64      `json:"width"`
-	Lines  []Line       `json:"lines"`
-	Vias   [][2]float64 `json:"vias"`
-	Failed bool         `json:"failed"`
-	Join   bool         `json:"join,omitempty"`
-	Pads   []string     `json:"pads,omitempty"` // for a join net: the pads this plan hooks up
+	Net         string       `json:"net"`
+	Width       float64      `json:"width"`
+	ViaDiameter float64      `json:"viaDiameter,omitempty"`
+	ViaDrill    float64      `json:"viaDrill,omitempty"`
+	Lines       []Line       `json:"lines"`
+	Vias        [][2]float64 `json:"vias"`
+	Failed      bool         `json:"failed"`
+	Join        bool         `json:"join,omitempty"`
+	Pads        []string     `json:"pads,omitempty"` // for a join net: the pads this plan hooks up
 }
 
 type pt3 struct {

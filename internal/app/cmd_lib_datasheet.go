@@ -552,15 +552,20 @@ func looksHTML(body []byte) bool {
 }
 
 var (
-	pdfIframeTag = regexp.MustCompile(`(?is)<iframe\b[^>]*\bid\s*=\s*["']myPdfIframe["'][^>]*>`)
-	tagSrcAttr   = regexp.MustCompile(`(?is)\bsrc\s*=\s*["']([^"']+)["']`)
-	lcscPDFLink  = regexp.MustCompile(`(?i)(?:https?:)?//[a-z0-9.-]*szlcsc\.com/[^"'\s<>\\]+?\.pdf(?:\?[^"'\s<>\\]*)?`)
+	pdfIframeTag    = regexp.MustCompile(`(?is)<iframe\b[^>]*\bid\s*=\s*["']myPdfIframe["'][^>]*>`)
+	anyIframeTag    = regexp.MustCompile(`(?is)<iframe\b[^>]*>`)
+	tagSrcAttr      = regexp.MustCompile(`(?is)\bsrc\s*=\s*["']([^"']+)["']`)
+	lcscPDFLink     = regexp.MustCompile(`(?i)(?:https?:)?//[a-z0-9.-]*szlcsc\.com/[^"'\s<>\\]+?\.pdf(?:\?[^"'\s<>\\]*)?`)
+	lcscRelativePDF = regexp.MustCompile(`(?i)/upload/public/pdf/[^"'\s<>\\]+?\.pdf`)
 )
 
-// pdfLinkFromPreview finds the datasheet PDF in an LCSC preview page: the
-// src of iframe#myPdfIframe (or its viewer ?file= parameter), else the szlcsc
-// PDF closest to a "pdf_property" file entry. Other PDFs on the page (RoHS
-// certificates, register maps) are not taken.
+// pdfLinkFromPreview finds the datasheet PDF in an LCSC preview page:
+//  1. the src of iframe#myPdfIframe (or its viewer ?file= parameter),
+//  2. any other <iframe> src pointing to a trusted LCSC/JLC host .pdf,
+//  3. the szlcsc PDF (absolute, or relative /upload/public/pdf/... on
+//     atta.szlcsc.com) closest to a "pdf_property" file entry.
+//
+// Other PDFs on the page (RoHS certificates, register maps) are not taken.
 func pdfLinkFromPreview(page, base string) string {
 	page = strings.NewReplacer(`\/`, "/", `\u002F`, "/", `\u002f`, "/", "&amp;", "&").Replace(page)
 	if tag := pdfIframeTag.FindString(page); tag != "" {
@@ -570,8 +575,24 @@ func pdfLinkFromPreview(page, base string) string {
 			}
 		}
 	}
+	// New Next.js LCSC preview pages drop id="myPdfIframe" while keeping an
+	// <iframe src="https://atta.szlcsc.com/upload/public/pdf/source/...pdf#...">.
+	for _, tag := range anyIframeTag.FindAllString(page, -1) {
+		m := tagSrcAttr.FindStringSubmatch(tag)
+		if m == nil {
+			continue
+		}
+		link := resolvePreviewLink(m[1], base)
+		if link == "" || !trustedDatasheetHost(link) {
+			continue
+		}
+		if u, err := url.Parse(link); err == nil && strings.HasSuffix(strings.ToLower(u.Path), ".pdf") {
+			return link
+		}
+	}
+	pdfProps := regexp.MustCompile(`pdf_property`).FindAllStringIndex(page, -1)
 	best, bestDist := "", -1
-	for _, at := range regexp.MustCompile(`pdf_property`).FindAllStringIndex(page, -1) {
+	for _, at := range pdfProps {
 		from, to := max(0, at[0]-1500), min(len(page), at[1]+1500)
 		for _, loc := range lcscPDFLink.FindAllStringIndex(page[from:to], -1) {
 			dist := at[0] - (from + loc[0])
@@ -583,7 +604,29 @@ func pdfLinkFromPreview(page, base string) string {
 			}
 		}
 	}
-	return resolvePreviewLink(best, base)
+	if best != "" {
+		return resolvePreviewLink(best, base)
+	}
+	// Next.js JSON embeds relative fileUrl ("/upload/public/pdf/source/....pdf"),
+	// which is served by atta.szlcsc.com (item.szlcsc.com returns 403 JSON).
+	if trustedDatasheetHost(base) {
+		for _, at := range pdfProps {
+			from, to := max(0, at[0]-1500), min(len(page), at[1]+1500)
+			for _, loc := range lcscRelativePDF.FindAllStringIndex(page[from:to], -1) {
+				dist := at[0] - (from + loc[0])
+				if dist < 0 {
+					dist = -dist
+				}
+				if bestDist < 0 || dist < bestDist {
+					best, bestDist = page[from+loc[0]:from+loc[1]], dist
+				}
+			}
+		}
+		if best != "" {
+			return resolvePreviewLink(best, "https://atta.szlcsc.com")
+		}
+	}
+	return ""
 }
 
 func resolvePreviewLink(raw, base string) string {

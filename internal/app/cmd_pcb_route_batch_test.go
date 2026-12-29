@@ -158,3 +158,77 @@ func TestPCBRouteBatchFourLayerPureInnerPlanes(t *testing.T) {
 		t.Fatalf("expected explicit --signal-layers 1,2 to succeed, got meta=%+v err=%v", meta, err)
 	}
 }
+
+func TestPCBRouteBatchViaDiaWritePartialAndEscapeGuard(t *testing.T) {
+	s := batchFixture()
+	s.Rules.ViaDiameterMil = 22
+	s.Rules.ViaDrillMil = 12
+	// Add a third net C whose two pads sit in separate isolated corners above A/B.
+	s.Components = append(s.Components, boardComp{
+		ID: "c-comp", Designator: "R9", Layer: 1, X: 150, Y: 175,
+		Pads: []boardPad{
+			{Number: "1", Net: "C", Layer: 1, X: 40, Y: 175, W: 10, H: 10, Shape: []any{"RECT", 10, 10, 0}},
+			{Number: "2", Net: "C", Layer: 1, X: 260, Y: 175, W: 10, H: 10, Shape: []any{"RECT", 10, 10, 0}},
+		},
+	})
+	for _, layer := range []int{1, 2} {
+		s.Copper.Lines = append(s.Copper.Lines,
+			map[string]any{"net": "wall", "layer": layer, "startX": 0, "startY": 150, "endX": 300, "endY": 150, "lineWidth": 10, "locked": true},
+			map[string]any{"net": "wall", "layer": layer, "startX": 150, "startY": 150, "endX": 150, "endY": 200, "lineWidth": 10, "locked": true},
+		)
+	}
+	d := t.TempDir()
+	in := filepath.Join(d, "board.json")
+	writeRouteJSON(t, in, s)
+
+	// Default uses measured 22 mil via (not inflated to 24), and --via-dia below 22 is rejected.
+	opt := route.DefaultRules()
+	opt.ViaD = 0
+	nopt := negotiated.Options{Rules: opt}
+	if _, meta, err := batchBoardWithOptions(routeJSON(t, s), []string{"A"}, &nopt, nil); err != nil || nopt.Rules.ViaD != 22 || nopt.Rules.PadVia != 12 || meta.viaDrillMil != 12 {
+		t.Fatalf("expected measured via 22/12 and PadVia 12, got viaD=%v padVia=%v drill=%v err=%v", nopt.Rules.ViaD, nopt.Rules.PadVia, meta.viaDrillMil, err)
+	}
+	badOpt := negotiated.Options{Rules: route.Rules{Grid: 2.5, Width: 5, ViaD: 20}}
+	if _, _, err := batchBoardWithOptions(routeJSON(t, s), []string{"A"}, &badOpt, nil); err == nil || !strings.Contains(err.Error(), "undersized via diameter") {
+		t.Fatalf("expected undersized --via-dia rejection, got %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	run := func(out string, args ...string) error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := newPcbRouteCmd(&stdout, &stderr)
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		cmd.SetArgs(append([]string{"batch", "--board", in, "--out", out}, args...))
+		return cmd.Execute()
+	}
+
+	// Without --write-partial: fails and writes nothing.
+	outNo := filepath.Join(d, "no-partial.json")
+	if err := run(outNo, "--net", "A", "--net", "B", "--net", "C"); err == nil || !strings.Contains(stdout.String(), `"viaDiameterMil":22`) {
+		t.Fatalf("expected incomplete without --write-partial and viaDiameterMil=22, got err=%v out=%s", err, stdout.String())
+	}
+	if _, err := os.Stat(outNo); !os.IsNotExist(err) {
+		t.Fatal("wrote plan without --write-partial")
+	}
+
+	// With --write-partial: writes only conflict-free A & B with viaDiameter=22/viaDrill=12.
+	outPartial := filepath.Join(d, "partial.json")
+	if err := run(outPartial, "--net", "A", "--net", "B", "--net", "C", "--write-partial", "--escape-guard", "20"); err != nil {
+		t.Fatalf("expected --write-partial success, got err=%v out=%s stderr=%s", err, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"status":"partial-candidate"`) || !strings.Contains(stdout.String(), `"writtenNets":2`) || !strings.Contains(stdout.String(), `"escapeGuardMil":20`) {
+		t.Fatalf("unexpected partial summary: %s", stdout.String())
+	}
+	planBytes, err := os.ReadFile(outPartial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(planBytes), `"viaDiameter": 22`) || !strings.Contains(string(planBytes), `"viaDrill": 12`) || strings.Contains(string(planBytes), `"net": "C"`) {
+		t.Fatalf("unexpected partial plan JSON:\n%s", string(planBytes))
+	}
+	if _, err := loadPlanApplyTarget(outPartial, map[int]int{0: 1, 1: 2}, nil); err != nil {
+		t.Fatalf("partial plan must be loadable by plan-apply: %v", err)
+	}
+}

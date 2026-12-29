@@ -28,9 +28,16 @@
 
 ### Routing (copper tracks + vias)
 
-### 双层板普通信号的批量补线（实验性，离线）
+### 双层板与纯内层参考平面四层板的批量补线（实验性，离线）
 
-多条普通信号互相挡路时，先取新鲜的 `pcb dump --include-copper`，再用 `easyeda pcb route batch --board board.json --net PA2 --net PA3 --width 6 --out candidate.json`。网络和线宽（mil）换成本板实测值。每个 `--net` 会在候选中替换整网。先固定其余铜；有明确可动范围才逐项加 `--movable PA1`。避开已锁定铜、差分对、晶振、电源与地。每次使用新的输出路径。
+多条普通信号互相挡路时，先取新鲜的 `pcb dump --include-copper`，再用 `easyeda pcb route batch --board board.json --net PA2 --net PA3 --width 6 --out candidate.json`。支持 2 层板，以及内层仅含整面参考平面铺铜、所有走线与信号焊盘仅在 L1/L2 的 4 层板（自动识别；内层无铺铜但确需仅在 L1/L2 布线时显式传 `--signal-layers 1,2`；内层参考面网如 `GND`/`3V3` 仍拒绝作为普通 `--net`/`--movable` 传入，`offline-verified`）。网络和线宽（mil）换成本板实测值。每个 `--net` 会在候选中替换整网。先固定其余铜；有明确可动范围才逐项加 `--movable PA1`。避开已锁定铜、差分对、晶振、电源与地。每次使用新的输出路径。
+
+新增选项（`offline-verified`）：
+
+- `--via-dia <mil>`：默认 `0` 直接使用板级实测 `ViaDiameterMil`（不再抬高到 24 mil）；显式指定时不得小于实测下限。导出候选会带上 `viaDiameter` 与 `viaDrill`。
+- `--write-partial`：当部分网络未收敛但已布通子集零冲突、零丢线且通过 `check.Plan` 独立复验（保留失败网原铜作障碍）时，写出 `status: "partial-candidate"` 子集（仅含已布通网，不含 `failed: true` 条目），便于先落地再补剩余网络。
+- `--escape-guard <mil>`：为其余尚未布线的细间距 SMD 焊盘（同件同层 ≥ 4 脚、pitch ≤ 32 mil）沿出线方向保留短层内禁区（如 `20..30` mil，并避让邻近焊盘），避免先布网络横切相邻焊盘出口。
+- 带 `--movable` 时，若 `level 0` 已存在阻塞对（`blocked pairs`），求解器会提前结束该阶段并立刻把预算交给可动网扩展；若无任何可动扩展能解阻，末轮回退保留未阻塞网络的合法解。
 
 核对 JSON 中的 `failed`、`lost`、`violations` 和 `planWritten`。`rejectedLosses` 列出试算中因无法恢复而提前保留或拒绝重排的旧网，不表示工程已断线。当前网格不可达的焊盘对会跳过寻路。日志中的 reachable requests 只说明试拆后网格可达。查看 pair 结果确认两网是否能共存，最终以 JSON 为准。若提示 required vias cannot meet，先核对芯片引脚附近的过孔空间和周围可动铜，原条件下重复增加种子无法消除此间距冲突。若出现 `via reservation`，表示在可动名单内增加一条旧线尝试绕行。日志里的位置是候选栅格编号。`splice` 表示保留旧线两端并试算中段，`splice result` 记录该次试算结果。`pair escape` 表示两条引线已在网格上接到首孔，仍需检查通往其余焊盘的路径。`corridor retry` 表示在剩余预算内按共享间距范围重新寻路。`priority retry` 表示进一步尝试让后走网络避开先走网络的通道和孔位。两种日志中的 `unrouted` 是局部试算仍未接通的网络数，完整检查结果看 `splice result` 和最终 JSON。`pair escape unavailable` 表示本次改用预留位置继续搜索，不能据此断定布局无解。局部失败仍可能改为整网重布。确认最终 `moved` 范围和实际过孔位置，整网替换仍需审批。绕行路径上的远端旧线也可能参与试算，仍仅限明确指定的可动名单。排查整网重布失败时，先按种子查看 `hotspot` 的网络、层号和冲突范围，再看 `plane cut` 中试放回的线路、受影响的铜皮和首个断开端子。坐标单位为 mil，L0 为顶层、L1 为底层。日志来自离线试算，不能当作编辑器 DRC 或断线结论。预算到期后仍需完成当前搜索和必要检查，实际耗时可能更长。不完整时回查阻挡或调整布局，不能套用上次的文件。只有完整候选可进入 `pcb plan-apply --dry-run`，另核对板版本、网络、线宽、过孔尺寸和回流，按当前授权写入。保存重载后复查原生 DRC、未布网络与既有铜。离线候选不代表工程通过。
 
@@ -137,6 +144,7 @@ RECT/圆角 RECT/OVAL/圆焊盘、直线、实心多边形铜区、禁线区和�
 - `--project-uuid` 必填，每次回读都核对窗口仍是该工程的 PCB，窗口变了就在下一步停下。
 - `--replace-nets` 可以多列要顺带清掉旧铜的网络，但必须包含方案里的全部网络。
 - 方案的层是索引，用 `--layer-map`（默认 `0=1,1=2,2=16`）换成层号；单位 mil，y 向上。
+- 过孔尺寸契约（`offline-verified`）：`vias` 支持 `[x, y]`、`[x, y, diameter, hole]` 或 `{"x":..,"y":..,"diameter":..,"holeDiameter":..}`，网级支持可选 `viaDiameter`/`viaDrill`。缺失尺寸依次使用 `--via-diameter`/`--via-hole`、否则读取板级实测 `Via Size` 默认规则传入 `pcb.via.create`；无法确定有效尺寸（`diameter > hole > 0`）时失败关闭，避免连接器静默退回 `24/12 mil`。同坐标已有过孔尺寸偏差超过 `0.15 mil` 时会按目标尺寸替换。
 - 被替换网络上有锁定铜或圆弧走线时拒绝执行；先显式 `pcb track-lock --all --unlock`，圆弧先处理。
 - 命令不保存、不重铺、不跑 DRC。成功后仍须 `pcb pour-rebuild` → `pcb save` → `doc reload` → `pcb drc`。
 - 退出码非零表示没能证明板子与方案一致，此时不要保存，先看输出里的 `mismatches`。

@@ -113,6 +113,7 @@ const (
 	planApplyCoverEpsMil    = 0.01 // minimum bisection span for coverage check (mil)
 	planApplyCoverWidthEps  = 0.1  // width match tolerance for coverage (0.1 mil display rounding)
 	planApplyCoverMaxDepth  = 24
+	planApplyViaSizeTol     = 0.15 // outer/drill tolerance for via replacement (mil)
 )
 
 type planApplyNL struct {
@@ -427,14 +428,30 @@ func planApplyDiff(st *planApplyState, t *planApplyTarget) (off map[planApplyNL]
 		want[planApplyViaKey(v)] = v
 	}
 	have := map[string]bool{}
+	// Add size-mismatch check for vias when both plan and live sizes are known.
 	for _, v := range st.Vias {
 		if !t.Replace[v.Net] {
 			continue
 		}
 		k := planApplyViaKey(v.planApplyVia)
-		if _, ok := want[k]; !ok || have[k] { // not in the plan, or a duplicate on the same spot
+		w, ok := want[k]
+		if !ok || have[k] { // not in the plan, or a duplicate on the same spot
 			viaDel = append(viaDel, v)
 			mm = append(mm, planApplyMismatch{Net: v.Net, Kind: "via-extra", X: v.X, Y: v.Y})
+			continue
+		}
+		if w.DiameterMil > 0 && v.DiameterMil > 0 && math.Abs(w.DiameterMil-v.DiameterMil) > planApplyViaSizeTol {
+			viaDel = append(viaDel, v)
+			viaAdd = append(viaAdd, w)
+			mm = append(mm, planApplyMismatch{Net: v.Net, Kind: "via-diameter", ExpectedMil: planApplyRound(w.DiameterMil), ActualMil: planApplyRound(v.DiameterMil), X: v.X, Y: v.Y})
+			have[k] = true
+			continue
+		}
+		if w.HoleMil > 0 && v.HoleMil > 0 && math.Abs(w.HoleMil-v.HoleMil) > planApplyViaSizeTol {
+			viaDel = append(viaDel, v)
+			viaAdd = append(viaAdd, w)
+			mm = append(mm, planApplyMismatch{Net: v.Net, Kind: "via-hole", ExpectedMil: planApplyRound(w.HoleMil), ActualMil: planApplyRound(v.HoleMil), X: v.X, Y: v.Y})
+			have[k] = true
 			continue
 		}
 		have[k] = true
@@ -599,15 +616,124 @@ func runPlanApply(b planApplyBoard, t *planApplyTarget, maxPasses int, dryRun bo
 
 // ── plan file ────────────────────────────────────────────────────────────────
 
+// planApplyFileVia decodes either legacy [x, y], 4-tuple [x, y, dia, hole], or
+// object {"x":..,"y":..,"diameter":..,"holeDiameter":..} entries.
+type planApplyFileVia struct {
+	X, Y        float64
+	DiameterMil float64
+	HoleMil     float64
+}
+
+func (v *planApplyFileVia) UnmarshalJSON(raw []byte) error {
+	trimmed := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []float64
+		if err := json.Unmarshal(raw, &arr); err != nil {
+			return fmt.Errorf("via array must contain finite numbers: %w", err)
+		}
+		if len(arr) != 2 && len(arr) != 4 {
+			return fmt.Errorf("via array must have 2 [x,y] or 4 [x,y,diameter,hole] numbers, got %d", len(arr))
+		}
+		for _, n := range arr {
+			if !allFinite(n) {
+				return fmt.Errorf("via array contains non-finite coordinate or size")
+			}
+		}
+		v.X, v.Y = arr[0], arr[1]
+		if len(arr) == 4 {
+			v.DiameterMil, v.HoleMil = arr[2], arr[3]
+		}
+	} else {
+		var obj struct {
+			X            *float64 `json:"x"`
+			Y            *float64 `json:"y"`
+			Diameter     *float64 `json:"diameter"`
+			DiameterMil  *float64 `json:"diameterMil"`
+			HoleDiameter *float64 `json:"holeDiameter"`
+			HoleMil      *float64 `json:"holeMil"`
+			DrillMil     *float64 `json:"drillMil"`
+		}
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return fmt.Errorf("via object invalid: %w", err)
+		}
+		if obj.X == nil || obj.Y == nil || !allFinite(*obj.X, *obj.Y) {
+			return fmt.Errorf("via object requires finite x and y")
+		}
+		v.X, v.Y = *obj.X, *obj.Y
+		for _, p := range []*float64{obj.Diameter, obj.DiameterMil} {
+			if p != nil {
+				v.DiameterMil = *p
+				break
+			}
+		}
+		for _, p := range []*float64{obj.HoleDiameter, obj.HoleMil, obj.DrillMil} {
+			if p != nil {
+				v.HoleMil = *p
+				break
+			}
+		}
+	}
+	if !allFinite(v.DiameterMil, v.HoleMil) || v.DiameterMil < 0 || v.HoleMil < 0 {
+		return fmt.Errorf("via diameter/hole must be finite and non-negative")
+	}
+	if v.DiameterMil > 0 && v.HoleMil > 0 && v.DiameterMil <= v.HoleMil {
+		return fmt.Errorf("via diameter %.2f must exceed hole %.2f", v.DiameterMil, v.HoleMil)
+	}
+	return nil
+}
+
 type planApplyFileNet struct {
-	Net    string  `json:"net"`
-	Width  float64 `json:"width"`
-	Failed bool    `json:"failed"`
-	Lines  []struct {
+	Net         string  `json:"net"`
+	Width       float64 `json:"width"`
+	ViaDiameter float64 `json:"viaDiameter,omitempty"`
+	ViaDrill    float64 `json:"viaDrill,omitempty"`
+	Failed      bool    `json:"failed"`
+	Lines       []struct {
 		Layer          int
 		X1, Y1, X2, Y2 float64
 	} `json:"lines"`
-	Vias [][2]float64 `json:"vias"`
+	Vias []planApplyFileVia `json:"vias"`
+}
+
+// applyPlanViaFallback fills missing via sizes on target using optional CLI
+// overrides first and then the board's live Via Size rule lookup. Fails closed
+// if any via still lacks valid outer/drill dimensions (dia > hole > 0).
+func applyPlanViaFallback(target *planApplyTarget, cliDia, cliHole float64, ruleLookup func(net string) (dia, hole float64, err error)) error {
+	if target == nil || len(target.Vias) == 0 {
+		return nil
+	}
+	if !allFinite(cliDia, cliHole) || cliDia < 0 || cliHole < 0 {
+		return fmt.Errorf("--via-diameter and --via-hole must be finite and non-negative")
+	}
+	if cliDia > 0 && cliHole > 0 && cliDia <= cliHole {
+		return fmt.Errorf("--via-diameter (%.2f) must exceed --via-hole (%.2f)", cliDia, cliHole)
+	}
+	for i := range target.Vias {
+		v := &target.Vias[i]
+		if v.DiameterMil <= 0 && cliDia > 0 {
+			v.DiameterMil = cliDia
+		}
+		if v.HoleMil <= 0 && cliHole > 0 {
+			v.HoleMil = cliHole
+		}
+		if (v.DiameterMil <= 0 || v.HoleMil <= 0) && ruleLookup != nil {
+			dia, hole, err := ruleLookup(v.Net)
+			if err != nil {
+				return err
+			}
+			if v.DiameterMil <= 0 {
+				v.DiameterMil = dia
+			}
+			if v.HoleMil <= 0 {
+				v.HoleMil = hole
+			}
+		}
+		if !allFinite(v.DiameterMil, v.HoleMil) || v.DiameterMil <= 0 || v.HoleMil <= 0 || v.DiameterMil <= v.HoleMil {
+			return fmt.Errorf("net %s via at (%.1f, %.1f) lacks valid diameter/hole (got %.2f/%.2f mil); specify sizes in plan JSON, pass --via-diameter/--via-hole, or configure live Via Size rules",
+				v.Net, v.X, v.Y, v.DiameterMil, v.HoleMil)
+		}
+	}
+	return nil
 }
 
 // parsePlanApplyLayerMap reads "0=1,1=2,2=16": plan layer index → EasyEDA layer id.
@@ -672,7 +798,17 @@ func loadPlanApplyTarget(path string, layerMap map[int]int, replace []string) (*
 		}
 		seen := map[string]bool{}
 		for _, v := range n.Vias {
-			pv := planApplyVia{Net: n.Net, X: v[0], Y: v[1]}
+			dia, hole := v.DiameterMil, v.HoleMil
+			if dia == 0 {
+				dia = n.ViaDiameter
+			}
+			if hole == 0 {
+				hole = n.ViaDrill
+			}
+			if !allFinite(dia, hole) || dia < 0 || hole < 0 || (dia > 0 && hole > 0 && dia <= hole) {
+				return nil, fmt.Errorf("%s: net %s has invalid via size %.2f/%.2f", path, n.Net, dia, hole)
+			}
+			pv := planApplyVia{Net: n.Net, X: v.X, Y: v.Y, DiameterMil: dia, HoleMil: hole}
 			if k := planApplyViaKey(pv); !seen[k] {
 				seen[k] = true
 				t.Vias = append(t.Vias, pv)
