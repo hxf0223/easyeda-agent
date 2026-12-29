@@ -182,12 +182,21 @@ for (const mode of ['filled', 'empty', 'rebuild-throws', 'changed-after-rebuild'
 			},
 		};
 		t.after(() => { delete (globalThis as any).eda; });
-		const { result }: any = await runAction('pcb.pour.create', { points, net: 'GND',
+		const { result, warnings }: any = await runAction('pcb.pour.create', { points, net: 'GND',
 			...(mode === 'host-default-width' ? {} : { lineWidth: 0.2 }), name: 'GROUND' });
 		assert.equal(creates, 1); assert.equal(reads, 2); assert.equal(rebuilds, 1);
 		assert.equal(result.rebuildAttempted, true); assert.equal(result.verified, mode !== 'changed-after-rebuild');
 		assert.equal(result.poured, !['empty', 'rebuild-throws'].includes(mode));
-		if (mode === 'rebuild-throws') assert.match(result.rebuildError, /no materialization/);
+		if (mode === 'rebuild-throws') {
+			assert.match(result.rebuildError, /no materialization/);
+			assert.ok(Array.isArray(warnings) && warnings.length === 1);
+			assert.match(warnings[0], /no materialization/);
+		} else if (mode === 'empty') {
+			assert.ok(Array.isArray(warnings) && warnings.length === 1);
+			assert.match(warnings[0], /poured=false/);
+		} else if (mode === 'filled') {
+			assert.equal(warnings, undefined);
+		}
 		if (mode === 'changed-after-rebuild') { assert.equal(result.partial, true); assert.deepEqual(result.differences, ['lineWidth']); }
 		else assert.notEqual(result.partial, true);
 	});

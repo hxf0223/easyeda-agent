@@ -1,6 +1,9 @@
 package daemon
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"path/filepath"
 	"testing"
 	"time"
@@ -41,5 +44,47 @@ func TestArtifactDir(t *testing.T) {
 	// no cwd, no config → fallback
 	if got := (&Server{}).artifactDir(""); got != "artifacts" {
 		t.Errorf("fallback case: %q", got)
+	}
+}
+
+func TestPersistArtifactsBackfillsNullSha256(t *testing.T) {
+	payload := []byte("fake-png-bytes")
+	sum := sha256.Sum256(payload)
+	wantHash := hex.EncodeToString(sum[:])
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	s := &Server{}
+
+	cases := []struct {
+		name    string
+		result  map[string]any
+		wantKey bool
+		wantVal any
+	}{
+		{"nil slot backfilled", map[string]any{"sha256": nil}, true, wantHash},
+		{"empty string slot backfilled", map[string]any{"sha256": ""}, true, wantHash},
+		{"non-empty hash preserved", map[string]any{"sha256": "already-set"}, true, "already-set"},
+		{"absent key not added", map[string]any{"other": 1}, false, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &protocol.Response{
+				Envelope: protocol.Envelope{CreatedAt: time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)},
+				Result:   tc.result,
+				Artifacts: []protocol.Artifact{
+					{ID: "art_test1234", Kind: "pcb_snapshot", FileName: "snap.png", InlineBase64: b64},
+				},
+			}
+			s.persistArtifacts(resp, t.TempDir())
+			got, ok := resp.Result["sha256"]
+			if ok != tc.wantKey {
+				t.Fatalf("sha256 key present=%v, want %v (result=%v)", ok, tc.wantKey, resp.Result)
+			}
+			if tc.wantKey && got != tc.wantVal {
+				t.Fatalf("result.sha256 = %v, want %v", got, tc.wantVal)
+			}
+			if resp.Artifacts[0].SHA256 != wantHash {
+				t.Fatalf("artifact.SHA256 = %q, want %q", resp.Artifacts[0].SHA256, wantHash)
+			}
+		})
 	}
 }

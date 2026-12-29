@@ -1,6 +1,8 @@
 package app
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 	"time"
 )
@@ -89,5 +91,42 @@ func TestTruncPageName_CutsOnRunes(t *testing.T) {
 	}
 	if len([]rune(got)) > 18 {
 		t.Errorf("截断后 %d runes, want ≤18", len([]rune(got)))
+	}
+}
+
+func TestSummarizeAuditCost_CountsEffectFailuresAndWarnings(t *testing.T) {
+	t0, _ := time.Parse(time.RFC3339, "2026-12-29T10:43:24Z")
+	rows := []auditRow{
+		{
+			Ts: t0, Action: "pcb.track.lock", OK: true, DurationMs: 120,
+			Result: map[string]any{
+				"verified": false,
+				"failures": []any{"lines 9f4f9bf4ad44cfe6: host did not apply the lock write"},
+			},
+		},
+		{
+			Ts: t0.Add(time.Second), Action: "pcb.track.lock", OK: true, DurationMs: 80,
+			Result: map[string]any{"verified": true},
+		},
+		{
+			// 只读动作即使带 partial:true 也不算效果失败。
+			Ts: t0.Add(2 * time.Second), Action: "pcb.components.list", OK: true, DurationMs: 50,
+			Result:   map[string]any{"partial": true},
+			Warnings: []string{"inventory note"},
+		},
+	}
+	rep := summarizeAuditCost(rows, map[string]bool{"pcb.track.lock": true})
+	if rep.Failures != 1 || rep.EffectFailures != 1 || rep.Warnings != 1 {
+		t.Fatalf("got failures=%d effectFailures=%d warnings=%d, want 1/1/1",
+			rep.Failures, rep.EffectFailures, rep.Warnings)
+	}
+	if len(rep.TopFails) != 1 || rep.TopFails[0].Action != "pcb.track.lock" || rep.TopFails[0].EffectFailures != 1 {
+		t.Fatalf("TopFails = %+v, want pcb.track.lock with 1 effect failure", rep.TopFails)
+	}
+	var buf bytes.Buffer
+	renderCostReport(rep, &buf)
+	out := buf.String()
+	if !strings.Contains(out, "假成功/效果失败 1") || !strings.Contains(out, "含 1 假成功") || !strings.Contains(out, "告警            1 条响应含 warnings") {
+		t.Fatalf("rendered output missing effect failure/warning annotations:\n%s", out)
 	}
 }

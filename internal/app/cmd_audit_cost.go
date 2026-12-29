@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/zhoushoujianwork/easyeda-agent/internal/daemon"
 	"github.com/zhoushoujianwork/easyeda-agent/internal/protocol"
 )
 
@@ -49,10 +50,11 @@ var auditProbeActions = map[string]bool{
 
 // auditActionStat 是一个动作的聚合。
 type auditActionStat struct {
-	Action   string  `json:"action"`
-	Calls    int     `json:"calls"`
-	Failures int     `json:"failures"`
-	Seconds  float64 `json:"seconds"`
+	Action         string  `json:"action"`
+	Calls          int     `json:"calls"`
+	Failures       int     `json:"failures"`
+	EffectFailures int     `json:"effectFailures,omitempty"`
+	Seconds        float64 `json:"seconds"`
 }
 
 // auditCostReport 是一场跑的成本画像。
@@ -68,9 +70,11 @@ type auditCostReport struct {
 	// ThinkMinutes 是墙钟减去 daemon 侧 —— agent 思考 + 编译 + 人工介入的时间。
 	ThinkMinutes float64 `json:"thinkMinutes"`
 
-	Calls    int     `json:"calls"`
-	Failures int     `json:"failures"`
-	FailRate float64 `json:"failRate"`
+	Calls          int     `json:"calls"`
+	Failures       int     `json:"failures"`
+	EffectFailures int     `json:"effectFailures,omitempty"`
+	Warnings       int     `json:"warnings,omitempty"`
+	FailRate       float64 `json:"failRate"`
 	// Probes / ProbeShare 是上下文探测的次数与占比(见 auditProbeActions)。
 	Probes     int     `json:"probes"`
 	ProbeShare float64 `json:"probeShare"`
@@ -101,15 +105,22 @@ func summarizeAuditCost(rows []auditRow, mutating map[string]bool) auditCostRepo
 	rep.WallMinutes = last.Sub(first).Minutes()
 
 	type agg struct {
-		calls, fails int
-		ms           float64
+		calls, fails, effectFails int
+		ms                        float64
 	}
 	byAction := map[string]*agg{}
 	var totalMs float64
 	for _, r := range rows {
 		rep.Calls++
-		if !r.OK {
+		effectFail := r.OK && mutating[r.Action] && daemon.EffectNotLandedFromResult(r.Result)
+		if !r.OK || effectFail {
 			rep.Failures++
+		}
+		if effectFail {
+			rep.EffectFailures++
+		}
+		if len(r.Warnings) > 0 {
+			rep.Warnings++
 		}
 		if auditProbeActions[r.Action] {
 			rep.Probes++
@@ -125,8 +136,11 @@ func summarizeAuditCost(rows []auditRow, mutating map[string]bool) auditCostRepo
 		}
 		a.calls++
 		a.ms += r.DurationMs
-		if !r.OK {
+		if !r.OK || effectFail {
 			a.fails++
+		}
+		if effectFail {
+			a.effectFails++
 		}
 	}
 	rep.DaemonMinutes = totalMs / 1000 / 60
@@ -141,7 +155,7 @@ func summarizeAuditCost(rows []auditRow, mutating map[string]bool) auditCostRepo
 
 	stats := make([]auditActionStat, 0, len(byAction))
 	for name, a := range byAction {
-		stats = append(stats, auditActionStat{Action: name, Calls: a.calls, Failures: a.fails, Seconds: a.ms / 1000})
+		stats = append(stats, auditActionStat{Action: name, Calls: a.calls, Failures: a.fails, EffectFailures: a.effectFails, Seconds: a.ms / 1000})
 	}
 	// **按耗时排,不按次数** —— 首版按次数排,把我自己引到了错误的靶子上:
 	// 探测占 65% 的次数却只占 1.4% 的时间(22 秒),而真正吃掉 86% 机器时间的
@@ -209,6 +223,12 @@ func appendCostLedger(rep auditCostReport) error {
 		"failRate": costRound3(rep.FailRate), "probes": rep.Probes, "probeShare": costRound3(rep.ProbeShare),
 		"mutations": rep.Mutations, "tokens": rep.Tokens, "note": rep.Note,
 	}
+	if rep.EffectFailures > 0 {
+		line["effectFailures"] = rep.EffectFailures
+	}
+	if rep.Warnings > 0 {
+		line["warnings"] = rep.Warnings
+	}
 	b, err := json.Marshal(line)
 	if err != nil {
 		return err
@@ -266,7 +286,14 @@ func renderCostReport(rep auditCostReport, stdout io.Writer) {
 		rep.DaemonMinutes, pct(rep.DaemonMinutes, rep.WallMinutes))
 	fmt.Fprintf(stdout, "  └ 其余          %.1f 分钟(%.0f%%)—— agent 思考/编译/人工介入\n\n",
 		rep.ThinkMinutes, pct(rep.ThinkMinutes, rep.WallMinutes))
-	fmt.Fprintf(stdout, "  调用            %d 次,失败 %d(%.1f%%)\n", rep.Calls, rep.Failures, rep.FailRate*100)
+	if rep.EffectFailures > 0 {
+		fmt.Fprintf(stdout, "  调用            %d 次,失败 %d(%.1f%%,其中 ok:true 假成功/效果失败 %d)\n", rep.Calls, rep.Failures, rep.FailRate*100, rep.EffectFailures)
+	} else {
+		fmt.Fprintf(stdout, "  调用            %d 次,失败 %d(%.1f%%)\n", rep.Calls, rep.Failures, rep.FailRate*100)
+	}
+	if rep.Warnings > 0 {
+		fmt.Fprintf(stdout, "  告警            %d 条响应含 warnings\n", rep.Warnings)
+	}
 	fmt.Fprintf(stdout, "  ├ 上下文探测     %d 次(%.0f%%)但只花 %.0fs(机器时间的 %.1f%%)—— 次数多≠贵,\n",
 		rep.Probes, rep.ProbeShare*100, rep.ProbeSeconds, pct(rep.ProbeSeconds/60, rep.DaemonMinutes))
 	fmt.Fprintf(stdout, "  │                它真正的诊断价值是反映**跑了多少条 CLI 命令**(每条固定 2~3 发)\n")
@@ -292,8 +319,13 @@ func renderCostReport(rep auditCostReport, stdout io.Writer) {
 	if len(rep.TopFails) > 0 {
 		fmt.Fprintf(stdout, "\n  失败 top(失败率高 = 那条路可能根本没在工作):\n")
 		for _, s := range rep.TopFails {
-			fmt.Fprintf(stdout, "    %-34s %3d/%d(%.0f%%)\n",
-				s.Action, s.Failures, s.Calls, float64(s.Failures)/float64(s.Calls)*100)
+			if s.EffectFailures > 0 {
+				fmt.Fprintf(stdout, "    %-34s %3d/%d(%.0f%%,含 %d 假成功)\n",
+					s.Action, s.Failures, s.Calls, float64(s.Failures)/float64(s.Calls)*100, s.EffectFailures)
+			} else {
+				fmt.Fprintf(stdout, "    %-34s %3d/%d(%.0f%%)\n",
+					s.Action, s.Failures, s.Calls, float64(s.Failures)/float64(s.Calls)*100)
+			}
 		}
 	}
 }

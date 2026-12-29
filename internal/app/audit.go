@@ -79,6 +79,9 @@ func newAuditTailCmd(stdout, stderr io.Writer) *cobra.Command {
 // readLastLines walks the audit directory in reverse chronological order
 // (newest day first) and accumulates up to n lines from the most recent files.
 func readLastLines(dir string, n int) ([]string, error) {
+	if n <= 0 {
+		return nil, nil
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -101,13 +104,10 @@ func readLastLines(dir string, n int) ([]string, error) {
 			break
 		}
 		path := filepath.Join(dir, name)
-		lines, err := readFileLines(path)
+		need := n - len(collected)
+		lines, err := readLastFileLines(path, need)
 		if err != nil {
 			return nil, err
-		}
-		need := n - len(collected)
-		if len(lines) > need {
-			lines = lines[len(lines)-need:]
 		}
 		// Older lines first within the file.
 		collected = append(lines, collected...)
@@ -115,20 +115,53 @@ func readLastLines(dir string, n int) ([]string, error) {
 	return collected, nil
 }
 
-func readFileLines(path string) ([]string, error) {
+// readLastFileLines streams path with no fixed line-length cap and keeps only
+// the final limit lines in a ring buffer so large JSONL files never exhaust
+// bufio.Scanner's token limit or memory.
+func readLastFileLines(path string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	// 1 MiB per line is enough for the largest action result payloads we expect.
-	scanner.Buffer(make([]byte, 1<<20), 1<<20)
-	var out []string
-	for scanner.Scan() {
-		out = append(out, scanner.Text())
+	reader := bufio.NewReaderSize(f, 64*1024)
+	ring := make([]string, limit)
+	pos := 0
+	count := 0
+	push := func(line string) {
+		line = strings.TrimSuffix(line, "\n")
+		line = strings.TrimSuffix(line, "\r")
+		ring[pos] = line
+		pos = (pos + 1) % limit
+		count++
 	}
-	return out, scanner.Err()
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			push(line)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	if count <= limit {
+		out := make([]string, count)
+		copy(out, ring[:count])
+		return out, nil
+	}
+	out := make([]string, limit)
+	copy(out, ring[pos:])
+	copy(out[limit-pos:], ring[:pos])
+	return out, nil
 }
 
 // (unused but available for a future `audit since <duration>` subcommand)

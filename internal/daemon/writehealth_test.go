@@ -327,6 +327,9 @@ func mutResp(id string, result map[string]any) *protocol.Response {
 func TestEffectFromResponseMinesConnectorReadback(t *testing.T) {
 	del := &protocol.Request{Envelope: protocol.Envelope{ID: "r"}, Action: "schematic.primitives.delete"}
 	mod := &protocol.Request{Envelope: protocol.Envelope{ID: "r"}, Action: "schematic.component.modify"}
+	lock := &protocol.Request{Envelope: protocol.Envelope{ID: "r"}, Action: "pcb.track.lock"}
+	save := &protocol.Request{Envelope: protocol.Envelope{ID: "r"}, Action: "pcb.save"}
+	pour := &protocol.Request{Envelope: protocol.Envelope{ID: "r"}, Action: "pcb.pour.create"}
 	read := &protocol.Request{Envelope: protocol.Envelope{ID: "r"}, Action: "schematic.components.list"}
 
 	cases := []struct {
@@ -351,6 +354,14 @@ func TestEffectFromResponseMinesConnectorReadback(t *testing.T) {
 		{"#151 notApplied", mod,
 			mutResp("r", map[string]any{"applied": []any{"Value"}, "notApplied": []any{"Designator"}}), effectNotLanded},
 		{"deleted:false", del, mutResp("r", map[string]any{"deleted": false}), effectNotLanded},
+		{"pcb.track.lock verified:false + failures", lock,
+			mutResp("r", map[string]any{"verified": false, "failures": []any{"lines a: host did not apply the lock write"}}), effectNotLanded},
+		{"pcb.track.lock geometryChanged", lock,
+			mutResp("r", map[string]any{"geometryChanged": []any{"vias v1: holeDiameter 12.01 → 12"}}), effectNotLanded},
+		{"verified:false", mod, mutResp("r", map[string]any{"verified": false}), effectNotLanded},
+		{"saved:false", save, mutResp("r", map[string]any{"saved": false}), effectNotLanded},
+		{"pcb.pour.create verified:true poured:false 不误报连接器退化", pour,
+			mutResp("r", map[string]any{"verified": true, "poured": false}), effectUnknown},
 		{"干净成功没有证据 → unknown(ok 不是落地的证明)", del,
 			mutResp("r", map[string]any{"deleted": map[string]any{"text": float64(4)}, "total": float64(4)}), effectUnknown},
 		{"读动作没有「效果」可验", read,

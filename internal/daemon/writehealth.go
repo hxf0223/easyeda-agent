@@ -629,6 +629,48 @@ func (t *writeHealthTracker) all() map[string]WindowWriteHealth {
 // proof the write landed, so the absence of these keys stays effectUnknown.
 // Positive (landed) verdicts come from 通道 B, where a command actually read the
 // canvas back.
+// EffectNotLandedFromResult inspects a connector result payload for explicit
+// read-back evidence that a mutating action failed or only partially applied,
+// even when the envelope returned ok:true. Shared by writeHealth (channel A)
+// and `easyeda audit cost` so both surfaces classify fake successes identically.
+func EffectNotLandedFromResult(result map[string]any) bool {
+	if result == nil {
+		return false
+	}
+	// #151 partial-application convention: the canvas changed, but not fully.
+	if b, ok := result["partial"].(bool); ok && b {
+		return true
+	}
+	// Explicit post-write verification flags (e.g. pcb.track.lock, pcb.save).
+	if b, ok := result["verified"].(bool); ok && !b {
+		return true
+	}
+	if b, ok := result["saved"].(bool); ok && !b {
+		return true
+	}
+	// issue #164: primitives.delete re-reads and reports the survivors.
+	if n, ok := numberField(result["survivedTotal"]); ok && n > 0 {
+		return true
+	}
+	if nonEmptyCollection(result["survived"]) || nonEmptyCollection(result["survivedIds"]) {
+		return true
+	}
+	if nonEmptyCollection(result["notApplied"]) {
+		return true
+	}
+	// pcb.track.lock reports per-primitive lock drops and dimension drift here.
+	if nonEmptyCollection(result["failures"]) || nonEmptyCollection(result["geometryChanged"]) {
+		return true
+	}
+	// component.delete / pin.disconnect report a plain boolean verdict.
+	for _, key := range []string{"deleted", "disconnected"} {
+		if b, ok := result[key].(bool); ok && !b {
+			return true
+		}
+	}
+	return false
+}
+
 func effectFromResponse(req *protocol.Request, resp *protocol.Response) effectVerdict {
 	if req == nil || resp == nil || !resp.OK || resp.Result == nil {
 		return effectUnknown
@@ -636,25 +678,8 @@ func effectFromResponse(req *protocol.Request, resp *protocol.Response) effectVe
 	if !requestMutates(req) {
 		return effectUnknown // a read has no "effect" to verify
 	}
-	// #151 partial-application convention: the canvas changed, but not fully.
-	if b, ok := resp.Result["partial"].(bool); ok && b {
+	if EffectNotLandedFromResult(resp.Result) {
 		return effectNotLanded
-	}
-	// issue #164: primitives.delete re-reads and reports the survivors.
-	if n, ok := numberField(resp.Result["survivedTotal"]); ok && n > 0 {
-		return effectNotLanded
-	}
-	if nonEmptyCollection(resp.Result["survived"]) || nonEmptyCollection(resp.Result["survivedIds"]) {
-		return effectNotLanded
-	}
-	if nonEmptyCollection(resp.Result["notApplied"]) {
-		return effectNotLanded
-	}
-	// component.delete / pin.disconnect report a plain boolean verdict.
-	for _, key := range []string{"deleted", "disconnected"} {
-		if b, ok := resp.Result[key].(bool); ok && !b {
-			return effectNotLanded
-		}
 	}
 	return effectUnknown
 }

@@ -140,6 +140,48 @@ test('pcb.snapshot defaults to the public board-outline fit and labels the viewp
 	finally { delete (globalThis as any).eda; }
 });
 
+test('pcb.snapshot computes sha256 and triggers staleRetry without crypto.subtle', async (t) => {
+	const origCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+	const origCrypto = globalThis.crypto;
+	Object.defineProperty(globalThis, 'crypto', {
+		value: { randomUUID: () => origCrypto.randomUUID(), subtle: undefined },
+		configurable: true,
+	});
+	t.after(() => {
+		if (origCryptoDesc) Object.defineProperty(globalThis, 'crypto', origCryptoDesc);
+		else delete (globalThis as any).crypto;
+		delete (globalThis as any).eda;
+	});
+
+	let ratlineRecomputes = 0;
+	let captures = 0;
+	(globalThis as any).eda = {
+		dmt_EditorControl: {
+			zoomToAllPrimitives: async () => true,
+			getCurrentRenderedAreaImage: async () => {
+				captures++;
+				return new Blob(['same-frame'], { type: 'image/png' });
+			},
+		},
+		pcb_Document: {
+			zoomToBoardOutline: async () => true,
+			startCalculatingRatline: async () => { ratlineRecomputes++; return true; },
+		},
+	};
+
+	const first: any = await runAction('pcb.snapshot', {});
+	assert.match(first.result.sha256, /^[0-9a-f]{64}$/);
+	assert.equal(first.result.staleRetry, false);
+	assert.equal(first.result.stale, false);
+
+	const second: any = await runAction('pcb.snapshot', { previousSha256: first.result.sha256 });
+	assert.equal(second.result.sha256, first.result.sha256);
+	assert.equal(second.result.staleRetry, true);
+	assert.equal(second.result.stale, true);
+	assert.equal(ratlineRecomputes, 1);
+	assert.equal(captures, 3);
+});
+
 test('pcb.snapshot refuses while the EasyEDA tab is hidden instead of returning a stale frame', async () => {
 	let captures = 0;
 	(globalThis as any).eda = {
@@ -5829,6 +5871,211 @@ test('pcb.track.lock reports a dropped lock write without falling back to a full
 	finally { delete (globalThis as any).eda; }
 });
 
+type FakeLineState = {
+	id: string;
+	net: string;
+	layer: number;
+	startX: number;
+	startY: number;
+	endX: number;
+	endY: number;
+	lineWidth: number;
+	locked: boolean;
+};
+
+function fakeLinePrimitive(state: FakeLineState, preciseOpts?: { roundLineWidth?: number; unavailable?: boolean }) {
+	const makeView = (exact: boolean): any => ({
+		getState_PrimitiveId: () => state.id,
+		getState_Net: () => state.net,
+		getState_Layer: () => state.layer,
+		getState_StartX: () => exact ? state.startX : Math.round(state.startX * 10) / 10,
+		getState_StartY: () => exact ? state.startY : Math.round(state.startY * 10) / 10,
+		getState_EndX: () => exact ? state.endX : Math.round(state.endX * 10) / 10,
+		getState_EndY: () => exact ? state.endY : Math.round(state.endY * 10) / 10,
+		getState_LineWidth: () => exact ? (preciseOpts?.roundLineWidth ?? state.lineWidth) : Math.round(state.lineWidth * 10) / 10,
+		getState_PrimitiveLock: () => state.locked,
+		toAsync: preciseOpts?.unavailable ? undefined : () => ({ reset: async () => makeView(true) }),
+	});
+	return makeView(false);
+}
+
+test('pcb.track.lock verifies host collinear merge into a new locked ID (L13547 regression)', async () => {
+	const lines = new Map<string, FakeLineState>([
+		['9f4f9bf4ad44cfe6', { id: '9f4f9bf4ad44cfe6', net: 'GND', layer: 1, startX: 258.1, startY: 716, endX: 315, endY: 716, lineWidth: 12, locked: false }],
+		['9ab54f88763ec9ff', { id: '9ab54f88763ec9ff', net: 'GND', layer: 1, startX: 315, startY: 716, endX: 346, endY: 716, lineWidth: 12, locked: false }],
+	]);
+	let modifyCalls = 0;
+	(globalThis as any).eda = {
+		pcb_PrimitiveLine: {
+			getAll: async () => [...lines.values()].map(s => fakeLinePrimitive(s)),
+			get: async (id: string) => {
+				const s = lines.get(id);
+				return s ? fakeLinePrimitive(s) : undefined;
+			},
+			modify: async (id: string, patch: Record<string, unknown>) => {
+				modifyCalls++;
+				if (id === '9f4f9bf4ad44cfe6' && patch.primitiveLock === true) {
+					lines.delete('9f4f9bf4ad44cfe6');
+					lines.delete('9ab54f88763ec9ff');
+					lines.set('a362e94b47823ad7', { id: 'a362e94b47823ad7', net: 'GND', layer: 1, startX: 258.1, startY: 716, endX: 346, endY: 716, lineWidth: 12, locked: true });
+				}
+			},
+		},
+		pcb_PrimitiveArc: { getAll: async () => [] },
+		pcb_PrimitiveVia: { getAll: async () => [] },
+		pcb_PrimitiveFill: { getAll: async () => [] },
+	};
+	try {
+		const res: any = await runAction('pcb.track.lock', { net: ['GND'], locked: true });
+		assert.equal(modifyCalls, 1, 'second retired segment should be verified via merge cache without calling modify');
+		assert.equal(res.result.verified, true);
+		assert.equal(res.result.geometryVerified, true);
+		assert.deepEqual(res.result.failures, []);
+		assert.deepEqual(res.result.geometryChanged, []);
+		assert.equal(res.result.counts.lines, 2);
+		assert.deepEqual(res.result.merged, [
+			{ fromPrimitiveId: '9f4f9bf4ad44cfe6', intoPrimitiveId: 'a362e94b47823ad7' },
+			{ fromPrimitiveId: '9ab54f88763ec9ff', intoPrimitiveId: 'a362e94b47823ad7' },
+		]);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.track.lock verifies host in-place collinear merge keeping the first ID', async () => {
+	const lines = new Map<string, FakeLineState>([
+		['seg1', { id: 'seg1', net: 'GND', layer: 1, startX: 100, startY: 200, endX: 150, endY: 200, lineWidth: 12, locked: false }],
+		['seg2', { id: 'seg2', net: 'GND', layer: 1, startX: 150, startY: 200, endX: 200, endY: 200, lineWidth: 12, locked: false }],
+	]);
+	(globalThis as any).eda = {
+		pcb_PrimitiveLine: {
+			getAll: async () => [...lines.values()].map(s => fakeLinePrimitive(s)),
+			get: async (id: string) => {
+				const s = lines.get(id);
+				return s ? fakeLinePrimitive(s) : undefined;
+			},
+			modify: async (id: string, patch: Record<string, unknown>) => {
+				if (id === 'seg1' && patch.primitiveLock === true) {
+					lines.set('seg1', { id: 'seg1', net: 'GND', layer: 1, startX: 100, startY: 200, endX: 200, endY: 200, lineWidth: 12, locked: true });
+					lines.delete('seg2');
+				}
+			},
+		},
+		pcb_PrimitiveArc: { getAll: async () => [] },
+		pcb_PrimitiveVia: { getAll: async () => [] },
+		pcb_PrimitiveFill: { getAll: async () => [] },
+	};
+	try {
+		const res: any = await runAction('pcb.track.lock', { net: ['GND'], locked: true });
+		assert.equal(res.result.verified, true);
+		assert.equal(res.result.geometryVerified, true);
+		assert.deepEqual(res.result.failures, []);
+		assert.deepEqual(res.result.geometryChanged, []);
+		assert.equal(res.result.counts.lines, 2);
+		assert.deepEqual(res.result.merged, [{ fromPrimitiveId: 'seg2', intoPrimitiveId: 'seg1' }]);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.track.lock flags lineWidth rounding during collinear merge', async () => {
+	const lines = new Map<string, FakeLineState>([
+		['s1', { id: 's1', net: 'GND', layer: 1, startX: 100, startY: 200, endX: 150, endY: 200, lineWidth: 12.01, locked: false }],
+		['s2', { id: 's2', net: 'GND', layer: 1, startX: 150, startY: 200, endX: 200, endY: 200, lineWidth: 12.01, locked: false }],
+	]);
+	(globalThis as any).eda = {
+		pcb_PrimitiveLine: {
+			getAll: async () => [...lines.values()].map(s => fakeLinePrimitive(s)),
+			get: async (id: string) => {
+				const s = lines.get(id);
+				return s ? fakeLinePrimitive(s) : undefined;
+			},
+			modify: async (id: string, patch: Record<string, unknown>) => {
+				if (id === 's1' && patch.primitiveLock === true) {
+					lines.delete('s1');
+					lines.delete('s2');
+					lines.set('m1', { id: 'm1', net: 'GND', layer: 1, startX: 100, startY: 200, endX: 200, endY: 200, lineWidth: 12, locked: true });
+				}
+			},
+		},
+		pcb_PrimitiveArc: { getAll: async () => [] },
+		pcb_PrimitiveVia: { getAll: async () => [] },
+		pcb_PrimitiveFill: { getAll: async () => [] },
+	};
+	try {
+		const res: any = await runAction('pcb.track.lock', { net: ['GND'], locked: true });
+		assert.equal(res.result.verified, false);
+		assert.ok(res.result.geometryChanged.length > 0);
+		assert.match(res.result.geometryChanged[0], /lineWidth 12\.01 → 12/);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.track.lock fails when merged target stays unlocked or segment vanishes with no replacement', async () => {
+	for (const mode of ['unlocked-replacement', 'vanished'] as const) {
+		const lines = new Map<string, FakeLineState>([
+			['s1', { id: 's1', net: 'GND', layer: 1, startX: 100, startY: 200, endX: 150, endY: 200, lineWidth: 12, locked: false }],
+			['s2', { id: 's2', net: 'GND', layer: 1, startX: 150, startY: 200, endX: 200, endY: 200, lineWidth: 12, locked: false }],
+		]);
+		(globalThis as any).eda = {
+			pcb_PrimitiveLine: {
+				getAll: async () => [...lines.values()].map(s => fakeLinePrimitive(s)),
+				get: async (id: string) => {
+					const s = lines.get(id);
+					return s ? fakeLinePrimitive(s) : undefined;
+				},
+				modify: async (id: string) => {
+					if (id === 's1') {
+						lines.delete('s1');
+						lines.delete('s2');
+						if (mode === 'unlocked-replacement') {
+							lines.set('m1', { id: 'm1', net: 'GND', layer: 1, startX: 100, startY: 200, endX: 200, endY: 200, lineWidth: 12, locked: false });
+						}
+					}
+				},
+			},
+			pcb_PrimitiveArc: { getAll: async () => [] },
+			pcb_PrimitiveVia: { getAll: async () => [] },
+			pcb_PrimitiveFill: { getAll: async () => [] },
+		};
+		try {
+			const res: any = await runAction('pcb.track.lock', { net: ['GND'], locked: true });
+			assert.equal(res.result.verified, false, mode);
+			assert.equal(res.result.counts.lines, 0, mode);
+			assert.ok(res.result.failures.length > 0, mode);
+		}
+		finally { delete (globalThis as any).eda; }
+	}
+});
+
+test('pcb.track.lock rejects an isolated line expanded by 0.02 mil without a collinear neighbor', async () => {
+	const lines = new Map<string, FakeLineState>([
+		['solo', { id: 'solo', net: 'GND', layer: 1, startX: 100, startY: 200, endX: 150, endY: 200, lineWidth: 12, locked: false }],
+	]);
+	(globalThis as any).eda = {
+		pcb_PrimitiveLine: {
+			getAll: async () => [...lines.values()].map(s => fakeLinePrimitive(s)),
+			get: async (id: string) => {
+				const s = lines.get(id);
+				return s ? fakeLinePrimitive(s) : undefined;
+			},
+			modify: async (id: string, patch: Record<string, unknown>) => {
+				if (id === 'solo' && patch.primitiveLock === true) {
+					lines.set('solo', { id: 'solo', net: 'GND', layer: 1, startX: 100, startY: 200, endX: 150.02, endY: 200, lineWidth: 12, locked: true });
+				}
+			},
+		},
+		pcb_PrimitiveArc: { getAll: async () => [] },
+		pcb_PrimitiveVia: { getAll: async () => [] },
+		pcb_PrimitiveFill: { getAll: async () => [] },
+	};
+	try {
+		const res: any = await runAction('pcb.track.lock', { net: ['GND'], locked: true });
+		assert.equal(res.result.verified, false);
+		assert.equal(res.result.geometryChanged.length, 1);
+		assert.match(res.result.geometryChanged[0], /endX 150 → 150\.02/);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
 test('pcb.via.list precise readback restores 24.02/12.01 and marks display fallback (#403)', async () => {
 	const calls: Array<string> = [];
 	const state: FakeViaState = { id: 'v403', net: 'GND', x: 100, y: 200, hole: 12.01, dia: 24.02, locked: false };
@@ -6727,6 +6974,56 @@ test('pcb.pour.rebuild by-layer rejects false and warns on undefined response', 
 		assert.equal(res.result.rebuilt, 0);
 		assert.ok(Array.isArray(res.warnings) && res.warnings.length === 1);
 		assert.match(res.warnings[0], /unverified/i);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.pour.rebuild per-pour reports unpoured details and warnings when rebuilt < pours', async () => {
+	(globalThis as any).eda = {
+		pcb_PrimitivePour: {
+			getAll: async () => [
+				{
+					getState_PrimitiveId: () => 'p_ok',
+					getState_PourName: () => 'GND_L15',
+					getState_Net: () => 'GND',
+					getState_Layer: () => 15,
+					rebuildCopperRegion: async () => true,
+				},
+				{
+					getState_PrimitiveId: () => '887ff8b799bb2ca9',
+					getState_PourName: () => 'POUR_3V3',
+					getState_Net: () => '3V3',
+					getState_Layer: () => 1,
+					rebuildCopperRegion: async () => false,
+				},
+				{
+					getState_PrimitiveId: () => 'p_err',
+					getState_PourName: () => 'POUR_ERR',
+					getState_Net: () => '+5V',
+					getState_Layer: () => 1,
+					rebuildCopperRegion: async () => { throw new Error('region boom'); },
+				},
+			],
+		},
+	};
+	try {
+		const res: any = await runAction('pcb.pour.rebuild', {});
+		assert.equal(res.result.pours, 3);
+		assert.equal(res.result.rebuilt, 1);
+		assert.equal(res.result.unpoured.length, 2);
+		assert.deepEqual(res.result.unpoured[0], {
+			primitiveId: '887ff8b799bb2ca9',
+			pourName: 'POUR_3V3',
+			net: '3V3',
+			layer: 1,
+		});
+		assert.equal(res.result.unpoured[1].primitiveId, 'p_err');
+		assert.equal(res.result.unpoured[1].pourName, 'POUR_ERR');
+		assert.match(res.result.unpoured[1].error, /region boom/);
+		assert.ok(Array.isArray(res.warnings) && res.warnings.length === 1);
+		assert.match(res.warnings[0], /2 of 3 pour\(s\)/);
+		assert.match(res.warnings[0], /POUR_3V3\[3V3@L1\]/);
+		assert.match(res.warnings[0], /POUR_ERR\[\+5V@L1\]/);
 	}
 	finally { delete (globalThis as any).eda; }
 });

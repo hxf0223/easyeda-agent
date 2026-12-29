@@ -15,7 +15,9 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -35,6 +37,7 @@ type auditRow struct {
 	Payload  map[string]any `json:"payload"`
 	OK       bool           `json:"ok"`
 	Result   map[string]any `json:"result"`
+	Warnings []string       `json:"warnings,omitempty"`
 	// DurationMs 是 daemon 侧的往返耗时 —— `audit cost` 用它把「机器在算」和
 	// 「agent 在想」分开:两者的改法完全不同(前者优化调用,后者优化流程)。
 	DurationMs float64 `json:"durationMs"`
@@ -133,20 +136,25 @@ func readAuditRows(path string) ([]auditRow, error) {
 	}
 	defer f.Close()
 	var rows []auditRow
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 4<<20), 4<<20)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		line, rerr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var r auditRow
+			if err := json.Unmarshal(trimmed, &r); err == nil {
+				rows = append(rows, r)
+			}
+			// else tolerate torn lines
 		}
-		var r auditRow
-		if err := json.Unmarshal([]byte(line), &r); err != nil {
-			continue // tolerate torn lines
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return rows, rerr
 		}
-		rows = append(rows, r)
 	}
-	return rows, sc.Err()
+	return rows, nil
 }
 
 func parseAuditRange(day, since, until string) (time.Time, time.Time, error) {

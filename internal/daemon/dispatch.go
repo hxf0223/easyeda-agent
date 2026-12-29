@@ -497,9 +497,13 @@ func (s *Server) persistArtifacts(resp *protocol.Response, dir string) {
 	// can't find the file (live feedback). result.artifactPath = first (the
 	// common single-artifact case); artifactPaths lists all when there are more.
 	paths := make([]string, 0, len(resp.Artifacts))
+	firstSHA256 := ""
 	for i := range resp.Artifacts {
 		if p := resp.Artifacts[i].Path; p != "" {
 			paths = append(paths, p)
+		}
+		if firstSHA256 == "" && resp.Artifacts[i].SHA256 != "" {
+			firstSHA256 = resp.Artifacts[i].SHA256
 		}
 	}
 	if len(paths) > 0 {
@@ -509,6 +513,18 @@ func (s *Server) persistArtifacts(resp *protocol.Response, dir string) {
 		resp.Result["artifactPath"] = paths[0]
 		if len(paths) > 1 {
 			resp.Result["artifactPaths"] = paths
+		}
+	}
+	// Older connectors without WebCrypto emit result.sha256: null even though
+	// the daemon computes the authoritative artifact hash here. Backfill only
+	// when the caller's result already declares a sha256 slot.
+	if firstSHA256 != "" && resp.Result != nil {
+		if existing, hasKey := resp.Result["sha256"]; hasKey {
+			if existing == nil {
+				resp.Result["sha256"] = firstSHA256
+			} else if s, ok := existing.(string); ok && s == "" {
+				resp.Result["sha256"] = firstSHA256
+			}
 		}
 	}
 }

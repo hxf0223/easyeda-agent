@@ -1693,9 +1693,9 @@ func AllActions() []ActionSpec {
 			Phase:       2,
 			Mutates:     true,
 			NeedsWindow: true,
-			Description: "Lock (or unlock) copper routing primitives — tracks, arcs, vias — by net (string or string[]) and/or explicit primitiveIds (issue #127). The P7.0 critical-net flow routes power + diff pairs FIRST and locks them so a later auto-route / rip-up cannot destroy the hand-guaranteed copper (rip_up skips locked primitives). locked defaults true; pass locked=false to unlock. Refuses an empty filter (no implicit whole-board lock). Idempotent: primitives already in the desired state are counted, not re-written. #403: the write is pcb_Primitive*.modify with the exact geometry (toAsync()+reset()) plus primitiveLock — never a setState+done full flush, and never a lock-only patch (the host rounds unspecified fields to the 0.1 mil display grid) — followed by a fresh lock readback and a precise before/after geometry check. Without a precise pre-read the action refuses the write. geometryChanged/failures make the CLI fail; unverified means the host could not provide a precise post-read.",
+			Description: "Lock (or unlock) copper routing primitives — tracks, arcs, vias — by net (string or string[]) and/or explicit primitiveIds (issue #127). The P7.0 critical-net flow routes power + diff pairs FIRST and locks them so a later auto-route / rip-up cannot destroy the hand-guaranteed copper (rip_up skips locked primitives). locked defaults true; pass locked=false to unlock. Refuses an empty filter (no implicit whole-board lock). Idempotent: primitives already in the desired state are counted, not re-written. #403: the write is pcb_Primitive*.modify with the exact geometry (toAsync()+reset()) plus primitiveLock — never a setState+done full flush, and never a lock-only patch (the host rounds unspecified fields to the 0.1 mil display grid) — followed by a fresh lock readback and a precise before/after geometry check. For lines, exact geometry is pre-read before any modify so host collinear merges (retiring old IDs into a locked covering segment with matching width) are verified instead of misreported as dropped locks; merged records any retired-to-live ID mapping. Without a precise pre-read the action refuses the write. geometryChanged/failures make the CLI fail; unverified means the host could not provide a precise post-read.",
 			Inputs:      []string{"net optional (string or string[])", "primitiveIds optional (string[])", "locked optional (default true)"},
-			Outputs:     []string{"locked", "counts{lines,arcs,vias,fills}", "total", "failures", "geometryChanged", "unverified", "verified", "geometryVerified"},
+			Outputs:     []string{"locked", "counts{lines,arcs,vias,fills}", "total", "failures", "geometryChanged", "unverified", "merged?", "verified", "geometryVerified"},
 			VerifyWith:  []string{"pcb.line.list", "pcb.via.list"},
 		},
 		{
@@ -1825,9 +1825,9 @@ func AllActions() []ActionSpec {
 			Phase:       2,
 			Mutates:     true,
 			NeedsWindow: true,
-			Description: "Re-pour (recompute poured copper) on the active PCB. Without net/layer/all, rebuilds each pour individually. With layer/layers (copper ids 1, 2, or 15..44), calls V4.1.103+ @beta rebuildCopperRegionsByLayer. With all=true, calls rebuildAllCopperRegions (exclusive with net and layer/layers).",
+			Description: "Re-pour (recompute poured copper) on the active PCB. Without net/layer/all, rebuilds each pour individually and reports unpoured[] plus warnings when rebuilt < pours. With layer/layers (copper ids 1, 2, or 15..44), calls V4.1.103+ @beta rebuildCopperRegionsByLayer. With all=true, calls rebuildAllCopperRegions (exclusive with net and layer/layers).",
 			Inputs:      []string{"net optional (exclusive with layer/layers/all)", "layer optional (copper layer id)", "layers optional ([]int copper layer ids)", "all optional (boolean; exclusive with net and layer/layers)"},
-			Outputs:     []string{"pours (per-pour mode)", "rebuilt", "mode (by-layer|all)", "layers (by-layer)", "hostReturnedArray (by-layer|all)"},
+			Outputs:     []string{"pours (per-pour mode)", "rebuilt", "unpoured? (per-pour mode when rebuilt < pours)", "mode (by-layer|all)", "layers (by-layer)", "hostReturnedArray (by-layer|all)"},
 		},
 		{
 			Name: "pcb.ratlines.list", Access: accessDocumentRead,

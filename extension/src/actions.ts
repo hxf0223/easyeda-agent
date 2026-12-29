@@ -1,4 +1,5 @@
 import { createSchematicText } from './schematic-text-create';
+import { sha256BytesHex } from './sha256';
 import { cbbCreate, cbbDelete, cbbOpen, cbbSymbolOpen, cbbSymbolBuild, cbbSymbolRectangleDelete, cbbPlace, cbbProjectPlace } from './cbb-author';
 import { libraryCbbSearch, libraryCbbGet, libraryCbbExportSource } from './library-cbb';
 import { projectOpen, projectExport, projectImport } from './project-transfer';
@@ -4344,17 +4345,24 @@ async function waitForCanvasSettle(): Promise<void> {
 
 /**
  * Hex SHA-256 of an image blob, used to tell whether two captures are the
- * byte-identical STALE frame (issue #2/#20). Best-effort: returns null when
- * SubtleCrypto is unavailable rather than blocking the capture.
+ * byte-identical STALE frame (issue #2/#20). Falls back to pure-JS FIPS 180-4
+ * when WebCrypto (crypto.subtle) is absent in the EasyEDA host sandbox.
  */
 async function blobSha256(blob: Blob): Promise<string | null> {
 	try {
-		if (typeof crypto === 'undefined' || !crypto.subtle) return null;
 		const buf = await blob.arrayBuffer();
-		const digest = await crypto.subtle.digest('SHA-256', buf);
-		return Array.from(new Uint8Array(digest))
-			.map(b => b.toString(16).padStart(2, '0'))
-			.join('');
+		if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+			try {
+				const digest = await crypto.subtle.digest('SHA-256', buf);
+				return Array.from(new Uint8Array(digest))
+					.map(b => b.toString(16).padStart(2, '0'))
+					.join('');
+			}
+			catch {
+				// Fall through to pure-JS SHA-256.
+			}
+		}
+		return sha256BytesHex(new Uint8Array(buf));
 	}
 	catch {
 		return null;
@@ -15212,12 +15220,20 @@ const pcbPourCreate: Handler = async (payload) => {
 			state = await readBoundary();
 			if (orderPlan && orderProof) orderProof = await verifyPourOrderReadback(orderPlan, orderProof);
 		}
+		const warnings: Array<string> = [];
+		if (state.differences.length === 0 && rebuildAttempted && !poured) {
+			const label = pourName ?? primitiveId;
+			warnings.push(rebuildError
+				? `Pour ${label} boundary verified, but rebuildCopperRegion() failed (${rebuildError}) and produced no copper (poured=false). Inspect pcb.poured.list.`
+				: `Pour ${label} boundary verified, but rebuildCopperRegion() produced no materialized copper (poured=false). Check clearance/area and inspect pcb.poured.list.`);
+		}
 		return { result: { ...state.actual,
 			...(orderProof ? { sdkPriority: state.actual.priority, priority: orderProof.nativeOrder,
 				prioritySource: 'native-source', priorityVerified: true, orderProof }
 				: { prioritySource: 'sdk', priorityVerified: false }), poured, rebuildAttempted,
 			...(rebuildError ? { rebuildError } : {}), verified: state.differences.length === 0,
-			...(state.differences.length ? { partial: true, differences: state.differences } : {}) } };
+			...(state.differences.length ? { partial: true, differences: state.differences } : {}) },
+			...(warnings.length > 0 ? { warnings } : {}) };
 	}
 	catch (err) {
 		return { result: { primitiveId, poured, rebuildAttempted,
@@ -15654,12 +15670,55 @@ const pcbPourRebuild: Handler = async (payload) => {
 	catch (err) {
 		throw edaError(err, 'Failed to list pours for rebuild.');
 	}
+	const list = pours ?? [];
+	const readStr = (p: unknown, getter: string): string | null => {
+		try {
+			const fn = (p as Record<string, unknown> | null)?.[getter];
+			if (typeof fn !== 'function') return null;
+			const v = fn.call(p);
+			return typeof v === 'string' && v !== '' ? v : null;
+		}
+		catch { return null; }
+	};
+	const readNum = (p: unknown, getter: string): number | null => {
+		try {
+			const fn = (p as Record<string, unknown> | null)?.[getter];
+			if (typeof fn !== 'function') return null;
+			const v = fn.call(p);
+			return typeof v === 'number' && Number.isFinite(v) ? v : null;
+		}
+		catch { return null; }
+	};
 	let rebuilt = 0;
-	for (const p of pours ?? []) {
-		try { if (await p.rebuildCopperRegion()) rebuilt++; }
-		catch { /* per-pour best-effort */ }
+	const unpoured: Array<{ primitiveId: string | null; pourName: string | null; net: string | null; layer: number | null; error?: string }> = [];
+	for (const p of list) {
+		const meta = () => ({
+			primitiveId: readStr(p, 'getState_PrimitiveId'),
+			pourName: readStr(p, 'getState_PourName'),
+			net: readStr(p, 'getState_Net'),
+			layer: readNum(p, 'getState_Layer'),
+		});
+		try {
+			if (await p.rebuildCopperRegion()) rebuilt++;
+			else unpoured.push(meta());
+		}
+		catch (err) {
+			unpoured.push({ ...meta(), error: describeThrown(err) });
+		}
 	}
-	return { result: { pours: (pours ?? []).length, rebuilt } };
+	if (unpoured.length === 0) {
+		return { result: { pours: list.length, rebuilt } };
+	}
+	const summary = unpoured.map(u => {
+		const label = u.pourName ?? u.primitiveId ?? 'unknown';
+		const detail = [u.net, u.layer !== null ? `L${u.layer}` : null].filter(Boolean).join('@');
+		const suffix = u.error ? ` (${u.error})` : '';
+		return detail ? `${label}[${detail}]${suffix}` : `${label}${suffix}`;
+	}).join(', ');
+	return {
+		result: { pours: list.length, rebuilt, unpoured },
+		warnings: [`${unpoured.length} of ${list.length} pour(s) produced no materialized copper: ${summary}. Verify via pcb.poured.list.`],
+	};
 };
 
 const pcbRatlinesList: Handler = async (payload) => {
@@ -16734,6 +16793,90 @@ function pcbGeometryDiff(before: PcbLockGeometry, after: PcbLockGeometry): Array
 	return out;
 }
 
+type PcbLineSegment = {
+	startX: number;
+	startY: number;
+	endX: number;
+	endY: number;
+	lineWidth: number;
+};
+
+function toLineSegment(geom: PcbLockGeometry): PcbLineSegment | null {
+	const { startX, startY, endX, endY, lineWidth } = geom;
+	if (typeof startX !== 'number' || typeof startY !== 'number'
+		|| typeof endX !== 'number' || typeof endY !== 'number'
+		|| typeof lineWidth !== 'number') return null;
+	if (![startX, startY, endX, endY, lineWidth].every(Number.isFinite)) return null;
+	return { startX, startY, endX, endY, lineWidth };
+}
+
+function extractLineSegment(p: PcbLockPrimitive): (PcbLineSegment & { layer: number; net: string }) | null {
+	const geom = pcbLockGeometry('lines', p);
+	const seg = geom ? toLineSegment(geom) : null;
+	if (!seg) return null;
+	let layer = Number.NaN;
+	try { layer = Number(p.getState_Layer?.()); } catch { layer = Number.NaN; }
+	if (!Number.isFinite(layer)) return null;
+	let net = '';
+	try { net = String(p.getState_Net?.() ?? ''); } catch { net = ''; }
+	return { ...seg, layer, net };
+}
+
+function analyzeCollinearContainment(
+	sub: PcbLineSegment,
+	container: PcbLineSegment,
+	eps = 1e-6,
+): { collinear: boolean; contained: boolean; widthDiff: number; lenSub: number; lenContainer: number } {
+	const widthDiff = Math.abs(sub.lineWidth - container.lineWidth);
+	const dx = container.endX - container.startX;
+	const dy = container.endY - container.startY;
+	const lenContainer = Math.hypot(dx, dy);
+	const lenSub = Math.hypot(sub.endX - sub.startX, sub.endY - sub.startY);
+	if (lenContainer <= eps) {
+		const sameStart = Math.hypot(sub.startX - container.startX, sub.startY - container.startY) <= eps;
+		const sameEnd = Math.hypot(sub.endX - container.startX, sub.endY - container.startY) <= eps;
+		const ok = lenSub <= eps && sameStart && sameEnd;
+		return { collinear: ok, contained: ok, widthDiff, lenSub, lenContainer };
+	}
+	const ux = dx / lenContainer;
+	const uy = dy / lenContainer;
+	const checkPoint = (px: number, py: number): { collinear: boolean; inside: boolean } => {
+		const vx = px - container.startX;
+		const vy = py - container.startY;
+		const perp = Math.abs(vx * uy - vy * ux);
+		const t = vx * ux + vy * uy;
+		return { collinear: perp <= eps, inside: t >= -eps && t <= lenContainer + eps };
+	};
+	const a = checkPoint(sub.startX, sub.startY);
+	const b = checkPoint(sub.endX, sub.endY);
+	const collinear = a.collinear && b.collinear;
+	return { collinear, contained: collinear && a.inside && b.inside, widthDiff, lenSub, lenContainer };
+}
+
+function findPreLockCollinearNeighbors(
+	targetPid: string,
+	targetNet: string,
+	targetLayer: number,
+	containerGeom: PcbLineSegment,
+	preLockLines: Array<PcbLockPrimitive>,
+	tol = 0.15,
+): Array<string> {
+	const wantNet = targetNet.toUpperCase();
+	const out: Array<string> = [];
+	for (const other of preLockLines) {
+		let otherId = '';
+		try { otherId = other.getState_PrimitiveId(); } catch { continue; }
+		if (!otherId || otherId === targetPid) continue;
+		const otherSeg = extractLineSegment(other);
+		if (!otherSeg) continue;
+		if (otherSeg.net.toUpperCase() !== wantNet || otherSeg.layer !== targetLayer) continue;
+		if (analyzeCollinearContainment(otherSeg, containerGeom, tol).contained) {
+			out.push(otherId);
+		}
+	}
+	return out;
+}
+
 const pcbTrackLock: Handler = async (payload) => {
 	const locked = optionalBoolean(payload, 'locked') ?? true;
 	const all = optionalBoolean(payload, 'all') === true;
@@ -16773,6 +16916,190 @@ const pcbTrackLock: Handler = async (payload) => {
 	const failures: Array<string> = [];
 	const geometryChanged: Array<string> = [];
 	const unverified: Array<string> = [];
+	const merged: Array<{ fromPrimitiveId: string; intoPrimitiveId: string }> = [];
+
+	const preLockLines = (lines ?? []) as unknown as Array<PcbLockPrimitive>;
+	const lockLines = async () => {
+		const api = pcbLockApi('lines');
+		type PreparedLine = {
+			pid: string;
+			before: PcbLockPrimitive;
+			beforeGeometry: PcbLockGeometry;
+			beforeSegment: PcbLineSegment;
+			net: string;
+			layer: number;
+		};
+		const pending: Array<PreparedLine> = [];
+		// Pre-read every target line's exact geometry before issuing any modify():
+		// the host can auto-merge collinear segments during a lock write, retiring
+		// adjacent primitive IDs before the loop reaches them.
+		for (const p of preLockLines) {
+			let pid = '';
+			try {
+				pid = p.getState_PrimitiveId();
+				const net = String(p.getState_Net() ?? '');
+				if (!matches(net, pid)) continue;
+				if (p.getState_PrimitiveLock() === locked) { counts.lines++; continue; }
+				const before = await precisePcbPrimitive(p);
+				if (!before) {
+					failures.push(`lines ${pid}: precise geometry readback unavailable; refusing the lock write because the host would round it`);
+					continue;
+				}
+				const beforeGeometry = pcbLockGeometry('lines', before);
+				const beforeSegment = beforeGeometry ? toLineSegment(beforeGeometry) : null;
+				if (!beforeGeometry || !beforeSegment) {
+					failures.push(`lines ${pid}: geometry is unreadable; refusing the lock write`);
+					continue;
+				}
+				let layer = Number.NaN;
+				try { layer = Number(before.getState_Layer?.() ?? p.getState_Layer?.()); } catch { layer = Number.NaN; }
+				pending.push({ pid, before, beforeGeometry, beforeSegment, net, layer });
+			}
+			catch (err) {
+				failures.push(`lines ${pid || '?'}: ${describeThrown(err)}`);
+			}
+		}
+
+		let hadLineMerge = false;
+		const liveCache = new Map<string, Array<PcbLockPrimitive>>();
+		const getLiveLines = async (net: string, layer: number): Promise<Array<PcbLockPrimitive>> => {
+			const cacheKey = `${net.toUpperCase()}\0${layer}`;
+			const cached = liveCache.get(cacheKey);
+			if (cached) return cached;
+			const raw = (await eda.pcb_PrimitiveLine.getAll(
+				net || undefined,
+				Number.isFinite(layer) ? (layer as unknown as TPCB_LayersOfLine) : undefined,
+			)) ?? [];
+			const filtered = (raw as unknown as Array<PcbLockPrimitive>).filter(candidate => {
+				try {
+					const cNet = String(candidate.getState_Net() ?? '');
+					if (cNet.toUpperCase() !== net.toUpperCase()) return false;
+					if (Number.isFinite(layer) && Number(candidate.getState_Layer?.()) !== layer) return false;
+					return true;
+				}
+				catch { return false; }
+			});
+			liveCache.set(cacheKey, filtered);
+			return filtered;
+		};
+
+		const verifyMergedLine = async (entry: PreparedLine) => {
+			let live: Array<PcbLockPrimitive>;
+			try { live = await getLiveLines(entry.net, entry.layer); }
+			catch {
+				failures.push(`lines ${entry.pid}: host did not apply the lock write`);
+				return;
+			}
+			let widthMismatch: string | null = null;
+			let unverifiedCandidate: string | null = null;
+			for (const candidate of live) {
+				let cId = '';
+				try {
+					cId = candidate.getState_PrimitiveId();
+					if (candidate.getState_PrimitiveLock() !== locked) continue;
+				}
+				catch { continue; }
+				const exact = await precisePcbPrimitive(candidate);
+				if (!exact) {
+					const dispGeom = pcbLockGeometry('lines', candidate);
+					const dispSeg = dispGeom ? toLineSegment(dispGeom) : null;
+					if (dispSeg) {
+						const dispCheck = analyzeCollinearContainment(entry.beforeSegment, dispSeg, 0.15);
+						const sameLen = Math.abs(dispCheck.lenContainer - dispCheck.lenSub) <= 0.15;
+						if (dispCheck.contained && (sameLen || findPreLockCollinearNeighbors(entry.pid, entry.net, entry.layer, dispSeg, preLockLines).length > 0)) {
+							unverifiedCandidate = cId;
+						}
+					}
+					continue;
+				}
+				const afterGeom = pcbLockGeometry('lines', exact);
+				const afterSeg = afterGeom ? toLineSegment(afterGeom) : null;
+				if (!afterSeg) continue;
+				const check = analyzeCollinearContainment(entry.beforeSegment, afterSeg, 1e-6);
+				if (!check.contained) continue;
+				const sameLen = Math.abs(check.lenContainer - check.lenSub) <= 1e-6;
+				if (!sameLen && findPreLockCollinearNeighbors(entry.pid, entry.net, entry.layer, afterSeg, preLockLines).length === 0) {
+					continue;
+				}
+				if (check.widthDiff > 1e-6) {
+					widthMismatch = `lines ${entry.pid}: merged into ${cId} with lineWidth ${entry.beforeSegment.lineWidth} → ${afterSeg.lineWidth}`;
+					continue;
+				}
+				merged.push({ fromPrimitiveId: entry.pid, intoPrimitiveId: cId });
+				counts.lines++;
+				return;
+			}
+			if (widthMismatch) {
+				geometryChanged.push(widthMismatch);
+				return;
+			}
+			if (unverifiedCandidate) {
+				unverified.push(`lines ${entry.pid}: precise geometry readback unavailable after merge into ${unverifiedCandidate}`);
+				counts.lines++;
+				return;
+			}
+			failures.push(`lines ${entry.pid}: host did not apply the lock write`);
+		};
+
+		for (const entry of pending) {
+			try {
+				if (hadLineMerge) {
+					const existing = await api.get(entry.pid);
+					if (!existing) {
+						await verifyMergedLine(entry);
+						continue;
+					}
+				}
+				await api.modify(entry.pid, pcbLockPatch('lines', entry.before, locked));
+				liveCache.clear();
+				const fresh = await api.get(entry.pid);
+				if (!fresh) {
+					hadLineMerge = true;
+					await verifyMergedLine(entry);
+					continue;
+				}
+				if (fresh.getState_PrimitiveId() !== entry.pid || fresh.getState_PrimitiveLock() !== locked) {
+					failures.push(`lines ${entry.pid}: host did not apply the lock write`);
+					continue;
+				}
+				const after = await precisePcbPrimitive(fresh);
+				const afterGeometry = after ? pcbLockGeometry('lines', after) : null;
+				if (!afterGeometry) {
+					unverified.push(`lines ${entry.pid}: precise geometry readback unavailable after the lock write`);
+				}
+				else {
+					const diff = pcbGeometryDiff(entry.beforeGeometry, afterGeometry);
+					if (diff.length > 0) {
+						const afterSeg = toLineSegment(afterGeometry);
+						let inPlaceMerge = false;
+						if (afterSeg) {
+							const check = analyzeCollinearContainment(entry.beforeSegment, afterSeg, 1e-6);
+							if (check.widthDiff <= 1e-6 && check.contained && check.lenContainer > check.lenSub + 1e-6) {
+								const neighbors = findPreLockCollinearNeighbors(entry.pid, entry.net, entry.layer, afterSeg, preLockLines);
+								for (const neighborPid of neighbors) {
+									if (!(await api.get(neighborPid))) {
+										inPlaceMerge = true;
+										break;
+									}
+								}
+							}
+						}
+						if (inPlaceMerge) {
+							hadLineMerge = true;
+						}
+						else {
+							geometryChanged.push(`lines ${entry.pid}: ${diff.join('; ')}`);
+						}
+					}
+				}
+				counts.lines++;
+			}
+			catch (err) {
+				failures.push(`lines ${entry.pid || '?'}: ${describeThrown(err)}`);
+			}
+		}
+	};
+
 	const apply = async (kind: PcbLockKind, prims: Array<PcbLockPrimitive> | undefined) => {
 		const api = pcbLockApi(kind);
 		for (const p of prims ?? []) {
@@ -16819,13 +17146,14 @@ const pcbTrackLock: Handler = async (payload) => {
 			}
 		}
 	};
-	await apply('lines', lines as unknown as Array<PcbLockPrimitive>);
+	await lockLines();
 	await apply('arcs', arcs as unknown as Array<PcbLockPrimitive>);
 	await apply('vias', vias as unknown as Array<PcbLockPrimitive>);
 	await apply('fills', fills as unknown as Array<PcbLockPrimitive>);
 	return { result: {
 		locked, counts, total: counts.lines + counts.arcs + counts.vias + counts.fills,
 		failures, geometryChanged, unverified,
+		...(merged.length > 0 ? { merged } : {}),
 		verified: failures.length === 0 && geometryChanged.length === 0,
 		geometryVerified: geometryChanged.length === 0 && unverified.length === 0,
 	} };
