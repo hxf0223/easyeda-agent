@@ -67,7 +67,11 @@ staleRisk 或代替 `save → doc reload → fresh readback`。没有已验证�
   `toAsync()+reset()`，而 4.1.97~4.1.148 宿主会就地把 `getState_ArcAngle()` 改为起点极角（弧度）
   而非扫角（度），导致将弧度直接传回 `modify()` 写坏圆弧（如 `arcAngle 4.71238898038469 → 5.456663792110932`）。
   修复为与 `pcb.line.list` 一致，在 `toAsync()+reset()` 之前捕获原始度制 `arcAngle` 用于
-  `modify()` 补丁与锁定前后几何对比；当前标为 `offline-verified`，待热重载连接器后现场复测。
+  `modify()` 补丁与锁定前后几何对比。现场回归（2026-12-29，`v1.29.0-dev.2`、`JLCEDAPro 4.1.148`、
+  `stm32f411-core-test` `PCB2`）：`USB_DP` 新增 5 条圆弧（4 条 `±90° / 9.4488 mil` + 1 条 `90° / 9.45 mil`）
+  与 3 条线段执行 `pcb track-lock` 返回 `verified:true`、`geometryVerified:true`、`geometryChanged:[]`；
+  经 `pcb save` → `doc reload` → `pcb track-list --precise` 回读仍全部 `locked:true` 且 `arcAngle`、
+  `lineWidth` 零漂移，解锁（`geometryChanged:[]`）与清理后恢复原状，标为 `live-verified`。
 
 ## 工程缺陷分诊
 
