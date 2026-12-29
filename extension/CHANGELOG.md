@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [1.29.0-dev.7] - 2026-12-29
+
+- 本地开发版快照（`offline-verified`，待重开 EDA 后现场实测，非正式对外发布）。
+- `fix(sch,pcb)`（`6425054c`）：
+  - `schematic.component.replace` 增加放置与回滚后的旋转回读校正（解决宿主 4.1.x 将 90° 存为 270°）。
+  - `easyeda sch autoconnect --replace` 先在裁剪旧桩线/旧标记的 `planScene` 上规划确认有解，再执行 `disconnect` 并同步内存 `scene`，避免被阻塞时破坏性断开。
+  - `pcb.import_changes` 扩展 `inventorySignature`（含 `uniqueId`/`primitiveId`/`designator`/`supplierId`/`footprint` 及可选 `pcb_PrimitivePad.getAll()` 焊盘网络摘要），消除原位换料与仅改网表误报 `noChanges: true` 与 8s 空等。
+- `fix(daemon,sch,ext)`（`8bb02bd8`）：
+  - `schematic.pin.disconnect` 无桩线错误码改为 `PRECONDITION_REFUSED`。
+  - `writeHealth.annotateDegraded` 在 per-action 退化触发时输出 `worstAction` / `worstActionFailureRate` / `worstActionConsecutiveFailures`。
+  - 新增只读 typed action `schematic.visual_survey.read` 替代 `easyeda sch check` 内部 `debug.exec_js`（保留 `UNKNOWN_ACTION` 回退，处理空/null `parentIds`）；`checkpointExempt` 跳过 `schematic.save`/`pcb.save`/`document.close`/`document.open`。
+  - `daemon.log` 输出结构化响应摘要；`audit.go` `compactAuditResult` 对 `document.source.get` 与超 32 KiB 非白名单字段做保语义裁剪；`connector-logs.ts` 增加 200 条运行时诊断环形缓冲。
+- `perf(cli,daemon)`（`cfa9d87e`）：
+  - `pcb check` 在 `preSnap` 与 `gatherPcbCheckReportWithOptions` 阶段共享只读 `pcbReadCache`（`postSnap` 前显式清空）；`fetchBoardSnapshot(withCopper: true)` 避免双拉 `pcb.line.list`。
+  - 透传 `cur` 消除 `discoverDocs`、`ensureActiveDocUUID` 与 `autoCheckpoint` 中的重复 `document.current`；CLI 进程内缓存 daemon 端口（连接失败自动失效重扫）。
+  - `pcb.line.create` / `pcb.via.create` 支持 FIFO 内可选 `expectedContext` 校验并接入 `plan-apply`。
+  - `autosave` 与普通写请求增加每窗口 `autosaveInflight` 协同等待；新增 `doc reload --skip-save`；`schematic_geometry.go` 导线发布改为渐进退避（`80ms → 150ms → 250ms → 250ms`）。
+
 ## [1.29.0-dev.6] - 2026-12-29
 
 - 本地开发版快照（`offline-verified`，待现场复测，非正式对外发布）。
