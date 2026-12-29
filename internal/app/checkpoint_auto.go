@@ -44,6 +44,10 @@ func payloadIsDryRun(payload any) bool {
 
 // autoCheckpoint runs inside postAction, before the request is sent.
 func autoCheckpoint(cfg *appConfig, action, window string, payload any) {
+	autoCheckpointWithCurrent(cfg, action, window, payload, nil)
+}
+
+func autoCheckpointWithCurrent(cfg *appConfig, action, window string, payload any, preCur *actionResult) {
 	st := checkpointProcess
 	st.mu.Lock()
 	if checkpointNavigation[action] {
@@ -62,7 +66,7 @@ func autoCheckpoint(cfg *appConfig, action, window string, payload any) {
 		st.busy, st.settled[window] = false, true
 		st.mu.Unlock()
 	}()
-	entry, err := captureCheckpoint(cfg, action, window)
+	entry, err := captureCheckpointWithCurrent(cfg, action, window, preCur)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "⚠ no checkpoint before %s: %v (the write continues; this step cannot be rolled back)\n", action, err)
 		return
@@ -76,9 +80,17 @@ func autoCheckpoint(cfg *appConfig, action, window string, payload any) {
 // the active document is not a schematic page, or this process already
 // recorded it.
 func captureCheckpoint(cfg *appConfig, action, window string) (*checkpointEntry, error) {
-	cur, err := requestAction(cfg, "document.current", window, nil)
-	if err != nil {
-		return nil, fmt.Errorf("active document unreadable: %w", err)
+	return captureCheckpointWithCurrent(cfg, action, window, nil)
+}
+
+func captureCheckpointWithCurrent(cfg *appConfig, action, window string, preCur *actionResult) (*checkpointEntry, error) {
+	cur := preCur
+	if cur == nil || cur.Context == nil || cur.Context.ProjectUUID == "" || cur.Context.DocumentUUID == "" {
+		var err error
+		cur, err = requestAction(cfg, "document.current", window, nil)
+		if err != nil {
+			return nil, fmt.Errorf("active document unreadable: %w", err)
+		}
 	}
 	if cur.Context == nil || cur.Context.ProjectUUID == "" || cur.Context.DocumentUUID == "" {
 		return nil, fmt.Errorf("active document has no readable identity")

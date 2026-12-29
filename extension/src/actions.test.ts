@@ -7465,3 +7465,32 @@ test('schematic.visual_survey.read returns rectangles, texts, and Designator bbo
 	assert.equal(resFull.designators.length, 1);
 	assert.equal(resFull.designators[0].value, 'U1');
 });
+
+test('pcb.line.create and pcb.via.create refuse mismatched expectedContext before creating primitives', async t => {
+	const g = globalThis as any, prev = g.eda, prevTypes = g.EDMT_EditorDocumentType;
+	t.after(() => { g.eda = prev; if (prevTypes === undefined) delete g.EDMT_EditorDocumentType; else g.EDMT_EditorDocumentType = prevTypes; });
+	g.EDMT_EditorDocumentType = { HOME: -1, BLANK: 0, SCHEMATIC_PAGE: 1, PCB: 3 };
+	let lineCreates = 0, viaCreates = 0;
+	g.eda = {
+		dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: 'proj-A' }) },
+		dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: 'pcb-A', tabId: 'pcb-A@proj-A', documentType: 3 }) },
+		pcb_PrimitiveLine: { create: async () => { lineCreates++; return { getState_PrimitiveId: () => 'l1' }; } },
+		pcb_PrimitiveVia: { create: async () => { viaCreates++; return { getState_PrimitiveId: () => 'v1' }; } },
+	};
+	const wrong = { projectUuid: 'proj-A', documentUuid: 'pcb-B', documentType: 'pcb' };
+	await assert.rejects(
+		() => runAction('pcb.line.create', { startX: 0, startY: 0, endX: 10, endY: 0, expectedContext: wrong }),
+		(err: any) => err?.code === 'PRECONDITION_REFUSED' && /expectedContext/.test(err?.message ?? ''),
+	);
+	await assert.rejects(
+		() => runAction('pcb.via.create', { x: 5, y: 5, expectedContext: wrong }),
+		(err: any) => err?.code === 'PRECONDITION_REFUSED' && /expectedContext/.test(err?.message ?? ''),
+	);
+	assert.equal(lineCreates, 0);
+	assert.equal(viaCreates, 0);
+	const ok = { projectUuid: 'proj-A', documentUuid: 'pcb-A', documentType: 'pcb' };
+	await runAction('pcb.line.create', { startX: 0, startY: 0, endX: 10, endY: 0, expectedContext: ok });
+	await runAction('pcb.via.create', { x: 5, y: 5, expectedContext: ok });
+	assert.equal(lineCreates, 1);
+	assert.equal(viaCreates, 1);
+});

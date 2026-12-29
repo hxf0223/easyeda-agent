@@ -673,9 +673,10 @@ func TestGatherH2GeometryBlockersIntegration(t *testing.T) {
 
 func TestPcbCheckTargetDriftAndCaptureMismatchAreUnstable(t *testing.T) {
 	// Pre/post snapshot drift: corrupt the post-check footprint-holes identity.
-	// call 1 = pre-snapshot, call 2 = gather, call 3 = post-snapshot.
+	// With readCache shared across preSnap + gather and cleared for postSnap:
+	// call 1 = pre-snapshot (cached for gather), call 2 = post-snapshot.
 	cfg := newClearanceCheckFixtureWithHook(t, 20, func(action string, call int, response map[string]any) {
-		if action == "pcb.footprint.holes" && call == 3 {
+		if action == "pcb.footprint.holes" && call == 2 {
 			response["windowId"] = "other-window"
 		}
 	}, func(results map[string]map[string]any) {
@@ -700,10 +701,9 @@ func TestPcbCheckTargetDriftAndCaptureMismatchAreUnstable(t *testing.T) {
 		t.Fatalf("drift not reported as unstable: target=%+v grade=%+v", rep.Target, rep.RiskGrade)
 	}
 
-	// Gather capture identity mismatch with stable pre/post snapshots:
-	// pcb.silk.list call 2 is inside gather (call 1 is pre-snapshot, call 3 is post-snapshot).
+	// Capture identity mismatch on pcb.silk.list during preSnap (reused by gather):
 	cfg = newClearanceCheckFixtureWithHook(t, 20, func(action string, call int, response map[string]any) {
-		if action == "pcb.silk.list" && call == 2 {
+		if action == "pcb.silk.list" && call == 1 {
 			response["context"] = map[string]any{"projectUuid": "project", "projectName": "fixture", "documentUuid": "other-board", "documentType": "pcb", "tabId": "tab"}
 		}
 	}, func(results map[string]map[string]any) {

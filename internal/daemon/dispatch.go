@@ -274,6 +274,19 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 		defer release()
 	}
 
+	// Wait for any active daemon autosave on this window BEFORE starting the
+	// user action's executionBudget timer so queued autosave latency never
+	// consumes the caller's timeout budget (bypass reads like document.current
+	// remain immediate).
+	if !connectorBypassActions[req.Action] {
+		if err := s.waitAutosaveIdle(r.Context(), req.WindowID); err != nil {
+			errResp := errorResponse(req.ID, "DISPATCH_FAILED", "caller canceled while waiting for autosave", err.Error())
+			errResp.WindowID = req.WindowID
+			writeJSON(w, http.StatusRequestTimeout, errResp)
+			return
+		}
+	}
+
 	executionBudget := requestTimeout(&req)
 	executionBudget += protocol.SchematicGeometryOverhead(req.Action, time.Duration(req.TimeoutMs)*time.Millisecond)
 	ctx, cancel := context.WithTimeout(r.Context(), executionBudget)

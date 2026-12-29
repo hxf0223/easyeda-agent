@@ -5569,6 +5569,10 @@ const schematicBridgeCheck: Handler = async (payload) => {
 
 /** Check the active host immediately before save, when this handler reaches FIFO execution. */
 async function assertSaveContext(payload: Payload, documentType: 'schematic' | 'pcb'): Promise<void> {
+	await assertExpectedDocContext(payload, documentType, `${documentType}.save`);
+}
+
+async function assertExpectedDocContext(payload: Payload, documentType: 'schematic' | 'pcb', actionLabel: string): Promise<void> {
 	if (payload.expectedContext === undefined) return;
 	if (typeof payload.expectedContext !== 'object' || payload.expectedContext === null || Array.isArray(payload.expectedContext)) {
 		throw new ActionError(ErrorCodes.MISSING_PAYLOAD_FIELD, 'expectedContext must contain projectUuid, documentUuid and documentType.');
@@ -5581,7 +5585,7 @@ async function assertSaveContext(payload: Payload, documentType: 'schematic' | '
 		tabId: expected.tabId === undefined ? undefined : requireString(expected, 'tabId'),
 	};
 	if (expectedContext.documentType !== documentType) {
-		throw new ActionError(ErrorCodes.PRECONDITION_REFUSED, `${documentType}.save refused: expectedContext.documentType must be ${documentType}.`);
+		throw new ActionError(ErrorCodes.PRECONDITION_REFUSED, `${actionLabel} refused: expectedContext.documentType must be ${documentType}.`);
 	}
 	const actualContext = await readResponseContext();
 	const keys: Array<keyof typeof expectedContext> = ['projectUuid', 'documentUuid', 'documentType'];
@@ -5590,7 +5594,7 @@ async function assertSaveContext(payload: Payload, documentType: 'schematic' | '
 	const mismatchedFields = keys.filter(key => actualContext[key] !== expectedContext[key]);
 	if (unavailableFields.length > 0 || mismatchedFields.length > 0) {
 		throw new ActionError(ErrorCodes.PRECONDITION_REFUSED,
-			`${documentType}.save refused: active project/document context is unavailable or differs from expectedContext.`,
+			`${actionLabel} refused: active project/document context is unavailable or differs from expectedContext.`,
 			JSON.stringify({ expectedContext, actualContext, unavailableFields, mismatchedFields }));
 	}
 }
@@ -15085,6 +15089,7 @@ const pcbNetClassCreate: Handler = async (payload) => {
 // params without throwing, so each handler verifies a primitive came back.
 
 const pcbLineCreate: Handler = async (payload) => {
+	await assertExpectedDocContext(payload, 'pcb', 'pcb.line.create');
 	const startX = requireNumber(payload, 'startX');
 	const startY = requireNumber(payload, 'startY');
 	const endX = requireNumber(payload, 'endX');
@@ -15172,6 +15177,7 @@ const pcbArcCreate: Handler = async (payload) => {
 };
 
 const pcbViaCreate: Handler = async (payload) => {
+	await assertExpectedDocContext(payload, 'pcb', 'pcb.via.create');
 	const x = requireNumber(payload, 'x');
 	const y = requireNumber(payload, 'y');
 	const net = optionalString(payload, 'net') ?? '';

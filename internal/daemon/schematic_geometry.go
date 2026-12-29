@@ -16,8 +16,29 @@ const (
 	// A successful SDK create can precede publication by getAll. Only reads
 	// may repeat, under the same serialized window slot and caller deadline.
 	wirePublicationMaxReads = 5
-	wirePublicationDelay    = 250 * time.Millisecond
 )
+
+// wirePublicationDelays uses progressive backoff so typical ~80-150ms host
+// publication settles faster than a flat 250ms wait while keeping the same cap.
+var wirePublicationDelays = []time.Duration{
+	80 * time.Millisecond,
+	150 * time.Millisecond,
+	250 * time.Millisecond,
+	250 * time.Millisecond,
+}
+
+func wirePublicationDelayFor(attempt int) time.Duration {
+	if len(wirePublicationDelays) == 0 {
+		return 250 * time.Millisecond
+	}
+	if attempt < 0 {
+		return wirePublicationDelays[0]
+	}
+	if attempt >= len(wirePublicationDelays) {
+		return wirePublicationDelays[len(wirePublicationDelays)-1]
+	}
+	return wirePublicationDelays[attempt]
+}
 
 // No request flag or forceReason bypasses this guard. Run at the HTTP dispatch
 // boundary, not just in Cobra, so Apply and raw typed /action share the rule.
@@ -242,7 +263,7 @@ func (s *Server) forwardSchematicGeometry(ctx context.Context, req protocol.Requ
 					readCtx, cancelPublication = context.WithTimeout(ctx, protocol.SchematicWirePublicationBudget)
 					defer cancelPublication()
 				}
-				timer := time.NewTimer(wirePublicationDelay)
+				timer := time.NewTimer(wirePublicationDelayFor(attempt))
 				select {
 				case <-readCtx.Done():
 					timer.Stop()

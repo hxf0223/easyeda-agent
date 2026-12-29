@@ -74,7 +74,7 @@ func TestDocGuardRecoversMissingActivePCB(t *testing.T) {
 				if len(calls) != 1 || calls[0] != "document.current" {
 					t.Fatalf("UUID should use only live identity: %v", calls)
 				}
-			} else if len(calls) != 5 || calls[4] != "pcb.board.info" {
+			} else if len(calls) != 4 || calls[0] != "document.current" || calls[3] != "pcb.board.info" {
 				t.Fatalf("unexpected recovery calls: %v", calls)
 			}
 		})

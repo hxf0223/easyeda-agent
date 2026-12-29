@@ -81,6 +81,10 @@ func (r *documentReloadReceipt) observeReady(cfg *appConfig, win, target string)
 }
 
 func reloadDocumentWithReceipt(cfg *appConfig, win, target, restore string) (r *documentReloadReceipt, err error) {
+	return reloadDocumentWithReceiptOpts(cfg, win, target, restore, false)
+}
+
+func reloadDocumentWithReceiptOpts(cfg *appConfig, win, target, restore string, skipSave bool) (r *documentReloadReceipt, err error) {
 	r = &documentReloadReceipt{SchemaVersion: 1, Status: "failed", WindowID: win, Target: target,
 		StartedAt: reloadNow(), TimeSource: "cli-host-observation", Steps: []documentReloadStep{}}
 	defer func() {
@@ -103,7 +107,7 @@ func reloadDocumentWithReceipt(cfg *appConfig, win, target, restore string) (r *
 	// Never allow an inherited --doc selector to introduce unrecorded navigation.
 	local := *cfg
 	local.doc = ""
-	r.DocumentType, err = reloadDocumentObserved(&local, win, target, r)
+	r.DocumentType, err = reloadDocumentObservedOpts(&local, win, target, r, skipSave)
 	if err != nil {
 		return r, err
 	}

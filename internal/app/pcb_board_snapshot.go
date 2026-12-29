@@ -1043,16 +1043,19 @@ func fetchBoardSnapshot(cfg *appConfig, window string, opts boardSnapshotOpts) (
 	}
 	snap.sanitizeOutline()
 	// 已布线段计数（best-effort）：routable 维靠它识别成品板。读不到保持 nil
-	//（未知），与「真没布线」(0) 区分。
-	if lres, lerr := capture.read(cfg, "pcb.line.list", window, nil); lerr == nil && lres != nil {
-		if raw, ok := mnav(lres.Result, "lines").([]any); ok {
-			n := len(raw)
-			snap.RoutedLines = &n
+	//（未知），与「真没布线」(0) 区分。开启 withCopper 时由 fetchCopper 的
+	// pcb.line.list {precise: true} 同步回填，避免单次快照双拉线段列表。
+	if !opts.withCopper {
+		if lres, lerr := capture.read(cfg, "pcb.line.list", window, nil); lerr == nil && lres != nil {
+			if raw, ok := mnav(lres.Result, "lines").([]any); ok {
+				n := len(raw)
+				snap.RoutedLines = &n
+			}
 		}
-	}
-	snap.Availability["routedLines"] = "unknown"
-	if snap.RoutedLines != nil {
-		snap.Availability["routedLines"] = "available"
+		snap.Availability["routedLines"] = "unknown"
+		if snap.RoutedLines != nil {
+			snap.Availability["routedLines"] = "available"
+		}
 	}
 	if snap.Outline == nil {
 		switch {
@@ -1272,6 +1275,13 @@ func (s *boardSnapshot) fetchCopper(cfg *appConfig, window string, capture *pcbC
 	}
 	lineResult := read("routing", "pcb.line.list", map[string]any{"precise": true}, "lines", &c.Lines)
 	if lineResult != nil {
+		if c.Availability["routing"] == "available" {
+			n := len(c.Lines)
+			s.RoutedLines = &n
+			s.Availability["routedLines"] = "available"
+		} else {
+			s.Availability["routedLines"] = "unknown"
+		}
 		if arcs, ok := lineResult["arcs"].([]any); ok {
 			c.Arcs = arcs
 		}

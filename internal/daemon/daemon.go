@@ -113,6 +113,11 @@ type Server struct {
 	// batch (autosave.go: 真机实测 4 次超时簇全部叠在 22s/36s/44s/59s 的 autosave 上).
 	clientInflight sync.Map // windowID -> *atomic.Int64
 
+	// autosaveInflight tracks an active daemon autosave per window so queued
+	// client requests wait for it to finish BEFORE starting their own
+	// executionBudget timer instead of losing timeout budget behind it.
+	autosaveInflight sync.Map // windowID -> chan struct{}
+
 	// inflight tracks non-reentrant actions currently forwarded, keyed
 	// "<action>|<windowId>" — see acquireExclusive / nonReentrant.
 	inflight sync.Map

@@ -429,6 +429,37 @@ func autosaveRequest(ticket autosaveTicket, id string) protocol.Request {
 	}
 }
 
+func (s *Server) beginAutosave(windowID string) func() {
+	if s == nil || windowID == "" {
+		return func() {}
+	}
+	done := make(chan struct{})
+	s.autosaveInflight.Store(windowID, done)
+	return func() {
+		s.autosaveInflight.CompareAndDelete(windowID, done)
+		close(done)
+	}
+}
+
+func (s *Server) waitAutosaveIdle(ctx context.Context, windowID string) error {
+	if s == nil || windowID == "" {
+		return nil
+	}
+	for {
+		val, ok := s.autosaveInflight.Load(windowID)
+		if !ok {
+			return nil
+		}
+		done := val.(chan struct{})
+		select {
+		case <-done:
+			// Loop once in case another autosave started immediately after.
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // dispatchSave is target-bound and fail-closed. The connector checks identity
 // inside its FIFO, closing the race between a cached context and actual save.
 func (s *Server) dispatchSave(ticket autosaveTicket) {
@@ -443,6 +474,7 @@ func (s *Server) dispatchSave(ticket autosaveTicket) {
 	if s.deferAutosave(ticket) || !s.autosave.current(ticket) {
 		return
 	}
+	defer s.beginAutosave(ticket.WindowID)()
 	req := autosaveRequest(ticket, s.nextRequestID())
 	ctx, cancel := context.WithTimeout(s.connCtx, dispatchTimeout)
 	defer cancel()

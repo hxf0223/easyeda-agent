@@ -2208,9 +2208,14 @@ func runPcbCheckWithOptions(cfg *appConfig, window string, couplingW float64, ch
 		}
 	}
 	capture := newPCBCaptureEvidence()
+	// Share one read-only pcbReadCache across the initial rules check, preSnap,
+	// and gatherPcbCheckReportWithOptions, then explicitly drop it before
+	// postSnap so drift detection always executes fresh live reads.
+	cachedCfg := *cfg
+	cachedCfg.readCache = newPcbReadCache()
 	// Validate rules before any geometry/snapshot read, preserving the existing
 	// fail-fast contract for unreadable DRC rule units.
-	captureCfg := *cfg
+	captureCfg := cachedCfg
 	captureCfg.capture = capture
 	if _, ruleErr := fetchPcbRules(&captureCfg, window); ruleErr != nil {
 		return ruleErr
@@ -2220,7 +2225,7 @@ func runPcbCheckWithOptions(cfg *appConfig, window string, couplingW float64, ch
 	var preTarget *riskTarget
 	var preErr error
 	if captureTarget {
-		preSnap, snapErr := fetchBoardSnapshot(cfg, window, fullSnapOpts)
+		preSnap, snapErr := fetchBoardSnapshot(&cachedCfg, window, fullSnapOpts)
 		if snapErr != nil {
 			preErr = fmt.Errorf("pre-check board snapshot: %w", snapErr)
 		} else {
@@ -2232,7 +2237,7 @@ func runPcbCheckWithOptions(cfg *appConfig, window string, couplingW float64, ch
 	}
 
 	opts.capture = capture
-	rep, err := gatherPcbCheckReportWithOptions(cfg, window, couplingW, checkSpec, stderr, opts)
+	rep, err := gatherPcbCheckReportWithOptions(&cachedCfg, window, couplingW, checkSpec, stderr, opts)
 	if err != nil {
 		return err
 	}
@@ -2240,9 +2245,11 @@ func runPcbCheckWithOptions(cfg *appConfig, window string, couplingW float64, ch
 	var target *riskTarget
 	var targetErr string
 	if captureTarget {
+		freshCfg := *cfg
+		freshCfg.readCache = nil
 		if preErr != nil {
 			targetErr = preErr.Error()
-		} else if postSnap, postErr := fetchBoardSnapshot(cfg, window, fullSnapOpts); postErr != nil {
+		} else if postSnap, postErr := fetchBoardSnapshot(&freshCfg, window, fullSnapOpts); postErr != nil {
 			targetErr = "post-check board snapshot: " + postErr.Error()
 		} else if postTarget, err := buildRiskTarget(window, postSnap); err != nil {
 			targetErr = "post-check board snapshot: " + err.Error()

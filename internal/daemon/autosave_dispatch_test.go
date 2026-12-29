@@ -602,3 +602,26 @@ func TestExplicitSaveUnconfirmedCountsAsWriteHealthFailure(t *testing.T) {
 		t.Fatalf("unconfirmed save is falsely green in write health: %+v", bucket)
 	}
 }
+
+func TestAutosaveWaitIdleBlocksUntilSaveFinishes(t *testing.T) {
+	s := New(Options{})
+	finish := s.beginAutosave("w-sync")
+	returned := make(chan error, 1)
+	go func() {
+		returned <- s.waitAutosaveIdle(t.Context(), "w-sync")
+	}()
+	select {
+	case err := <-returned:
+		t.Fatalf("waitAutosaveIdle returned early while autosave was in flight: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	finish()
+	select {
+	case err := <-returned:
+		if err != nil {
+			t.Fatalf("waitAutosaveIdle returned unexpected error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waitAutosaveIdle did not wake after autosave finished")
+	}
+}

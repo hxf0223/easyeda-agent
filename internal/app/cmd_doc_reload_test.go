@@ -235,3 +235,22 @@ func TestReloadDocumentQueueBlockedDoesNotResubmitOpen(t *testing.T) {
 		t.Fatalf("failed reopen must not claim recovery or issue further requests: %v", fx.actions)
 	}
 }
+
+func TestReloadDocumentSkipSave(t *testing.T) {
+	fx, cfg := newReloadFixture(t, false)
+	receipt, err := reloadDocumentWithReceiptOpts(cfg, "w1", "pcb-target", "", true)
+	if err != nil {
+		t.Fatalf("skip-save reload failed: %v", err)
+	}
+	if receipt.Saved {
+		t.Fatalf("expected receipt.Saved=false when skipSave=true, got %+v", receipt)
+	}
+	for _, act := range fx.actions {
+		if act == "pcb.save" || act == "schematic.save" {
+			t.Fatalf("skip-save reload must not emit save action, actions=%v", fx.actions)
+		}
+	}
+	if fx.openCount != 1 {
+		t.Fatalf("expected 1 reopen, got %d", fx.openCount)
+	}
+}

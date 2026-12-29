@@ -30,6 +30,8 @@ func newSchCheckVerdictFixture(t *testing.T, level string, connectorPassed, titl
 			result = map[string]any{"uuid": "check-project", "friendlyName": "check-project"}
 		case "schematic.wire.list":
 			result = map[string]any{"count": 0, "scope": "activePage", "wires": []any{}}
+		case "schematic.visual_survey.read":
+			result = map[string]any{"rectangles": []any{}, "texts": []any{}, "designators": []any{}}
 		case "debug.exec_js":
 			code, _ := call.Payload["code"].(string)
 			if strings.Contains(code, "sch_PrimitiveWire.getAll") {

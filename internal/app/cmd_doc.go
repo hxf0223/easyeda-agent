@@ -174,6 +174,7 @@ func newDocCmd(cfg *appConfig, stdout, stderr io.Writer) *cobra.Command {
 	// snapshot — rule writes and pour-rebuilds are ignored until the document
 	// is reloaded (tab-switching away and back does NOT reload). The esp32-mini
 	// playbook relies on this after its pour sequence.
+	var skipSave bool
 	reloadCmd := &cobra.Command{
 		Use:   "reload [name|uuid]",
 		Short: "Save + close + reopen a document (default: the active one) — refreshes per-doc engine state",
@@ -231,7 +232,7 @@ document afterward and reports it as "activeRestored", so the ★ does not drift
 			if target == "" {
 				return failBeforeReload("resolve-target", win, fmt.Errorf("no active document to reload (run `easyeda doc ls`)"))
 			}
-			receipt, err := reloadDocumentWithReceipt(cfg, win, target, activeUUID)
+			receipt, err := reloadDocumentWithReceiptOpts(cfg, win, target, activeUUID, skipSave)
 			if jsonOut {
 				if writeErr := writeJSON(stdout, receipt); writeErr != nil {
 					return writeErr
@@ -241,7 +242,11 @@ document afterward and reports it as "activeRestored", so the ★ does not drift
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(stdout, "✓ reloaded %s %s (saved → closed → reopened)\n", receipt.DocumentType, target)
+			if skipSave {
+				fmt.Fprintf(stdout, "✓ reloaded %s %s (closed → reopened; save skipped)\n", receipt.DocumentType, target)
+			} else {
+				fmt.Fprintf(stdout, "✓ reloaded %s %s (saved → closed → reopened)\n", receipt.DocumentType, target)
+			}
 			if activeUUID != "" && activeUUID != target {
 				fmt.Fprintf(stdout, "  ↩ restored active document to %s\n", receipt.ActiveRestored)
 			}
@@ -249,6 +254,7 @@ document afterward and reports it as "activeRestored", so the ★ does not drift
 		},
 	}
 	reloadCmd.Flags().BoolVar(&jsonOut, "json", false, "emit JSON instead of a line")
+	reloadCmd.Flags().BoolVar(&skipSave, "skip-save", false, "skip pre-reload save when caller just saved and verified consistency")
 
 	doc.AddCommand(lsCmd, switchCmd, openCmd, reloadCmd, newDocReadyCmd(cfg, &window, stdout), newDocSourceCmd(cfg, &window, stdout))
 	return doc
@@ -262,16 +268,23 @@ document afterward and reports it as "activeRestored", so the ★ does not drift
 // resolved windowId so a caller (e.g. `doc switch`) can pin its own follow-ups.
 // PCB-listing failures are tolerated (a project may have no PCB).
 func discoverDocs(cfg *appConfig, window string) (docs []openableDoc, activeUUID, resolvedWindow string, err error) {
+	return discoverDocsWithCurrent(cfg, window, nil, nil)
+}
+
+func discoverDocsWithCurrent(cfg *appConfig, window string, preCur *actionResult, preErr error) (docs []openableDoc, activeUUID, resolvedWindow string, err error) {
 	resolvedWindow, err = resolveTargetWindow(cfg, window)
 	if err != nil {
 		return nil, "", "", err
 	}
 
-	cur, err := requestAction(cfg, "document.current", resolvedWindow, nil)
+	cur, err := preCur, preErr
+	if cur == nil && err == nil {
+		cur, err = requestAction(cfg, "document.current", resolvedWindow, nil)
+	}
 	if err != nil && !isNoActiveDocument(cur) {
 		return nil, "", "", err
 	}
-	if err == nil && cur.Context != nil {
+	if err == nil && cur != nil && cur.Context != nil {
 		activeUUID = cur.Context.DocumentUUID
 	}
 
@@ -452,6 +465,10 @@ func reloadDocumentByUUID(cfg *appConfig, win, target string) (string, error) {
 }
 
 func reloadDocumentObserved(cfg *appConfig, win, target string, receipt *documentReloadReceipt) (string, error) {
+	return reloadDocumentObservedOpts(cfg, win, target, receipt, false)
+}
+
+func reloadDocumentObservedOpts(cfg *appConfig, win, target string, receipt *documentReloadReceipt, skipSave bool) (string, error) {
 	cur, err := receipt.request(cfg, "inspect", "document.current", win, nil, defaultActionTimeout)
 	if err != nil {
 		return "", err
@@ -487,17 +504,19 @@ func reloadDocumentObserved(cfg *appConfig, win, target string, receipt *documen
 	}
 	receipt.DocumentType = docType
 	receipt.TargetContext = cur.Context
-	saveResult, err := receipt.request(cfg, "save", saveAction, win, nil, defaultActionTimeout)
-	if err != nil {
-		return docType, fmt.Errorf("save before reload failed: %w", err)
+	if !skipSave {
+		saveResult, err := receipt.request(cfg, "save", saveAction, win, nil, defaultActionTimeout)
+		if err != nil {
+			return docType, fmt.Errorf("save before reload failed: %w", err)
+		}
+		if saveResult == nil || saveResult.Result["saved"] != true {
+			return docType, fmt.Errorf("save before reload was not confirmed (saved:true required); document was not closed or reopened")
+		}
+		if !readyContextEqual(receipt.TargetContext, saveResult.Context) {
+			return docType, fmt.Errorf("save response context differs from reload target; document not closed")
+		}
+		receipt.Saved = true
 	}
-	if saveResult == nil || saveResult.Result["saved"] != true {
-		return docType, fmt.Errorf("save before reload was not confirmed (saved:true required); document was not closed or reopened")
-	}
-	if !readyContextEqual(receipt.TargetContext, saveResult.Context) {
-		return docType, fmt.Errorf("save response context differs from reload target; document not closed")
-	}
-	receipt.Saved = true
 	// The typed close action verifies BOTH live identities and captures the
 	// target split before closing. Looking the split up after close is racy: the
 	// host can expose a transient blank tab or a tab from another split.

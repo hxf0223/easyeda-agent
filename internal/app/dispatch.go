@@ -96,6 +96,115 @@ type appConfig struct {
 	// requestAction with the shared identity/ordering evidence checks (used by
 	// `pcb check` to reject mixed-board reads). Nil for ordinary commands.
 	capture *pcbCaptureEvidence
+	// readCache, when non-nil, caches idempotent read-only pcb.* responses
+	// within a single command phase (e.g. pcb check preSnap + gather) and is
+	// explicitly cleared before postSnap drift verification.
+	readCache *pcbReadCache
+	// skipPreDocGuard skips the external document.current pre-probe when a
+	// caller already locked the target and passes expectedContext for atomic
+	// in-FIFO verification (e.g. pcb plan-apply batched line/via creates).
+	skipPreDocGuard bool
+}
+
+// pcbCacheableReads enumerates idempotent read-only PCB actions safe to share
+// within one single-phase read pass (never across a write or postSnap).
+var pcbCacheableReads = map[string]bool{
+	"pcb.drc.rules":       true,
+	"pcb.components.list": true,
+	"pcb.outline.get":     true,
+	"pcb.line.list":       true,
+	"pcb.via.list":        true,
+	"pcb.silk.list":       true,
+	"pcb.layers.list":     true,
+	"pcb.pour.list":       true,
+	"pcb.poured.list":     true,
+	"pcb.region.list":     true,
+	"pcb.fill.list":       true,
+	"pcb.footprint.holes": true,
+	"pcb.constraint.list": true,
+}
+
+type pcbReadCache struct {
+	mu      sync.Mutex
+	entries map[string]*actionResult
+}
+
+func newPcbReadCache() *pcbReadCache {
+	return &pcbReadCache{entries: map[string]*actionResult{}}
+}
+
+func pcbReadCacheKey(window, action string, payload any) (string, bool) {
+	if !pcbCacheableReads[action] {
+		return "", false
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return "", false
+	}
+	return window + "\x00" + action + "\x00" + string(b), true
+}
+
+func (c *pcbReadCache) get(window, action string, payload any) (*actionResult, bool) {
+	if c == nil {
+		return nil, false
+	}
+	key, ok := pcbReadCacheKey(window, action, payload)
+	if !ok {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	res, hit := c.entries[key]
+	return res, hit
+}
+
+func (c *pcbReadCache) set(window, action string, payload any, res *actionResult) {
+	if c == nil || res == nil || !res.OK {
+		return
+	}
+	key, ok := pcbReadCacheKey(window, action, payload)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries[key] = res
+}
+
+// daemonPortCache remembers the last verified daemon port per (host, ports)
+// inside one CLI process so multi-RPC commands (e.g. plan-apply) skip hundreds
+// of redundant GET /health scans. Any connection failure invalidates the entry.
+var (
+	daemonPortMu    sync.Mutex
+	daemonPortCache = map[string]int{}
+)
+
+func cachedDaemonPort(cfg *appConfig) (int, bool) {
+	if cfg == nil {
+		return 0, false
+	}
+	daemonPortMu.Lock()
+	defer daemonPortMu.Unlock()
+	p, ok := daemonPortCache[cfg.host+"\x00"+cfg.ports]
+	return p, ok
+}
+
+func rememberDaemonPort(cfg *appConfig, port int) {
+	if cfg == nil || port <= 0 {
+		return
+	}
+	daemonPortMu.Lock()
+	defer daemonPortMu.Unlock()
+	daemonPortCache[cfg.host+"\x00"+cfg.ports] = port
+}
+
+func forgetDaemonPort(cfg *appConfig) {
+	if cfg == nil {
+		return
+	}
+	daemonPortMu.Lock()
+	defer daemonPortMu.Unlock()
+	delete(daemonPortCache, cfg.host+"\x00"+cfg.ports)
 }
 
 // portRange parses the ports string and returns (start, end, err).
@@ -594,6 +703,16 @@ var queueWaitProgress io.Writer = os.Stderr
 
 // requestActionOnce 是单次往返(不含队列阻塞等待)。
 func requestActionOnce(cfg *appConfig, action, window string, payload any, timeout time.Duration) (*actionResult, error) {
+	if cfg.readCache != nil {
+		if cached, hit := cfg.readCache.get(window, action, payload); hit {
+			if cfg.capture != nil {
+				if err := cfg.capture.observe(action, time.Now(), cached, nil); err != nil {
+					return cached, err
+				}
+			}
+			return cached, nil
+		}
+	}
 	respBody, err := postAction(cfg, action, window, payload, timeout)
 	if err != nil {
 		return nil, libraryWriteFailureError(action, respBody, err)
@@ -620,6 +739,9 @@ func requestActionOnce(cfg *appConfig, action, window string, payload any, timeo
 		return nil, libraryWriteFailureError(action, respBody, fmt.Errorf("decode %s response: %w", action, err))
 	}
 	res := &actionResult{ID: parsed.ID, WindowID: parsed.WindowID, PCBReloadID: parsed.PCBReloadID, CreatedAt: parsed.CreatedAt, Type: parsed.Type, Version: parsed.Version, OK: parsed.OK, Result: parsed.Result, Artifacts: parsed.Artifacts, Context: parsed.Context, Seq: parseSeqCounters(respBody)}
+	if res.OK && cfg.readCache != nil {
+		cfg.readCache.set(window, action, payload, res)
+	}
 	if !parsed.OK {
 		msg := "ok=false"
 		code := ""
@@ -1102,8 +1224,13 @@ func ensureActiveDoc(cfg *appConfig, window string) error {
 // ensureActiveDocUUID is ensureActiveDoc returning the UUID it confirmed active
 // (cfg.doc may be a page name), so later reads can be checked against it.
 func ensureActiveDocUUID(cfg *appConfig, window string) (string, error) {
+	uuid, _, err := ensureActiveDocUUIDWithCur(cfg, window)
+	return uuid, err
+}
+
+func ensureActiveDocUUIDWithCur(cfg *appConfig, window string) (string, *actionResult, error) {
 	if cfg.doc == "" {
-		return "", nil
+		return "", nil, nil
 	}
 	// A live, exact UUID match needs no name enumeration. The host can render
 	// an active PCB while every DMT metadata lookup is empty (#190/#200).
@@ -1122,32 +1249,32 @@ func ensureActiveDocUUID(cfg *appConfig, window string) (string, error) {
 		(strField(cur.Result, "documentType") == "pcb" || strField(cur.Result, "documentType") == "schematic") &&
 		strField(cur.Result, "documentType") == cur.Context.DocumentType &&
 		strField(cur.Result, "parentProjectUuid") == cur.Context.ProjectUUID {
-		return want, nil
+		return want, cur, nil
 	}
-	docs, activeUUID, rw, err := discoverDocs(cfg, window)
+	docs, activeUUID, rw, err := discoverDocsWithCurrent(cfg, window, cur, currentErr)
 	if err != nil {
-		return "", fmt.Errorf("--doc guard: %w", err)
+		return "", nil, fmt.Errorf("--doc guard: %w", err)
 	}
 	target, err := resolveDoc(docs, cfg.doc)
 	if err != nil {
-		return "", fmt.Errorf("--doc %q: %w", cfg.doc, err)
+		return "", nil, fmt.Errorf("--doc %q: %w", cfg.doc, err)
 	}
 	cfg.docGuard().names.Store(window+"\x00"+cfg.doc, target.UUID)
 	if activeUUID == target.UUID {
-		return target.UUID, nil
+		return target.UUID, cur, nil
 	}
 	for i := 0; i < 6; i++ {
 		_, openErr := requestAction(cfg, "document.open", rw, map[string]any{"uuid": target.UUID})
 		time.Sleep(1200 * time.Millisecond)
 		cur, cerr := requestAction(cfg, "document.current", rw, nil)
 		if cerr == nil && cur.Context != nil && cur.Context.DocumentUUID == target.UUID {
-			return target.UUID, nil
+			return target.UUID, cur, nil
 		}
 		if openErr != nil {
-			return "", fmt.Errorf("--doc guard: open %s: %w; target UUID not confirmed by readback (read error: %v)", target.Name, openErr, cerr)
+			return "", nil, fmt.Errorf("--doc guard: open %s: %w; target UUID not confirmed by readback (read error: %v)", target.Name, openErr, cerr)
 		}
 	}
-	return "", fmt.Errorf("--doc %q: could not confirm it is the active page after retries — refusing to run a mutating action on the wrong page", cfg.doc)
+	return "", nil, fmt.Errorf("--doc %q: could not confirm it is the active page after retries — refusing to run a mutating action on the wrong page", cfg.doc)
 }
 
 // printCascadeCleanup surfaces a delete response's cascaded cleanup (ADR-0004
@@ -1320,21 +1447,23 @@ func postAction(cfg *appConfig, action, window string, payload any, timeout time
 	// page, plain reads skip the pre-probe and are checked against the response's
 	// own document context instead (verifyPinnedRead below).
 	var pinnedDoc string
-	if docGuardApplies(cfg.doc, action) {
+	var confirmedCur *actionResult
+	if docGuardApplies(cfg.doc, action) && !cfg.skipPreDocGuard {
 		if uuid, ok := docPinFor(cfg, window, action); ok {
 			pinnedDoc = uuid
 		} else {
-			uuid, err := ensureActiveDocUUID(cfg, window)
+			uuid, cur, err := ensureActiveDocUUIDWithCur(cfg, window)
 			if err != nil {
 				return nil, err
 			}
+			confirmedCur = cur
 			rememberDocPin(cfg, window, uuid)
 		}
 	}
 
 	// After the page is pinned and before anything is sent: record the page as
 	// it is now, once per page per process, so this command can be rolled back.
-	autoCheckpoint(cfg, action, window, payload)
+	autoCheckpointWithCurrent(cfg, action, window, payload, confirmedCur)
 
 	portStart, portEnd, err := cfg.portRange()
 	if err != nil {
@@ -1353,9 +1482,14 @@ func postAction(cfg *appConfig, action, window string, payload any, timeout time
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	scan := scanHealth(ctx, hostPortOptions{host: cfg.host, portStart: portStart, portEnd: portEnd})
-	if scan.Found == nil {
-		return nil, fmt.Errorf("no easyeda-agent daemon found on %s:%s (start it with `easyeda daemon start`)", cfg.host, scan.Ports)
+	port, usedCache := cachedDaemonPort(cfg)
+	if !usedCache {
+		scan := scanHealth(ctx, hostPortOptions{host: cfg.host, portStart: portStart, portEnd: portEnd})
+		if scan.Found == nil {
+			return nil, fmt.Errorf("no easyeda-agent daemon found on %s:%s (start it with `easyeda daemon start`)", cfg.host, scan.Ports)
+		}
+		port = scan.Found.Port
+		rememberDaemonPort(cfg, port)
 	}
 
 	body := map[string]any{"action": action}
@@ -1399,7 +1533,7 @@ func postAction(cfg *appConfig, action, window string, payload any, timeout time
 		return nil, fmt.Errorf("encode request: %w", err)
 	}
 
-	url := fmt.Sprintf("http://%s:%d/action", cfg.host, scan.Found.Port)
+	url := fmt.Sprintf("http://%s:%d/action", cfg.host, port)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(buf))
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
@@ -1407,6 +1541,22 @@ func postAction(cfg *appConfig, action, window string, payload any, timeout time
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := http.DefaultClient.Do(req)
+	if err != nil && usedCache {
+		// Cached port went stale (daemon restarted/exited): re-scan once.
+		forgetDaemonPort(cfg)
+		scan := scanHealth(ctx, hostPortOptions{host: cfg.host, portStart: portStart, portEnd: portEnd})
+		if scan.Found == nil {
+			return nil, fmt.Errorf("no easyeda-agent daemon found on %s:%s (start it with `easyeda daemon start`)", cfg.host, scan.Ports)
+		}
+		port = scan.Found.Port
+		rememberDaemonPort(cfg, port)
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s:%d/action", cfg.host, port), bytes.NewReader(buf))
+		if err != nil {
+			return nil, fmt.Errorf("build request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err = http.DefaultClient.Do(req)
+	}
 	if err != nil {
 		return nil, err
 	}

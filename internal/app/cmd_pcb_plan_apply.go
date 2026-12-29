@@ -17,6 +17,7 @@ type planApplyLive struct {
 	cfg         *appConfig
 	window      string
 	projectUUID string
+	expectedCtx map[string]any
 }
 
 type planApplyEnvelope struct {
@@ -25,6 +26,7 @@ type planApplyEnvelope struct {
 	Context struct {
 		ProjectUUID  string `json:"projectUuid"`
 		ProjectName  string `json:"projectName"`
+		DocumentUUID string `json:"documentUuid"`
 		DocumentType string `json:"documentType"`
 	} `json:"context"`
 	Error *struct {
@@ -35,7 +37,11 @@ type planApplyEnvelope struct {
 }
 
 func (b *planApplyLive) call(action string, payload any) (*planApplyEnvelope, error) {
-	body, err := postAction(b.cfg, action, b.window, payload, defaultActionTimeout)
+	return b.callWith(b.cfg, action, payload)
+}
+
+func (b *planApplyLive) callWith(cfg *appConfig, action string, payload any) (*planApplyEnvelope, error) {
+	body, err := postAction(cfg, action, b.window, payload, defaultActionTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", action, err)
 	}
@@ -59,7 +65,30 @@ func (b *planApplyLive) checkTarget(env *planApplyEnvelope, action string) error
 	if env.Context.DocumentType != "pcb" {
 		return fmt.Errorf("%s answered for a %q document, not a PCB; open the PCB (`easyeda doc open`) and re-run", action, env.Context.DocumentType)
 	}
+	if b.expectedCtx == nil && env.Context.DocumentUUID != "" {
+		b.expectedCtx = map[string]any{
+			"projectUuid":  env.Context.ProjectUUID,
+			"documentUuid": env.Context.DocumentUUID,
+			"documentType": env.Context.DocumentType,
+		}
+	}
 	return nil
+}
+
+func (b *planApplyLive) writeCfg() *appConfig {
+	if b.expectedCtx == nil || b.cfg == nil {
+		return b.cfg
+	}
+	c := *b.cfg
+	c.skipPreDocGuard = true
+	return &c
+}
+
+func (b *planApplyLive) callWrite(action string, payload map[string]any) (*planApplyEnvelope, error) {
+	if b.expectedCtx != nil {
+		payload["expectedContext"] = b.expectedCtx
+	}
+	return b.callWith(b.writeCfg(), action, payload)
 }
 
 func (b *planApplyLive) Read() (*planApplyState, error) {
@@ -139,8 +168,11 @@ func (b *planApplyLive) DeleteVias(ids []string) error {
 }
 
 func (b *planApplyLive) AddLine(t planApplyTrack) error {
-	_, err := b.call("pcb.line.create", map[string]any{"startX": t.X1, "startY": t.Y1, "endX": t.X2, "endY": t.Y2, "net": t.Net, "layer": t.Layer, "lineWidth": t.Width})
-	return err
+	env, err := b.callWrite("pcb.line.create", map[string]any{"startX": t.X1, "startY": t.Y1, "endX": t.X2, "endY": t.Y2, "net": t.Net, "layer": t.Layer, "lineWidth": t.Width})
+	if err != nil {
+		return err
+	}
+	return b.checkTarget(env, "pcb.line.create")
 }
 
 func (b *planApplyLive) ReadRules() (pcbRules, error) {
@@ -163,8 +195,11 @@ func (b *planApplyLive) AddVia(v planApplyVia) error {
 	if v.HoleMil > 0 && v.DiameterMil > 0 {
 		payload["holeDiameter"], payload["diameter"] = v.HoleMil, v.DiameterMil
 	}
-	_, err := b.call("pcb.via.create", payload)
-	return err
+	env, err := b.callWrite("pcb.via.create", payload)
+	if err != nil {
+		return err
+	}
+	return b.checkTarget(env, "pcb.via.create")
 }
 
 // Lock sets the primitive lock on exactly these ids and returns how many the
