@@ -104,6 +104,15 @@ visible even when identity certification is unavailable; only certified saves
 cancel the matching older timer. Warnings, health, and audit retain unavailable
 identity evidence.
 
+### V4.1.103+ / V4.1.140+ PCB Extensions & Consistency Barrier
+
+- `pcb.arc.create` (`eda.pcb_PrimitiveArc.create`): creates a copper arc track (mil, y-UP, signed sweep `0 < |arcAngle| < 360`, copper layers `1/2/15..44`). Verified on `JLCEDAPro 4.1.140` (electron): create → `pcb.line.list {precise:true}` → `pcb.route.delete` → zero-residual readback.
+- `pcb.drc.check` (`detailed: true`): probes `eda.pcb_Drc.checkDetailed({includeGroups:true})` with `detailed`/`state`/`failedItems`/`integrityWarnings`. V4.1.140 returns flat violations with `position` already in mil (unscaled), `obj1`/`obj1Type`/`obj2`/`obj2Type`, `layerIds`, `explanation`, `clearance`/`minDistance` (mil/10).
+- `pcb.drc.rules`: best-effort attaches `padPairGroups` alongside `rules` and `netRules` (verified empty array on `JLCEDAPro 4.1.140`).
+- `pcb.ratlines.list` (`limit`, `cursor`, `all`): paginates `eda.pcb_Document.getRatlines({limit,cursor})` and fails closed on stalled/cyclic cursors. Zero-ratline read verified on `JLCEDAPro 4.1.140`; multi-page cursor loop remains `offline-verified`.
+- `pcb.pour.rebuild` (`all: true`): probes `eda.pcb_PrimitivePour.rebuildAllCopperRegions()` (exclusive with `net`/`layer`; verified `rebuilt:21` on `JLCEDAPro 4.1.140`).
+- `pcb.save` / `document.close` (`waitConsistent: true`, `consistentTimeoutMs: 1000..60000`): awaits `eda.sch_Document.waitForAllDocsConsistent({timeoutMs})` before save/close; CLI exposes `easyeda pcb save --wait-consistent`. Verified `docsConsistent:true` on `JLCEDAPro 4.1.140` (electron).
+
 ## Official API Mapping for Phase 1
 
 The connector will map actions to these EasyEDA APIs first:

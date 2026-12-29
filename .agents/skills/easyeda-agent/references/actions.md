@@ -264,14 +264,12 @@ EasyEDA 交互界面兜底。能力边界与未来 typed 验收见 [project-impo
   nested contours 递归保留。每个 fill 返回单位字段和 `geometryKind`；`fill:false` 保留为带
   线宽的 `stroked-thermal-spoke-path`，不能按填充面解释。只有完整 inventory 返回真实 `[]` 才是 known-empty；fill、
   boundary、net、layer、polygon 或关联 ID 任一缺测均为 unknown/error。
-- `pcb.ratlines.list` / `pcb ratlines` — 只读调用 V4.1.103+ `@beta` `eda.pcb_Document.getRatlines({limit})`
-  读取未布飞线计数与样本（`limit` 1..2000，可选 `--net` 过滤并在 `hasMore:true` 时标 `filteredIncomplete:true`）；
-  返回 `null`/缺失 `items` 等畸形载荷时以 `EDA_CALL_FAILED` 失败关闭（绝不假报 0 飞线），并兼容 `getState_*()` 访问器；
-  旧宿主缺少接口时返回 `PRECONDITION_REFUSED`（`offline-verified`）。
-- `pcb.pour.rebuild` / `pcb pour-rebuild --layer` — 不传 `--layer` 维持逐个覆铜 `rebuildCopperRegion()`（可选 `--net`）；
-  传 `--layer`（铜层 ID：1、2 或 15..44）调用 V4.1.103+ `@beta` `rebuildCopperRegionsByLayer`，与 `--net` 互斥；
-  返回 `false` 抛 `EDA_CALL_FAILED`，返回 `undefined`/`null` 标 `unverified:true` 与 `warnings`；
-  旧宿主不支持时返回 `PRECONDITION_REFUSED`（`offline-verified`）。
+- `pcb.arc.create` / `easyeda pcb arc` — 创建铜层圆弧导线（`eda.pcb_PrimitiveArc.create`，mil、y-UP、有符号扫角 `0 < |arcAngle| < 360`、铜层 1/2/15..44）；已在 `JLCEDAPro 4.1.140` 完成创建→精确回读→`pcb.route.delete` 删除归零实测（`live-verified`）。
+- `pcb.drc.check`（可选 `detailed: true`）/ `easyeda pcb drc --detailed` — 探测 `eda.pcb_Drc.checkDetailed({includeGroups:true})` 并透传 `detailed`/`state`/`failedItems`/`integrityWarnings`；CLI 与 `--digest` 已对齐 V4.1.140 平铺形态（`position` 已是 mil 不乘 10、`obj1Type`/`obj2Type`、`layerIds`、`explanation`/`clearance`/`minDistance`）。老宿主缺接口返回 `PRECONDITION_REFUSED`。
+- `pcb.drc.rules` — 在原有 `rules`/`netRules` 外，best-effort 附带 `padPairGroups`（已在 V4.1.140 实测返回）。
+- `pcb.save` / `document.close`（可选 `waitConsistent: true`, `consistentTimeoutMs: 1000..60000`；CLI `easyeda pcb save --wait-consistent`）— 调用官方 `eda.sch_Document.waitForAllDocsConsistent({timeoutMs})` 同步屏障；返回 `docsConsistentAvailable` 与 `docsConsistent`。已在 V4.1.140 实测 `pcb.save`（`docsConsistent: true`）与 `document.close` 错 `tabId` 护栏拒绝。
+- `pcb.ratlines.list` / `pcb ratlines [--all|--cursor]` — 只读调用 V4.1.103+ `@beta` `eda.pcb_Document.getRatlines({limit,cursor})` 读取未布飞线计数与样本（`limit` 1..2000，`--all` 与 `--cursor` 互斥；`--all` 自动循环游标聚合，防停滞/循环/缺游标以 `EDA_CALL_FAILED` 失败关闭）。返回 `complete`/`pagesFetched`/`integrityWarnings`；V4.1.140 空飞线板已实测通过（多页游标路径仍为 `offline-verified`），老宿主缺接口返回 `PRECONDITION_REFUSED`。
+- `pcb.pour.rebuild` / `pcb pour-rebuild [--all|--layer|--net]` — 无参数维持逐个覆铜 `rebuildCopperRegion()`（可选 `--net`）；传 `--layer`（铜层 ID：1、2 或 15..44）调用 `rebuildCopperRegionsByLayer`；传 `--all` 调用 `rebuildAllCopperRegions`（三者互斥；已在 V4.1.140 实测 `mode:"all", rebuilt:21`）。返回 `false` 抛 `EDA_CALL_FAILED`，返回 `undefined`/`null` 标 `unverified:true` 与 `warnings`。
 - `pcb.beautify` / `pcb beautify` — 删旧线与 DRC 修复轮改为现读 `(net, layer)` 铜皮按几何匹配分批删除（防宿主重分配/合并 ID，兼容无网名走线 `getAll(net || undefined)` 并在残留未锁旧铜时告警），
   浏览器宿主经 `MessageChannel` 节拍让出，并支持 `CommandGroup` 事务包裹（`commitCommandGroup() === false` 时透出 `commandGroupCommitted:false` 与顶层 `warnings`，不假报成功；`offline-verified`）。
 - `pcb drc --digest --out-full` / `pcb check --digest --out-full` — 输出 `<5KB` 脱敏摘要（剥离十六进制 ID 与 UUID、H2H 按 DRC 违例后缀拆 `sameNet`/`crossNet`/`unknown`），全量明细静默写盘。

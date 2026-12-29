@@ -23,7 +23,7 @@
 2. **严禁任意中段换层**：移动器件、改孔径、调整邻近铜或阻焊开窗后必须重新搜索。有更近合法孔位（`closer_sample`）必须采用；无更近解的中段换层（`mid_route` / `outside_search` / `no_local_option`）必须提供绑定当前 `geometrySha256` 的双端试走证据，整网不能豁免。
 3. **CLI 映射**：
    - 局部候选搜索：`easyeda pcb hs fanout-propose --board board.json --pad U1.A1 --width-mm 0.12 --drill-mm 0.2 --diam-mm 0.4 --config hs.json --bends --json`
-   - 整板贴盘门禁：`easyeda pcb hs fanout-gate --board board.json --config hs.json --json`（exit `0` 通过 / `2` 阻断 / `3` 待核）。
+   - 整板贴盘门禁：`easyeda pcb hs fanout-gate --board board.json --config hs.json [--skip-plane-nets] [--nets D+,D-] --json`（exit `0` 通过 / `2` 阻断 / `3` 待核；高密多层板建议加 `--skip-plane-nets` 跳过电源/地缝合过孔）。
 
 ---
 
@@ -40,7 +40,7 @@
 - 普通转向先减绕路和弯折，再用 45° 相切圆弧：退让量 $d = R \tan(22.5°)$，差分对沿共同中心线以共圆心 $R - d$ 与 $R + d$ 偏移（内弧半径须大于半线宽并满足工艺下限）。
 - **等长补偿必须使用连续相切圆弧波（`pitch = 2 * radius`）**：禁用梯形、平顶和折线近似补长。单波补长 $\Delta L = 2H - (8 - 2\pi)R$（要求 $H \ge 2R$）。整对补长沿同一中心线等距偏移，禁止一条向上、一条向下反向展开；仅对内失配时局部修短侧并量解耦长度。
 - 命令行：
-  - 生成单线/差分圆弧或圆弧等长：`easyeda pcb hs round --from spec.json --playbook round.playbook.json --json`
+  - 生成单线/差分圆弧或圆弧等长：`easyeda pcb hs round --from spec.json --playbook round.playbook.json --json`（导出严格兼容 `easyeda apply` 的 `version: 1` mil playbook）
   - 写入单条圆弧导线：`easyeda pcb arc --x1 ... --y1 ... --x2 ... --y2 ... --angle 90 --width 6 --net SIG`
   - 重开后审计平顶退化：`easyeda pcb hs tune-audit --board board.json --nets D0,D1 --json`
 
@@ -93,11 +93,70 @@
    ```text
    easyeda pcb hs plane-web --board board.json --config plane-web.json --json
    ```
-2. **封装原始丝印外框净距与避钻孔（`silk-outlines`）**：直接解析 `.epro2` / `.epru` / `.epcb2` 中封装层 3/4 `LINE`/`ARC`/`POLY`/`FILL` 笔画（忽略位号与文字），底面按 EasyEDA 原生“先 Y 镜像再旋转平移”规则变换；可选叠加 `--board` 与 `--drills` 查普通通孔钻孔壁到外框净距，并可导出 `--svg` 顶底并排冲突视图。
+2. **封装原始丝印外框净距与避钻孔（`silk-outlines`）**：直接解析 `.epro2` / `.epru` / folder-based `.epcb2` 中封装层 3/4 `LINE`/`ARC`/`POLY`/`FILL` 笔画（忽略位号与文字），底面按 EasyEDA 原生“先 Y 镜像再旋转平移”规则变换；多 PCB `.epro2` 归档优先按 `--pcb` 选择，未传时自动读取 `--board` 的 `capture.documentUuid`。可选叠加 `--board` 与 `--drills` 查普通通孔钻孔壁到外框净距，并可导出 `--svg` 顶底并排冲突视图。
    ```text
-   easyeda pcb hs silk-outlines --project backup.epro2 [--board board.json --drills drills.json] [--margin-mm 0.10] [--svg out.svg] --json
+   easyeda pcb hs silk-outlines --project backup.epro2 [--pcb <uuid>] [--board board.json --drills drills.json] [--margin-mm 0.10] [--svg out.svg] --json
    ```
 3. **2D 静电场阻抗与传播延时初算（`impedance`）**：零依赖纯 Go IC(0)-CG 有限差分求解器，支持表层微带、偏移带状线、共面波导（`coplanar`）及对称差分奇/偶模（`mode: "odd" | "even"`），支持单对象或数组 JSON。**边界**：仅针对均匀直线准静态 2D 截面，不含色散、铜粗糙度、玻纤编织、蚀刻侧壁、过孔与焊盘效应；叠层介厚与 $E_r$ 须取自板厂叠层表，不能替代板厂阻抗条/TDR 实测。
    ```text
    easyeda pcb hs impedance --from stack.json --json
+   ```
+
+---
+
+## 8. 离线配置 JSON 最小 Schema 与易错契约
+
+以下 7 类配置全部采用 **`mm`（y-UP）**（时延为 `ps`）；与 `easyeda pcb hs <subcmd> --help` 保持同步。保存检查点可用 `easyeda pcb save --wait-consistent --consistent-timeout-ms 15000`。
+
+1. **`FanoutConfig`（`fanout-propose` / `fanout-gate`）**：
+   ```json
+   {
+     "ringGapMm": 0.15, "drillGapMm": 0.20, "copperGapMm": 0.127,
+     "holeCopperMm": 0.20, "holeHoleMm": 0.25, "stepMm": 0.05, "searchMm": 1.2,
+     "trackViaMm": 0.127, "trackHoleMm": 0.20, "edgeMm": 0.30,
+     "keepoutsMm": [], "planeNets": ["GND"], "nets": [], "skipPlaneNets": false,
+     "mask": {"basis": "fab-spec", "sameMm": 0.05, "foreignMm": 0.10, "leadMm": 0.05, "expansionsMm": {}},
+     "proofs": {"geometrySha256": "<from-gate>", "vias": []}
+   }
+   ```
+2. **`pcbHSRoundSpec`（`round`，`mode` 取 `rounded45 | rounded-pair | tune`）**：
+   ```json
+   {
+     "mode": "rounded-pair", "net": "SIG", "leftNet": "DP", "rightNet": "DM",
+     "layer": 1, "widthMm": 0.15, "gapMm": 0.15, "radiusMm": 0.60,
+     "straightMm": 0.05, "maxDiagMm": 10.0,
+     "spine": [{"x": 0, "y": 0}, {"x": 5, "y": 0}, {"x": 7, "y": 2}],
+     "jobs": [{"name": "dp", "layer": 1, "widthMm": 0.15, "start": {"x": 0, "y": 0}, "end": {"x": 12, "y": 0}, "extraMm": 2.5, "side": 1, "net": "DP"}],
+     "pitchesMm": [0.80], "radiiMm": [0.40],
+     "limits": {"maxHeightMm": 2.5, "minGapMm": 0.15, "maxSpreadMm": 0.10, "preferredMm": 0.80, "maxLobes": 12}
+   }
+   ```
+   - `mode: "tune"` 强制 `pitch = 2 * radius`（连续相切圆弧波），否则无解报错。
+3. **`BudgetConfig`（`budget`）**：
+   ```json
+   {
+     "basis": "stackup-doc",
+     "paths": {"DP": {"variant": "normal", "segments": [{"net": "D+", "startPad": "U1.33", "endPad": "J1.3"}], "correctionMm": 0}},
+     "layersZMm": {"1": 0.0, "15": 0.15, "2": 1.60},
+     "models": {"DP": {"basis": "fab-stackup", "layerPsPerMm": {"1": 6.0, "2": 7.0}, "barrelPsPerMm": 7.0, "extraPs": 0}},
+     "groups": [{"name": "USB", "unit": "mm", "mode": "absolute", "members": ["DP"], "reference": ["DM"], "limit": 0.5, "hard": true}]
+   }
+   ```
+   - **易错点**：`models` 的 key 必须是 **`paths` 中的路径名**（如 `"DP"`），不是自定义模型别名；`layerPsPerMm` key 为 1-based 物理层序，`layersZMm` key 为 CAD 层 ID；`mode: "each"` 必须提供 `reference`。
+4. **`PlaneWebWindow`（`plane-web`，支持数组 `[...]` 或 `{"planeWeb":[...]}`）**：
+   ```json
+   [{"name": "gnd_in2", "basis": "fab-antipad", "layer": 2, "net": "GND", "boxMm": [-13.5, -1.5, -8.5, 3.5], "minWebMm": 0.15, "radialMm": 0.15, "compareMm": [0.12, 0.20], "hard": true}]
+   ```
+5. **`OutlineDrillSpec`（`silk-outlines --drills`，需同时传 `--board` 且不传 `--window`）**：
+   ```json
+   {"basis": "fab-drill-margin", "gapMm": 0.15, "hard": false}
+   ```
+6. **`ImpedanceSpec`（`impedance --from`，支持单对象或数组）**：
+   ```json
+   {"w": 0.15, "gap": 0.15, "h": 0.10, "t": 0.035, "er": 4.2, "mask": 0.02, "maskEr": 3.8, "step": 0.004, "extent": 26, "coplanar": 0.20, "coverH": 0.20, "coverEr": 4.2, "mode": "odd"}
+   ```
+   - 省略 `gap` 为单端微带；提供 `coverH`/`coverEr` 为带状线；提供 `coplanar` 为 CPWG；`mode` 取 `"odd" | "even"`。
+7. **`pcbHSJobConfig`（`check --config`）**：
+   ```json
+   {"revision": "r1", "fanout": {}, "budget": {}, "planeWeb": [], "silkProject": "backup.epro2", "outlineMarginMm": 0.10, "outlineDrills": {"basis": "fab", "gapMm": 0.15, "hard": false}, "tolDeg": 0.02, "nets": ["D+", "D-"]}
    ```

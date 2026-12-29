@@ -199,8 +199,8 @@ S1 采集数据、S5 核对事实时，先把 brief 拆进这四类，再分别�
 5. **官方路由器分组按序**：`--ignore-net GND,<关键网>`；稠密扇出网（0.4 mm QFN↔SOP 的 SPI）先布近列、
    再布远列，失败网拆掉同组后先布它；仍不通就参数化手布（换层 ≤ 2 孔）。路由器 `success:true`
    不代表每个连接都布了——以 `pcb net-path` 和 DRC 为准（现场 3V3「1/1」仍漏两个去耦直连）。
-6. **铺铜与终检**：双面 `pour-fit` → `pour-rebuild` → save/reload → DRC `passed:true` + `pcb check`
-   0 ERROR；考试扣分项（断头、锐角/直角、过孔压焊盘、线宽大于焊盘）逐条清零。
+6. **铺铜与终检**：双面 `pour-fit` → `pour-rebuild`（支持 `--all`）→ `save --wait-consistent` / `reload` → DRC `passed:true`（支持 `--detailed`）+ `pcb check`
+   0 ERROR；高速/高多层板另跑 `easyeda pcb hs check`（见 [高速与门禁规范](pcb-high-speed.md)）；考试扣分项（断头、锐角/直角、过孔压焊盘、线宽大于焊盘）逐条清零。
 
 ### 写后读取与完成证据
 
