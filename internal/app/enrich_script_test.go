@@ -32,6 +32,9 @@ func isolate(t *testing.T) (home string) {
 	t.Setenv("CODEX_HOME", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("PATH", "")
+	origExe := skillAssetExecutable
+	skillAssetExecutable = func() (string, error) { return "", os.ErrNotExist }
+	t.Cleanup(func() { skillAssetExecutable = origExe })
 	t.Chdir(t.TempDir())
 	return home
 }

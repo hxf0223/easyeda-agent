@@ -25,6 +25,10 @@ import (
 	"github.com/zhoushoujianwork/easyeda-agent/internal/selfupdate"
 )
 
+// skillAssetExecutable is overridden in unit tests so a temporary test binary
+// never leaks the developer's installed skill directory.
+var skillAssetExecutable = os.Executable
+
 // skillAsset describes one locatable skill file.
 type skillAsset struct {
 	// name is the bare filename, used in probe messages and the $PATH lookup.
@@ -100,8 +104,16 @@ func (a skillAsset) resolve(explicit string) (string, error) {
 	}
 
 	// 4/5. Repository skills walked up from the binary, then from cwd.
+	// Stop at os.TempDir() so temp binaries/dirs on Windows (under
+	// %USERPROFILE%\AppData\Local\Temp) never walk up into %USERPROFILE%\.agents\skills.
+	tmpInfo, tmpErr := os.Stat(os.TempDir())
 	walkUp := func(dir string) (string, bool) {
 		for i := 0; i < 8; i++ {
+			if tmpErr == nil {
+				if fi, err := os.Stat(dir); err == nil && os.SameFile(fi, tmpInfo) {
+					break
+				}
+			}
 			for _, rel := range a.rels {
 				if c := filepath.Join(dir, ".agents", "skills", filepath.FromSlash(rel)); hit(c) {
 					return c, true
@@ -115,7 +127,7 @@ func (a skillAsset) resolve(explicit string) (string, error) {
 		}
 		return "", false
 	}
-	if exe, err := os.Executable(); err == nil {
+	if exe, err := skillAssetExecutable(); err == nil {
 		// Resolve symlinks: a /usr/local/bin/easyeda symlinked into the repo's
 		// bin/ should walk up the REPO, not /usr/local.
 		if real, rerr := filepath.EvalSymlinks(exe); rerr == nil {

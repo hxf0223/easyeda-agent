@@ -322,11 +322,21 @@ func (s *checkpointStore) add(e checkpointEntry, source string) (checkpointEntry
 	if err != nil {
 		return e, err
 	}
+	used := make(map[string]bool, len(entries))
+	for _, existing := range entries {
+		used[existing.ID] = true
+	}
 	e.SchemaVersion, e.Bytes = 1, len(source)
 	e.BodySHA256, e.SourceSHA256 = sourceSHA256(sourceBody(source)), sourceSHA256(source)
 	if e.ID == "" {
-		e.ID = fmt.Sprintf("%s-%04x", time.Now().UTC().Format("20060102T150405.000000000"), os.Getpid()&0xffff)
-		e.ID = strings.Replace(e.ID, ".", "", 1)
+		baseID := fmt.Sprintf("%s-%04x", time.Now().UTC().Format("20060102T150405.000000000"), os.Getpid()&0xffff)
+		baseID = strings.Replace(baseID, ".", "", 1)
+		e.ID = baseID
+		for seq := 1; used[e.ID]; seq++ {
+			e.ID = fmt.Sprintf("%s-%04d", baseID, seq)
+		}
+	} else if used[e.ID] {
+		return e, fmt.Errorf("checkpoint id %s already exists", e.ID)
 	}
 	if e.At.IsZero() {
 		e.At = time.Now().UTC()

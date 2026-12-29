@@ -125,6 +125,44 @@ func TestCheckpointPruneKeepsOnlyRebuildableEntries(t *testing.T) {
 	}
 }
 
+func TestCheckpointAddProducesUniqueIDsUnderBurstWrites(t *testing.T) {
+	store, err := openCheckpointStore(t.TempDir(), "p", "d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 20
+	for i := 0; i < count; i++ {
+		src := checkpointPage("aaaa", fmt.Sprintf("r%d", i), "c1", "c2", "c3", "c4")
+		if _, err := store.add(checkpointEntry{Project: "p", Document: "d"}, src); err != nil {
+			t.Fatalf("add #%d: %v", i, err)
+		}
+	}
+	entries, err := store.entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != count {
+		t.Fatalf("got %d entries, want %d", len(entries), count)
+	}
+	seen := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if seen[e.ID] {
+			t.Fatalf("duplicate checkpoint ID %s", e.ID)
+		}
+		seen[e.ID] = true
+		if e.Base != "" && e.Base == e.ID {
+			t.Fatalf("self-referencing checkpoint entry %s", e.ID)
+		}
+		if _, err := store.source(entries, e.ID); err != nil {
+			t.Fatalf("entry %s failed to rebuild: %v", e.ID, err)
+		}
+	}
+	// Explicit duplicate ID must fail closed instead of forming a cycle.
+	if _, err := store.add(checkpointEntry{ID: entries[0].ID, Project: "p", Document: "d"}, checkpointPage("aaaa", "dup")); err == nil {
+		t.Fatal("expected duplicate explicit checkpoint ID to be rejected")
+	}
+}
+
 func TestCompareSourcesAcceptsEditorReExpansionButNotRealDifferences(t *testing.T) {
 	checkpoint := checkpointPage("aaaa", "r1", "r2")
 	// What the editor returns after re-creating r2: new tickets and order, the
