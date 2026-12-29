@@ -1,0 +1,58 @@
+{
+  "primitiveId": "m2-h1",
+  "designator": "H1",
+  "name": "={Manufacturer Part}",
+  "device": "M2*4*2.5",
+  "layer": 1,
+  "x": 170.072,
+  "y": 1010.058,
+  "rotation": 0,
+  "bbox": {
+    "minX": 52.67,
+    "minY": 892.67,
+    "maxX": 287.33,
+    "maxY": 1127.33
+  },
+  "pads": [
+    {
+      "primitiveId": "m2-h1-pad-1",
+      "padNumber": "1",
+      "net": "GND",
+      "layer": 1,
+      "x": 234.2,
+      "y": 1062.9,
+      "width": 114.938,
+      "height": 93.34
+    },
+    {
+      "primitiveId": "m2-h1-pad-2",
+      "padNumber": "2",
+      "net": "",
+      "layer": 1,
+      "x": 233.7,
+      "y": 957,
+      "width": 113.998,
+      "height": 93.356
+    },
+    {
+      "primitiveId": "m2-h1-pad-3",
+      "padNumber": "3",
+      "net": "",
+      "layer": 1,
+      "x": 105.9,
+      "y": 957.1,
+      "width": 113.998,
+      "height": 93.356
+    },
+    {
+      "primitiveId": "m2-h1-pad-4",
+      "padNumber": "4",
+      "net": "",
+      "layer": 1,
+      "x": 107,
+      "y": 1063.1,
+      "width": 113.998,
+      "height": 93.356
+    }
+  ]
+}

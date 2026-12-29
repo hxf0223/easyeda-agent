@@ -27,6 +27,9 @@ type pcbTidyReport struct {
 	FindingsBefore    *int     `json:"checkFindingsBefore,omitempty"`
 	FindingsAfter     *int     `json:"checkFindingsAfter,omitempty"`
 	RolledBack        bool     `json:"rolledBack,omitempty"`
+	RollbackReason    string   `json:"rollbackReason,omitempty"`
+	RollbackCauses    []string `json:"rollbackCauses,omitempty"`
+	CheckLimitations  []string `json:"checkLimitations,omitempty"`
 	Restored          int      `json:"restored,omitempty"`
 	Errors            []string `json:"errors,omitempty"`
 	Summary           string   `json:"summary"`
@@ -192,7 +195,8 @@ func runPcbTidyLive(cfg *appConfig, window string, opts pcbTidyOpts, apply, incl
 		return rep, nil
 	}
 
-	before := countGateableFindings(cfg, window, "pcb tidy · 写入前 check 基线", stderr)
+	beforeRes := measureGateableFindings(cfg, window, "pcb tidy · 写入前 check 基线", stderr)
+	before := beforeRes.Count
 	rep.FindingsBefore = &before
 	moves, rejects := budgetMoves(rep.Plan.Moves, map[string]string{}, 0)
 	for _, r := range rejects {
@@ -200,44 +204,205 @@ func runPcbTidyLive(cfg *appConfig, window string, opts pcbTidyOpts, apply, incl
 	}
 	attempted, applied, aerr := applyRefineMoves(cfg, window, moves, stderr)
 	rep.Applied = applied
-	rollback := func(reason string) (pcbTidyReport, error) {
+	rollback := func(reason string, causes ...string) (pcbTidyReport, error) {
 		rep.RolledBack = true
+		rep.RollbackReason = reason
+		rep.RollbackCauses = uniqueStrings(causes)
 		rep.Summary = reason
+		if len(rep.RollbackCauses) > 0 {
+			rep.Summary += " (" + joinCapped(rep.RollbackCauses, 5) + ")"
+		}
 		var errs []string
 		rep.Restored, errs = rollbackRefineMoves(cfg, window, attempted, stderr)
 		rep.Errors = append(rep.Errors, errs...)
 		return rep, nil
 	}
 	if aerr != nil {
-		return rollback("apply failed: " + aerr.Error())
+		return rollback("apply failed: "+aerr.Error(), aerr.Error())
 	}
 
 	newSnap, ferr := fetchBoardSnapshot(staleReadOptIn(cfg, "pcb tidy · 写入后回读"), window, boardSnapshotOpts{withRules: true})
 	if ferr != nil {
-		return rollback("post-apply re-read failed: " + ferr.Error())
+		return rollback("post-apply re-read failed: "+ferr.Error(), ferr.Error())
 	}
 	if miss := tidyReadbackMismatch(newSnap, moves); len(miss) > 0 {
-		return rollback("readback does not match the written poses: " + strings.Join(miss, "; "))
+		return rollback("readback does not match the written poses: "+strings.Join(miss, "; "), miss...)
 	}
 	check := planPcbTidy(newSnap, pcbTidyOpts{GapMil: opts.GapMil, MaxShiftMil: opts.MaxShiftMil, Fixed: opts.Fixed, MoveConnectors: opts.MoveConnectors})
 	conf, blk := len(check.ConflictsBefore), check.BlockingBefore
 	rep.ConflictsReadback, rep.BlockingReadback = &conf, &blk
-	after := countGateableFindings(cfg, window, "pcb tidy · 写入后 check 复核", stderr)
+	afterRes := measureGateableFindings(cfg, window, "pcb tidy · 写入后 check 复核", stderr)
+	after := afterRes.Count
 	rep.FindingsAfter = &after
+
+	// D-15: on unrouted boards, Hole↔Track / footprint-drill unknown items are
+	// unrelated to tracks; record them transparently as skipped limitations
+	// rather than rejecting the layout verification.
+	unrouted := snap.RoutedLines == nil || *snap.RoutedLines == 0
+	if unrouted && (beforeRes.Incomplete || afterRes.Incomplete) {
+		var skipped []string
+		for _, lim := range append(append([]string(nil), beforeRes.Limitations...), afterRes.Limitations...) {
+			if tidyIsHoleTrackLimitation(lim) {
+				skipped = append(skipped, lim)
+			}
+		}
+		skipped = uniqueStrings(skipped)
+		if len(skipped) > 0 {
+			rep.CheckLimitations = skipped
+			rep.Plan.Warnings = append(rep.Plan.Warnings,
+				"unrouted board: skipped track-related hole clearance limitations and compared known layout metrics: "+joinCapped(skipped, 4))
+		}
+	}
+
 	switch {
 	case blk > rep.Plan.BlockingBefore:
-		return rollback(fmt.Sprintf("rolled back: blocking findings rose %d → %d on readback", rep.Plan.BlockingBefore, blk))
+		causes := tidyBlockingCauses(newSnap, 5)
+		return rollback(fmt.Sprintf("rolled back: blocking findings rose %d → %d on readback", rep.Plan.BlockingBefore, blk), causes...)
 	case conf > len(rep.Plan.ConflictsBefore):
-		return rollback(fmt.Sprintf("rolled back: envelope conflicts rose %d → %d on readback", len(rep.Plan.ConflictsBefore), conf))
+		causes := tidyNewConflictCauses(rep.Plan.ConflictsBefore, check.ConflictsBefore, 5)
+		return rollback(fmt.Sprintf("rolled back: envelope conflicts rose %d → %d on readback", len(rep.Plan.ConflictsBefore), conf), causes...)
 	case before < 0 || after < 0:
-		return rollback(fmt.Sprintf("rolled back: pcb check unreadable (before=%d after=%d) — cannot verify the moves did no harm", before, after))
+		var causes []string
+		if before < 0 && beforeRes.Err != nil {
+			msg := "before check failed: " + beforeRes.Err.Error()
+			causes = append(causes, msg)
+			rep.Errors = append(rep.Errors, msg)
+		}
+		if after < 0 && afterRes.Err != nil {
+			msg := "after check failed: " + afterRes.Err.Error()
+			causes = append(causes, msg)
+			rep.Errors = append(rep.Errors, msg)
+		}
+		return rollback(fmt.Sprintf("rolled back: pcb check unreadable (before=%d after=%d) — cannot verify the moves did no harm", before, after), causes...)
 	case after > before:
-		return rollback(fmt.Sprintf("rolled back: pcb check findings rose %d → %d", before, after))
+		deltas, causes := tidyGateableRegressionCauses(beforeRes, afterRes, 5)
+		reason := fmt.Sprintf("rolled back: pcb check findings rose %d → %d", before, after)
+		if len(deltas) > 0 {
+			reason += " [" + strings.Join(deltas, ", ") + "]"
+		}
+		return rollback(reason, causes...)
 	}
 	rep.OK = true
 	rep.Summary = tidySummary(&rep)
 	rep.Next = "save → reload → fresh readback, then `pcb layout-lint` and a board preview before routing"
 	return rep, nil
+}
+
+func tidyIsHoleTrackLimitation(lim string) bool {
+	return strings.Contains(lim, "Hole↔Track") || strings.Contains(lim, "footprint drill")
+}
+
+func tidyBlockingCauses(snap *boardSnapshot, limit int) []string {
+	if snap == nil {
+		return nil
+	}
+	outline := outlineBBoxOf(snap)
+	minGap := 0.0
+	if snap.Rules != nil {
+		minGap = snap.Rules.toPcbRules().clearanceMil
+	}
+	comps, pads := snap.toLayoutComps()
+	lint := analyzePcbLayout(comps, pads, outline, minGap)
+	var out []string
+	for _, s := range lint.Shorts {
+		out = append(out, fmt.Sprintf("short: %s (%s) ↔ %s (%s) on %s overlap %.1f×%.1f mil", s.A, s.NetA, s.B, s.NetB, s.Layer, s.OvX, s.OvY))
+		if len(out) >= limit {
+			return out
+		}
+	}
+	for _, f := range lint.Overlaps {
+		out = append(out, fmt.Sprintf("overlap: %s ↔ %s overlap %.1f×%.1f mil", f.A, f.B, f.OvX, f.OvY))
+		if len(out) >= limit {
+			return out
+		}
+	}
+	for _, f := range lint.OutsideOutline {
+		out = append(out, fmt.Sprintf("off-board: %s (side %s, gap %.1f mil)", f.A, f.Side, f.Gap))
+		if len(out) >= limit {
+			return out
+		}
+	}
+	return out
+}
+
+func tidyNewConflictCauses(before, after []pcbTidyConflict, limit int) []string {
+	seen := make(map[string]bool, len(before))
+	for _, c := range before {
+		seen[tidyPairKey(c.A, c.B)] = true
+	}
+	var out []string
+	for _, c := range after {
+		if seen[tidyPairKey(c.A, c.B)] {
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s ↔ %s (gap %.1f mil)", c.A, c.B, c.Gap))
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func tidyGateableKey(f pcbCheckFinding) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s", f.Level, f.Type, f.Designator, f.Net, f.Message)
+}
+
+func tidyIsGateableFinding(f pcbCheckFinding) bool {
+	if strings.EqualFold(f.Level, "ERROR") {
+		return true
+	}
+	switch f.Type {
+	case "power-not-poured", "width-under-spec", "silk-over-pad":
+		return true
+	}
+	return false
+}
+
+func tidyGateableRegressionCauses(before, after gateableCheckResult, limit int) (deltas, causes []string) {
+	addDelta := func(name string, b, a int) {
+		if a > b {
+			deltas = append(deltas, fmt.Sprintf("%s %d→%d", name, b, a))
+		}
+	}
+	addDelta("errors", before.Breakdown.Errors, after.Breakdown.Errors)
+	addDelta("powerNotPoured", before.Breakdown.PowerNotPoured, after.Breakdown.PowerNotPoured)
+	addDelta("widthUnderSpec", before.Breakdown.WidthUnderSpec, after.Breakdown.WidthUnderSpec)
+	addDelta("silkOverPad", before.Breakdown.SilkOverPad, after.Breakdown.SilkOverPad)
+
+	counts := map[string]int{}
+	for _, f := range before.Findings {
+		if tidyIsGateableFinding(f) {
+			counts[tidyGateableKey(f)]++
+		}
+	}
+	for _, f := range after.Findings {
+		if !tidyIsGateableFinding(f) {
+			continue
+		}
+		k := tidyGateableKey(f)
+		if counts[k] > 0 {
+			counts[k]--
+			continue
+		}
+		target := f.Designator
+		if target == "" {
+			target = f.Net
+		}
+		if target != "" {
+			causes = append(causes, fmt.Sprintf("%s (%s): %s", f.Type, target, f.Message))
+		} else {
+			causes = append(causes, fmt.Sprintf("%s: %s", f.Type, f.Message))
+		}
+		if len(causes) >= limit {
+			break
+		}
+	}
+	if after.Incomplete && len(after.Limitations) > 0 {
+		for _, lim := range after.Limitations {
+			causes = append(causes, "incomplete: "+lim)
+		}
+	}
+	return deltas, causes
 }
 
 // tidyReadbackMismatch 核对回读坐标与写入值一致（0.05mil 内）。
@@ -308,6 +473,14 @@ func renderPcbTidy(rep pcbTidyReport, w io.Writer) {
 	}
 	for _, x := range p.Warnings {
 		fmt.Fprintf(w, "   ⚠️  %s\n", x)
+	}
+	for _, l := range rep.CheckLimitations {
+		fmt.Fprintf(w, "   · 跳过检查限制：%s\n", l)
+	}
+	if rep.RolledBack {
+		for _, c := range rep.RollbackCauses {
+			fmt.Fprintf(w, "   ↩ 回滚原因：%s\n", c)
+		}
 	}
 	for _, e := range rep.Errors {
 		fmt.Fprintf(w, "   ❌ %s\n", e)

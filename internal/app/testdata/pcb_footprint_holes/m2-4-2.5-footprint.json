@@ -1,0 +1,45 @@
+{
+  "key": "a2561efc7c6e41629db78d826e7f3832|0819f05c4eef4c71ace90d822a990e87",
+  "uuid": "a2561efc7c6e41629db78d826e7f3832",
+  "libraryUuid": "0819f05c4eef4c71ace90d822a990e87",
+  "name": "M2*4*2.5",
+  "status": "available",
+  "pads": [
+    {
+      "number": "1",
+      "x": 64.128,
+      "y": 52.892,
+      "layer": 1
+    },
+    {
+      "number": "2",
+      "x": 63.588,
+      "y": -53.048,
+      "layer": 1
+    },
+    {
+      "number": "3",
+      "x": -64.132,
+      "y": -53.008,
+      "layer": 1
+    },
+    {
+      "number": "4",
+      "x": -63.052,
+      "y": 53.052,
+      "layer": 1
+    }
+  ],
+  "fills": [
+    {
+      "id": "e13",
+      "layer": 12,
+      "path": [
+        "CIRCLE",
+        -0.072,
+        -0.058,
+        55.118
+      ]
+    }
+  ]
+}

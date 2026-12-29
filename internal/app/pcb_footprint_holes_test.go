@@ -181,3 +181,132 @@ func TestBoardSnapshotFootprintHolesAvailability(t *testing.T) {
 		t.Fatalf("err=%v availability=%v partial=%v", err, s.Availability, s.Partial)
 	}
 }
+
+func m2StandoffFixture(t *testing.T) (boardComp, map[string]any) {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/pcb_footprint_holes/m2-4-2.5-component.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	comps := parseBoardComponents(map[string]any{"components": []any{m}})
+	if len(comps) != 1 {
+		t.Fatalf("fixture component not parsed: %d", len(comps))
+	}
+	srcRaw, err := os.ReadFile("testdata/pcb_footprint_holes/m2-4-2.5-footprint.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var src map[string]any
+	if err := json.Unmarshal(srcRaw, &src); err != nil {
+		t.Fatal(err)
+	}
+	return comps[0], src
+}
+
+// D-11: M2*4*2.5 (C9900010428) encodes its Multi-layer drill fill as a flat
+// 1-D array ["CIRCLE", x, y, r] instead of nested [["CIRCLE", x, y, r]].
+func TestFootprintHolesDecodesFlatCircleM2Standoff(t *testing.T) {
+	base, src := m2StandoffFixture(t)
+	// Base 0° instance uses the exact captured coordinates.
+	holes, problems := parseFootprintHoles(footprintHolesResult(base, src), []boardComp{base})
+	if len(problems) != 0 || len(holes) != 1 {
+		t.Fatalf("holes=%+v problems=%v", holes, problems)
+	}
+	h := holes[0]
+	if h.Status != "available" || h.SourceID != "e13" || h.SourceLayer != 12 || h.HoleGeometry == nil {
+		t.Fatalf("hole = %+v", h)
+	}
+	g := h.HoleGeometry
+	if g.Kind != "ROUND" || g.Plated == nil || *g.Plated || g.DiameterMil != 110.236 ||
+		math.Abs(g.CenterX-170) > 1e-3 || math.Abs(g.CenterY-1010) > 1e-3 {
+		t.Fatalf("unexpected M2 hole geometry: %+v", g)
+	}
+
+	sourcePads := src["pads"].([]any)
+	for _, tc := range []struct {
+		layer int
+		rot   float64
+	}{{1, 90}, {1, 180}, {1, 270}, {2, 0}, {2, 90}} {
+		comp := base
+		comp.Layer, comp.Rotation = tc.layer, tc.rot
+		comp.Pads = nil
+		for _, raw := range sourcePads {
+			p := raw.(map[string]any)
+			x, y := footprintPlace(comp, p["x"].(float64), p["y"].(float64))
+			comp.Pads = append(comp.Pads, boardPad{Number: p["number"].(string), X: x, Y: y, Layer: tc.layer})
+		}
+		holes, problems = parseFootprintHoles(footprintHolesResult(comp, src), []boardComp{comp})
+		if len(problems) != 0 || len(holes) != 1 || holes[0].Status != "available" {
+			t.Fatalf("layer %d rot %v: holes=%+v problems=%v", tc.layer, tc.rot, holes, problems)
+		}
+		wx, wy := footprintPlace(comp, -0.072, -0.058)
+		if hg := holes[0].HoleGeometry; math.Abs(hg.CenterX-wx) > 1e-3 || math.Abs(hg.CenterY-wy) > 1e-3 {
+			t.Fatalf("layer %d rot %v: got (%v,%v), want (%v,%v)", tc.layer, tc.rot, hg.CenterX, hg.CenterY, wx, wy)
+		}
+	}
+}
+
+func TestFootprintHolesDecodesMultiDisjointCirclesAndTwoArcCircle(t *testing.T) {
+	comp, src := usbcFootprintHoleFixture(t)
+	src["fills"] = []any{
+		map[string]any{
+			"id": "e70", "layer": 12.0,
+			"path": []any{
+				[]any{"CIRCLE", -100.0, 0.0, 10.0},
+				[]any{"CIRCLE", 100.0, 0.0, 12.5},
+			},
+		},
+		map[string]any{
+			"id": "e71", "layer": 47.0,
+			"path": []any{0.0, -20.0, "ARC", 180.0, 0.0, 20.0, "ARC", 180.0, 0.0, -20.0},
+		},
+	}
+	holes, problems := parseFootprintHoles(footprintHolesResult(comp, src), []boardComp{comp})
+	if len(problems) != 0 || len(holes) != 3 {
+		t.Fatalf("holes=%+v problems=%v", holes, problems)
+	}
+	if holes[0].SourceID != "e70#0" || holes[0].Status != "available" || holes[0].HoleGeometry.DiameterMil != 20 {
+		t.Fatalf("unexpected hole[0]: %+v", holes[0])
+	}
+	if holes[1].SourceID != "e70#1" || holes[1].Status != "available" || holes[1].HoleGeometry.DiameterMil != 25 {
+		t.Fatalf("unexpected hole[1]: %+v", holes[1])
+	}
+	if holes[2].SourceID != "e71" || holes[2].SourceLayer != 47 || holes[2].Status != "available" || holes[2].HoleGeometry.DiameterMil != 40 {
+		t.Fatalf("unexpected hole[2]: %+v", holes[2])
+	}
+}
+
+func TestFootprintHolesRejectsConcentricAndReportsStructuredDiagnostics(t *testing.T) {
+	comp, src := usbcFootprintHoleFixture(t)
+	// Concentric ring must stay unknown instead of becoming two independent drills.
+	src["fills"] = []any{
+		map[string]any{
+			"id": "e80", "layer": 12.0,
+			"path": []any{
+				[]any{"CIRCLE", 0.0, 0.0, 30.0},
+				[]any{"CIRCLE", 0.0, 0.0, 15.0},
+			},
+		},
+		map[string]any{
+			"id": "e81", "layer": 12.0,
+			"path": []any{
+				[]any{0.0, 0.0, "L", 10.0, 0.0, 10.0, 10.0},
+				[]any{0.0, 0.0, "ARC", 90.0, 5.0, 5.0},
+			},
+		},
+	}
+	holes, problems := parseFootprintHoles(footprintHolesResult(comp, src), []boardComp{comp})
+	if len(problems) != 0 || len(holes) != 2 {
+		t.Fatalf("holes=%+v problems=%v", holes, problems)
+	}
+	if holes[0].Status != "unknown" || !strings.Contains(holes[0].Reason, "overlapping/concentric") {
+		t.Fatalf("expected concentric rejection, got %+v", holes[0])
+	}
+	if holes[1].Status != "unknown" || !strings.Contains(holes[1].Reason, "contours=2") || !strings.Contains(holes[1].Reason, "L,ARC") {
+		t.Fatalf("expected structured contour/token diagnostics, got %+v", holes[1])
+	}
+}

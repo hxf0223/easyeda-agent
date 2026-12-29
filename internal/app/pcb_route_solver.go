@@ -229,12 +229,25 @@ func preparePCBRouteSetup(in pcbRouteRequest, snap *boardSnapshot) (*pcbRouteSet
 		return fail("fail", fmt.Sprintf("maxVias must be 0..%d", pcbRouteMaxVias))
 	}
 	layered := in.MaxVias > 0
-	if snap == nil || len(snap.Partial) > 0 || snap.Components == nil || snap.CopperLayers < 1 || (in.Layer == 2 || layered) && snap.CopperLayers < 2 {
+	if snap == nil {
 		return fail("incomplete", "route solver needs a complete measured snapshot and stackup")
 	}
-	issues, holes := pcbRouteGeometryIssues(snap, in.Net)
-	if len(issues) > 0 {
-		return s, "incomplete", issues
+	var setupIssues pcbRouteIssues
+	if snap.Components == nil {
+		setupIssues = append(setupIssues, "snapshot missing measured components inventory")
+	}
+	if snap.CopperLayers < 1 || (in.Layer == 2 || layered) && snap.CopperLayers < 2 {
+		setupIssues = append(setupIssues, fmt.Sprintf("stackup copperLayers=%d does not support requested layer %d (maxVias=%d)", snap.CopperLayers, in.Layer, in.MaxVias))
+	}
+	for _, note := range snap.Partial {
+		if trimmed := strings.TrimSpace(note); trimmed != "" {
+			setupIssues = append(setupIssues, "snapshot partial: "+trimmed)
+		}
+	}
+	geoIssues, holes := pcbRouteGeometryIssues(snap, in.Net)
+	setupIssues = append(setupIssues, geoIssues...)
+	if len(setupIssues) > 0 {
+		return s, "incomplete", setupIssues
 	}
 	s.holes = holes
 	// Fill and poured copper come only from pcbBoardCopperExtras below, which

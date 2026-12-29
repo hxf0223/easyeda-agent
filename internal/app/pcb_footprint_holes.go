@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 )
 
 // boardFootprintHole is a drill drawn inside a footprint as a fill on the Multi
@@ -110,19 +111,43 @@ func parseFootprintHoles(result map[string]any, comps []boardComp) (holes []boar
 			reason = verifyFootprintTransform(comp, src.Pads)
 		}
 		for _, fill := range src.Fills {
-			h := boardFootprintHole{ComponentPrimitiveID: id, Designator: designator, Status: "unknown"}
-			h.SourceID, _ = fill["id"].(string)
+			sourceID, _ := fill["id"].(string)
+			sourceLayer := 0
 			if layer, ok := asFloatOK(fill["layer"]); ok {
-				h.SourceLayer = int(layer)
+				sourceLayer = int(layer)
 			}
 			if reason != "" {
-				h.Reason = reason
-			} else if g, why := footprintFillHole(fill["path"], comp); g != nil {
-				h.Status, h.HoleGeometry = "available", g
-			} else {
-				h.Reason = why
+				holes = append(holes, boardFootprintHole{
+					ComponentPrimitiveID: id, Designator: designator,
+					SourceID: sourceID, SourceLayer: sourceLayer,
+					Status: "unknown", Reason: reason,
+				})
+				continue
 			}
-			holes = append(holes, h)
+			geoms, why := footprintFillHoles(fill["path"], comp)
+			if len(geoms) == 0 {
+				holes = append(holes, boardFootprintHole{
+					ComponentPrimitiveID: id, Designator: designator,
+					SourceID: sourceID, SourceLayer: sourceLayer,
+					Status: "unknown", Reason: why,
+				})
+				continue
+			}
+			for i, g := range geoms {
+				holeID := sourceID
+				if len(geoms) > 1 {
+					if holeID == "" {
+						holeID = fmt.Sprintf("#%d", i)
+					} else {
+						holeID = fmt.Sprintf("%s#%d", holeID, i)
+					}
+				}
+				holes = append(holes, boardFootprintHole{
+					ComponentPrimitiveID: id, Designator: designator,
+					SourceID: holeID, SourceLayer: sourceLayer,
+					Status: "available", HoleGeometry: g,
+				})
+			}
 		}
 	}
 	for _, c := range comps {
@@ -217,23 +242,145 @@ func verifyFootprintTransform(comp boardComp, sourcePads []pcbFootprintSourcePad
 
 // footprintFillHole reads a single-circle fill path as a round non-plated drill.
 func footprintFillHole(path any, comp boardComp) (*pcbHoleGeometry, string) {
+	geoms, why := footprintFillHoles(path, comp)
+	if len(geoms) == 0 {
+		return nil, why
+	}
+	if len(geoms) != 1 {
+		return nil, fmt.Sprintf("fill path has %d contours (expected 1)", len(geoms))
+	}
+	return geoms[0], ""
+}
+
+// footprintFillHoles reads one or more disjoint circular contours from a
+// Multi/Hole-layer footprint FILL path. Supports:
+//   - flat single contour: ["CIRCLE", x, y, r] or 2-semicircle ARC closed circle
+//   - nested single/multi contour: [["CIRCLE", x, y, r], ...]
+// Concentric or overlapping circles are conservatively refused as unknown so a
+// ring or cutout is never mistaken for independent drills.
+func footprintFillHoles(path any, comp boardComp) ([]*pcbHoleGeometry, string) {
 	outer, ok := path.([]any)
-	if !ok || len(outer) != 1 {
-		return nil, "fill path is not a single contour"
+	if !ok || len(outer) == 0 {
+		return nil, "fill path is empty or not an array"
 	}
-	c, ok := outer[0].([]any)
-	if !ok || len(c) != 4 || c[0] != "CIRCLE" {
-		return nil, "only a CIRCLE fill is read as a drill; other fill shapes are not decoded"
+	var contours []any
+	if _, nested := outer[0].([]any); nested {
+		contours = outer
+	} else {
+		contours = []any{outer}
 	}
-	x, okX := asFloatOK(c[1])
-	y, okY := asFloatOK(c[2])
-	r, okR := asFloatOK(c[3])
-	if !okX || !okY || !okR || !allFinite(x, y, r) || r <= 0 {
-		return nil, "CIRCLE fill has a non-finite or non-positive center/radius"
+	geoms := make([]*pcbHoleGeometry, 0, len(contours))
+	for _, raw := range contours {
+		c, ok := raw.([]any)
+		if !ok {
+			return nil, formatUndecodedFillReason("contour is not an array", path)
+		}
+		g, why := decodeCircularFillContour(c, comp)
+		if g == nil {
+			return nil, formatUndecodedFillReason(why, path)
+		}
+		geoms = append(geoms, g)
 	}
-	cx, cy := footprintPlace(comp, x, y)
-	plated := false
-	return &pcbHoleGeometry{Status: "available", Kind: "ROUND", Units: "mil", Plated: &plated,
-		DiameterMil: round4(2 * r), CenterX: round4(cx), CenterY: round4(cy),
-		Model: "circle (footprint Multi/Hole-layer fill, non-plated)"}, ""
+	// Reject concentric or intersecting circles within the same FILL.
+	for i := 0; i < len(geoms); i++ {
+		for j := i + 1; j < len(geoms); j++ {
+			a, b := geoms[i], geoms[j]
+			rSum := (a.DiameterMil + b.DiameterMil) / 2
+			dist := math.Hypot(a.CenterX-b.CenterX, a.CenterY-b.CenterY)
+			if dist < rSum-1e-6 {
+				return nil, fmt.Sprintf("fill path has %d overlapping/concentric circular contours (dist=%s mil < sumR=%s mil); not decoded as independent drills",
+					len(geoms), fmtMil(dist), fmtMil(rSum))
+			}
+		}
+	}
+	return geoms, ""
+}
+
+func decodeCircularFillContour(c []any, comp boardComp) (*pcbHoleGeometry, string) {
+	if len(c) == 4 && c[0] == "CIRCLE" {
+		x, okX := asFloatOK(c[1])
+		y, okY := asFloatOK(c[2])
+		r, okR := asFloatOK(c[3])
+		if !okX || !okY || !okR || !allFinite(x, y, r) || r <= 0 {
+			return nil, "CIRCLE fill has a non-finite or non-positive center/radius"
+		}
+		cx, cy := footprintPlace(comp, x, y)
+		plated := false
+		return &pcbHoleGeometry{Status: "available", Kind: "ROUND", Units: "mil", Plated: &plated,
+			DiameterMil: round4(2 * r), CenterX: round4(cx), CenterY: round4(cy),
+			Model: "circle (footprint Multi/Hole-layer fill, non-plated)"}, ""
+	}
+	// Exact two-semicircle closed circle: [x0, y0, "ARC", a1, x1, y1, "ARC", a2, x2, y2].
+	if len(c) == 10 && c[2] == "ARC" && c[6] == "ARC" {
+		x0, ok0 := asFloatOK(c[0])
+		y0, ok1 := asFloatOK(c[1])
+		a1, ok2 := asFloatOK(c[3])
+		x1, ok3 := asFloatOK(c[4])
+		y1, ok4 := asFloatOK(c[5])
+		a2, ok5 := asFloatOK(c[7])
+		x2, ok6 := asFloatOK(c[8])
+		y2, ok7 := asFloatOK(c[9])
+		if !ok0 || !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 ||
+			!allFinite(x0, y0, a1, x1, y1, a2, x2, y2) {
+			return nil, "ARC circle fill has non-finite fields"
+		}
+		const tol = 1e-3
+		if math.Abs(math.Abs(a1)-180) <= tol && math.Abs(math.Abs(a2)-180) <= tol &&
+			a1*a2 > 0 && math.Hypot(x2-x0, y2-y0) <= tol {
+			d := math.Hypot(x1-x0, y1-y0)
+			if d <= 0 {
+				return nil, "ARC circle fill has zero diameter"
+			}
+			cx, cy := footprintPlace(comp, (x0+x1)/2, (y0+y1)/2)
+			plated := false
+			return &pcbHoleGeometry{Status: "available", Kind: "ROUND", Units: "mil", Plated: &plated,
+				DiameterMil: round4(d), CenterX: round4(cx), CenterY: round4(cy),
+				Model: "circle (footprint Multi/Hole-layer two-arc fill, non-plated)"}, ""
+		}
+	}
+	return nil, "only a CIRCLE fill is read as a drill; other fill shapes are not decoded"
+}
+
+func summarizeFillPath(path any) (contours int, tokens []string) {
+	outer, ok := path.([]any)
+	if !ok || len(outer) == 0 {
+		return 0, nil
+	}
+	var list []any
+	if _, nested := outer[0].([]any); nested {
+		list = outer
+	} else {
+		list = []any{outer}
+	}
+	contours = len(list)
+	seen := map[string]bool{}
+	for _, raw := range list {
+		c, ok := raw.([]any)
+		if !ok {
+			if !seen["<non-array>"] {
+				seen["<non-array>"] = true
+				tokens = append(tokens, "<non-array>")
+			}
+			continue
+		}
+		for _, item := range c {
+			if s, ok := item.(string); ok && !seen[s] {
+				seen[s] = true
+				tokens = append(tokens, s)
+			}
+		}
+	}
+	return contours, tokens
+}
+
+func formatUndecodedFillReason(base string, path any) string {
+	n, tokens := summarizeFillPath(path)
+	if n == 0 {
+		return base
+	}
+	tok := "none"
+	if len(tokens) > 0 {
+		tok = strings.Join(tokens, ",")
+	}
+	return fmt.Sprintf("%s (contours=%d, tokens=[%s])", base, n, tok)
 }

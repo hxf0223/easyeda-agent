@@ -173,3 +173,17 @@ test('project footprint source: extracts one complete FOOTPRINT document by UUID
 		return true;
 	});
 });
+
+// D-11: M2*4*2.5 stores its Multi-layer circle fill as a flat 1-D path array.
+test('footprint library archive: flat CIRCLE fill path is preserved verbatim', () => {
+	const m2Uuid = '445bbb74c48f5327';
+	const elibu = [
+		`{"type":"DOCHEAD","ticket":1}||{"docType":"FOOTPRINT","uuid":"${m2Uuid}"}|`,
+		'{"type":"PAD","ticket":2,"id":"e9"}||{"num":"1","centerX":64.128,"centerY":52.892,"layerId":1}|',
+		'{"type":"FILL","ticket":3,"id":"e13"}||{"layerId":12,"path":["CIRCLE",-0.072,-0.058,55.118]}|',
+	].join('\n');
+	const parsed = parseFootprintSourceHoles(elibu, m2Uuid);
+	assert.deepEqual(parsed.fills, [
+		{ id: 'e13', layer: 12, path: ['CIRCLE', -0.072, -0.058, 55.118] },
+	]);
+});

@@ -23,3 +23,33 @@ func TestTwoLayerInput(t *testing.T) {
 		t.Fatal("accepted inner copper")
 	}
 }
+
+func TestFourLayerPureInnerPlaneProjection(t *testing.T) {
+	base := `{"copperLayers":4,"rules":{"clearanceTrackTrackMil":5},"outline":{"points":[[0,0],[100,0],[100,100]]},`
+	// Valid 4-layer board: outer pads/lines on L1/L2, full pours on L15 (GND) and L16 (3V3).
+	raw := base + `"components":[{"designator":"U1","pads":[{"padNumber":"1","net":"A","layer":1},{"padNumber":"2","net":"GND","layer":12}]}],"copper":{"lines":[{"layer":1,"net":"A"}],"pours":[{"layer":15,"net":"GND"},{"layer":16,"net":"3V3"},{"layer":15,"net":"GND"}]}}`
+	b, err := ParseEasyEDAWithOptions([]byte(raw), ParseOptions{SignalLayers: []int{1, 2}})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !b.DualLayer || b.Pads[1].Layers != 3 || len(b.Planes) != 0 {
+		t.Fatalf("unexpected projection: dual=%v padLayers=%d planes=%+v", b.DualLayer, b.Pads[1].Layers, b.Planes)
+	}
+	if len(b.InnerPlaneNets) != 2 || b.InnerPlaneNets[0] != "3V3" || b.InnerPlaneNets[1] != "GND" {
+		t.Fatalf("unexpected InnerPlaneNets: %v", b.InnerPlaneNets)
+	}
+	// Reject inner-layer track.
+	badLine := base + `"components":[],"copper":{"lines":[{"layer":15,"net":"A"}]}}`
+	if _, err := ParseEasyEDAWithOptions([]byte(badLine), ParseOptions{SignalLayers: []int{1, 2}}); err == nil {
+		t.Fatal("accepted inner track in 2L projection")
+	}
+	// Reject inner-layer-only pad.
+	badPad := base + `"components":[{"designator":"U1","pads":[{"padNumber":"1","net":"A","layer":15}]}],"copper":{}}`
+	if _, err := ParseEasyEDAWithOptions([]byte(badPad), ParseOptions{SignalLayers: []int{1, 2}}); err == nil {
+		t.Fatal("accepted inner pad in 2L projection")
+	}
+	// Reject invalid signal layer spec.
+	if _, err := ParseEasyEDAWithOptions([]byte(raw), ParseOptions{SignalLayers: []int{1, 15}}); err == nil {
+		t.Fatal("accepted non-1,2 signal layers")
+	}
+}

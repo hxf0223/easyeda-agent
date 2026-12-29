@@ -315,6 +315,52 @@ func planStepFor(d scoreDimension, snap *boardSnapshot, immovable map[string]str
 	}
 }
 
+// gateableCheckBreakdown splits the gateable pcb check count by category so
+// callers (like `pcb tidy`) can report exactly which metric regressed.
+type gateableCheckBreakdown struct {
+	Errors         int `json:"errors"`
+	PowerNotPoured int `json:"powerNotPoured"`
+	WidthUnderSpec int `json:"widthUnderSpec"`
+	SilkOverPad    int `json:"silkOverPad"`
+}
+
+type gateableCheckResult struct {
+	Count       int
+	Err         error
+	Incomplete  bool
+	Limitations []string
+	Breakdown   gateableCheckBreakdown
+	Findings    []pcbCheckFinding
+}
+
+// measureGateableFindings runs pcb check and preserves error, completeness,
+// breakdown and findings for callers that need structured rollback diagnostics.
+func measureGateableFindings(cfg *appConfig, window, afterWrite string, stderr io.Writer) gateableCheckResult {
+	rep, err := gatherPcbCheckReport(staleReadOptIn(cfg, afterWrite), window, 0, nil, stderr)
+	if err != nil {
+		if isStaleRead(err) {
+			fmt.Fprintf(stderr, "refine: %s\n", staleReadNextStep("pcb check 复核读"))
+		}
+		return gateableCheckResult{Count: -1, Err: err}
+	}
+	if rep == nil {
+		return gateableCheckResult{Count: -1, Err: fmt.Errorf("pcb check returned an empty report")}
+	}
+	bd := gateableCheckBreakdown{
+		Errors:         rep.Summary.Errors,
+		PowerNotPoured: rep.Summary.PowerNotPoured,
+		WidthUnderSpec: rep.Summary.WidthUnderSpec,
+		SilkOverPad:    rep.Summary.SilkOverPad,
+	}
+	return gateableCheckResult{
+		Count:       bd.Errors + bd.PowerNotPoured + bd.WidthUnderSpec + bd.SilkOverPad,
+		Incomplete:  rep.Incomplete,
+		Limitations: append([]string(nil), rep.Limitations...),
+		Breakdown:   bd,
+		Findings:    append([]pcbCheckFinding(nil), rep.Findings...),
+	}
+}
+
 // countGateableFindings 数一次 pcb check 的可门控 finding。
 //
 // 口径与 workflow advance 的 post-route 门一致（Errors + power-not-poured +
@@ -324,14 +370,7 @@ func planStepFor(d scoreDimension, snap *boardSnapshot, immovable map[string]str
 //
 // afterWrite 是保留的调用上下文文字；当前 daemon 不再要求写后回读放行。
 func countGateableFindings(cfg *appConfig, window, afterWrite string, stderr io.Writer) int {
-	rep, err := gatherPcbCheckReport(staleReadOptIn(cfg, afterWrite), window, 0, nil, stderr)
-	if err != nil || rep == nil {
-		if isStaleRead(err) {
-			fmt.Fprintf(stderr, "refine: %s\n", staleReadNextStep("pcb check 复核读"))
-		}
-		return -1
-	}
-	return rep.Summary.Errors + rep.Summary.PowerNotPoured + rep.Summary.WidthUnderSpec + rep.Summary.SilkOverPad
+	return measureGateableFindings(cfg, window, afterWrite, stderr).Count
 }
 
 func refineSummary(rep *refineReport) string {

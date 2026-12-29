@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 
 	"github.com/zhoushoujianwork/easyeda-agent/pkg/pcbrouting/negotiated/geom"
 )
@@ -52,7 +53,8 @@ type Plane struct {
 }
 
 type Board struct {
-	DualLayer              bool // explicit two-layer stack, no inner signal layer
+	DualLayer              bool     // explicit two-layer stack, no inner signal layer
+	InnerPlaneNets         []string // inner-layer pour nets projected out of a 2L signal solve (sorted, unique)
 	TrackClearance         float64
 	MinX, MinY, MaxX, MaxY float64
 	Outline                []geom.Pt
@@ -61,6 +63,13 @@ type Board struct {
 	Vias                   []Via
 	Blocks                 []Block
 	Planes                 []Plane
+}
+
+// ParseOptions controls how EasyEDA board dumps are projected into the router model.
+type ParseOptions struct {
+	// SignalLayers restricts a 4-layer board with inner-only reference planes to
+	// the named outer signal layers (currently only [1, 2]).
+	SignalLayers []int
 }
 
 // Strip removes all tracks and vias of the given nets (they are about to be rerouted).
@@ -251,12 +260,26 @@ func LoadEasyEDA(path string) (*Board, error) {
 
 // ParseEasyEDA reads the same bytes that the host checked.
 func ParseEasyEDA(raw []byte) (*Board, error) {
+	return ParseEasyEDAWithOptions(raw, ParseOptions{})
+}
+
+// ParseEasyEDAWithOptions parses an EasyEDA dump with optional signal-layer projection.
+func ParseEasyEDAWithOptions(raw []byte, opts ParseOptions) (*Board, error) {
+	project2L := false
+	if len(opts.SignalLayers) > 0 {
+		ls := append([]int(nil), opts.SignalLayers...)
+		sort.Ints(ls)
+		if len(ls) != 2 || ls[0] != 1 || ls[1] != 2 {
+			return nil, fmt.Errorf("unsupported signal layers %v: only [1 2] is supported", opts.SignalLayers)
+		}
+		project2L = true
+	}
 	var d easyDump
 	if err := json.Unmarshal(raw, &d); err != nil {
 		return nil, fmt.Errorf("parse board: %w", err)
 	}
 	b := &Board{
-		DualLayer: d.CopperLayers == 2, TrackClearance: d.Rules.ClearanceTrackTrackMil,
+		DualLayer: d.CopperLayers == 2 || project2L, TrackClearance: d.Rules.ClearanceTrackTrackMil,
 		MinX: d.Outline.BBox.MinX, MinY: d.Outline.BBox.MinY,
 		MaxX: d.Outline.BBox.MaxX, MaxY: d.Outline.BBox.MaxY,
 	}
@@ -280,6 +303,9 @@ func ParseEasyEDA(raw []byte) (*Board, error) {
 	}
 	for _, c := range d.Components {
 		for _, p := range c.Pads {
+			if project2L && p.Layer != 1 && p.Layer != 2 && p.Layer != 12 {
+				return nil, fmt.Errorf("pad %s.%v on inner layer %d cannot be projected to signal layers [1 2]", c.Designator, p.PadNumber, p.Layer)
+			}
 			big := false
 			for _, h := range p.Hole {
 				if f, ok := num(h); ok && f > 5 {
@@ -308,11 +334,20 @@ func ParseEasyEDA(raw []byte) (*Board, error) {
 		r := geom.Rect{X0: f.BBox.MinX, Y0: f.BBox.MinY, X1: f.BBox.MaxX, Y1: f.BBox.MaxY}
 		if f.Layer == 12 { // slot / cut-out through the board
 			b.Blocks = append(b.Blocks, Block{Layers: all, Rect: geom.Rect{X0: r.X0 - 4, Y0: r.Y0 - 4, X1: r.X1 + 4, Y1: r.Y1 + 4}, Kind: "cut"})
+		} else if project2L && f.Layer != 1 && f.Layer != 2 {
+			return nil, fmt.Errorf("fill on inner layer %d cannot be projected to signal layers [1 2]", f.Layer)
 		} else if li, ok := easyLayer[f.Layer]; ok {
 			b.Blocks = append(b.Blocks, Block{Layers: 1 << li, Net: f.Net, Rect: r, Kind: "fill"})
 		}
 	}
+	innerNetSet := map[string]bool{}
 	for _, p := range d.Copper.Pours {
+		if project2L && p.Layer != 1 && p.Layer != 2 {
+			if p.Net != "" {
+				innerNetSet[p.Net] = true
+			}
+			continue
+		}
 		li, ok := easyLayer[p.Layer]
 		if !ok || p.Net == "" {
 			continue
@@ -322,6 +357,12 @@ func ParseEasyEDA(raw []byte) (*Board, error) {
 			pl.Outline = b.Outline
 		}
 		b.Planes = append(b.Planes, pl)
+	}
+	if len(innerNetSet) > 0 {
+		for net := range innerNetSet {
+			b.InnerPlaneNets = append(b.InnerPlaneNets, net)
+		}
+		sort.Strings(b.InnerPlaneNets)
 	}
 	for _, r := range d.Copper.Regions {
 		for _, t := range r.RuleType {
@@ -336,6 +377,7 @@ func ParseEasyEDA(raw []byte) (*Board, error) {
 // Clone returns a deep copy.
 func (b *Board) Clone() *Board {
 	c := *b
+	c.InnerPlaneNets = append([]string(nil), b.InnerPlaneNets...)
 	c.Outline = append([]geom.Pt(nil), b.Outline...)
 	c.Pads = append([]Pad(nil), b.Pads...)
 	c.Segs = append([]Seg(nil), b.Segs...)

@@ -746,3 +746,42 @@ func TestPCBRouteEnforcesHoleToViaHoleToHoleAndNetSizing(t *testing.T) {
 	_ = braw
 	_ = rraw
 }
+
+// D-18: snap.Partial must not mask specific partial notes or per-pad/hole
+// geometry issues returned by pcbRouteGeometryIssues.
+func TestPCBRouteSetupSurfacesPartialAndGeometryDetails(t *testing.T) {
+	in, s := routeSolverFixture()
+	s.Partial = []string{"footprint holes incomplete: 4 footprint hole(s) have unknown board geometry"}
+	s.Availability = map[string]string{"footprintHoles": "available"}
+	s.FootprintHoles = []boardFootprintHole{{
+		ComponentPrimitiveID: "m2-h1",
+		Designator:           "H1",
+		SourceID:             "e13",
+		SourceLayer:          12,
+		Status:               "unknown",
+		Reason:               "fill path is not a single contour",
+	}}
+	// Also inject a bad pad shape to prove geometry issues run even with Partial set.
+	s.Components[0].Pads[0].Shape = []any{"POLYGON"}
+	braw := routeJSON(t, s)
+	rraw := routeJSON(t, in)
+	rep := newPCBRouteReport(braw, rraw)
+	err := solvePCBRoute(context.Background(), in, s, &rep)
+	if err == nil || rep.Status != "incomplete" {
+		t.Fatalf("expected incomplete error, got status=%s err=%v", rep.Status, err)
+	}
+	joined := strings.Join(rep.Reasons, "\n")
+	for _, want := range []string{
+		"snapshot partial: footprint holes incomplete",
+		"H1:e13",
+		"fill path is not a single contour",
+		s.Components[0].Designator + "." + s.Components[0].Pads[0].Number,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("report.Reasons missing %q:\n%s", want, joined)
+		}
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err.Error() missing %q:\n%s", want, err.Error())
+		}
+	}
+}
