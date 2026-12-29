@@ -171,6 +171,8 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 		c := &cobra.Command{
 			Use:   "fanout-propose",
 			Short: "Search closest legal off-land via placements for a surface-mount pad (mm)",
+			Long: "Config JSON (FanoutConfig, mm): ringGapMm, drillGapMm, copperGapMm, holeCopperMm, holeHoleMm, stepMm, searchMm;\n" +
+				"optional: trackViaMm, trackHoleMm, edgeMm, keepoutsMm ([[{x,y}...]]), planeNets, mask {basis,sameMm,foreignMm,leadMm,expansionsMm}, proofs.",
 			Args:  cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if boardPath == "" || padRef == "" || cfgPath == "" {
@@ -216,11 +218,14 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 
 	// ── fanout-gate ───────────────────────────────────────────────────────
 	{
-		var boardPath, cfgPath string
-		var asJSON bool
+		var boardPath, cfgPath, netsCSV string
+		var skipPlaneNets, asJSON bool
 		c := &cobra.Command{
 			Use:   "fanout-gate",
 			Short: "Audit transition vias for nearest-land compliance and geometry-bound proofs",
+			Long: "Config JSON (FanoutConfig, mm): ringGapMm, drillGapMm, copperGapMm, holeCopperMm, holeHoleMm, stepMm, searchMm;\n" +
+				"optional: trackViaMm, trackHoleMm, edgeMm, keepoutsMm, planeNets, nets, skipPlaneNets, mask, proofs {geometrySha256,vias[...]}.\n" +
+				"Use --skip-plane-nets or --nets to skip plane stitching vias on dense multi-layer boards.",
 			Args:  cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if boardPath == "" || cfgPath == "" {
@@ -234,6 +239,16 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if netsCSV != "" {
+					for _, n := range strings.Split(netsCSV, ",") {
+						if n = strings.TrimSpace(n); n != "" {
+							cfg.Nets = append(cfg.Nets, n)
+						}
+					}
+				}
+				if skipPlaneNets {
+					cfg.SkipPlaneNets = true
+				}
 				cfg.ProofBaseDir = filepath.Dir(cfgPath)
 				rep, err := pcbhs.AssessFanoutGate(board, cfg)
 				if err != nil {
@@ -244,8 +259,8 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 						return err
 					}
 				} else {
-					fmt.Fprintf(stdout, "fanout-gate: vias=%d blocked=%d review=%d sha=%s\n",
-						len(rep.Vias), rep.Blocked, rep.Review, rep.GeometrySHA256[:12])
+					fmt.Fprintf(stdout, "fanout-gate: vias=%d skipped=%d blocked=%d review=%d sha=%s\n",
+						len(rep.Vias), rep.SkippedVias, rep.Blocked, rep.Review, rep.GeometrySHA256[:12])
 				}
 				if rep.Blocked > 0 {
 					return exitCodeError{code: 2}
@@ -258,6 +273,8 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 		}
 		c.Flags().StringVar(&boardPath, "board", "", "path to `pcb dump --include-copper` JSON snapshot")
 		c.Flags().StringVar(&cfgPath, "config", "", "path to FanoutConfig JSON")
+		c.Flags().StringVar(&netsCSV, "nets", "", "comma-separated net filter (empty = all nets)")
+		c.Flags().BoolVar(&skipPlaneNets, "skip-plane-nets", false, "skip vias on plane nets (GND/AGND/DGND/VSS, planeNets, poured nets)")
 		c.Flags().BoolVar(&asJSON, "json", false, "output structured JSON report")
 		hs.AddCommand(c)
 	}
@@ -269,6 +286,11 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 		c := &cobra.Command{
 			Use:   "round",
 			Short: "Generate tangent 45° arcs, concentric diff pairs, or continuous round-crest tuning (mm)",
+			Long: "Spec JSON (pcbHSRoundSpec, mm): mode=rounded45|rounded-pair|tune, layer, widthMm, straightMm, maxDiagMm;\n" +
+				"  rounded45:    net, radiusMm, spine [{x,y},...]\n" +
+				"  rounded-pair: leftNet, rightNet, gapMm, radiusMm, spine [{x,y},...]\n" +
+				"  tune:         jobs [{name,layer,widthMm,start,end,extraMm,side,net}], pitchesMm, radiiMm (pitch=2*radius), limits {maxHeightMm,minGapMm,maxSpreadMm,preferredMm,maxLobes}.\n" +
+				"Exports a strict `easyeda apply` playbook (version:1, meta, steps) in mil when --playbook is set.",
 			Args:  cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if specPath == "" {
@@ -398,6 +420,10 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 		c := &cobra.Command{
 			Use:   "budget",
 			Short: "Evaluate multi-segment signal paths, per-layer delay models, and off-path branch stubs",
+			Long: "Config JSON (BudgetConfig, mm/ps): basis, paths {<name>:{variant,segments:[{net,startPad,endPad}],correctionMm}},\n" +
+				"optional layersZMm {<cadLayerId>:zMm}, models {<pathName>:{basis,layerPsPerMm:{<ordinal>:ps},barrelPsPerMm,extraPs}},\n" +
+				"groups [{name,unit(mm|ps),mode(each|mean|absolute|series-lead|longest-branch),members,reference,limit,hard}].\n" +
+				"Note: models keys MUST match path names; mode=each requires reference.",
 			Args:  cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if boardPath == "" || cfgPath == "" {
@@ -445,6 +471,8 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 		c := &cobra.Command{
 			Use:   "plane-web",
 			Short: "Screen copper webs between foreign through-via antipads inside declared windows (mm)",
+			Long: "Config JSON ([]PlaneWebWindow or {\"planeWeb\":[...]}): name, basis, layer (1-based physical ordinal), net,\n" +
+				"boxMm [xmin,ymin,xmax,ymax], minWebMm, radialMm, optional compareMm [...], hard.",
 			Args:  cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if boardPath == "" || cfgPath == "" {
@@ -502,7 +530,10 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 		var asJSON bool
 		c := &cobra.Command{
 			Use:   "silk-outlines",
-			Short: "Check component footprint silkscreen outlines and optional via-bore clearance (.epro2/.epcb2)",
+			Short: "Check component footprint silkscreen outlines and optional via-bore clearance (.epro2/.epru/.epcb2)",
+			Long: "Supports single-file archives (.epro2/.epru) and folder-based PCB files (.epcb2).\n" +
+				"Multi-PCB archives match --pcb first, then --board capture.documentUuid.\n" +
+				"Drills JSON (OutlineDrillSpec): {basis, gapMm, hard} (requires --board, no --window).",
 			Args:  cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if projectPath == "" {
@@ -572,6 +603,8 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 		c := &cobra.Command{
 			Use:   "impedance",
 			Short: "Estimate 2D quasi-static impedance (ohms) and delay (ps/mm) via pure Go IC(0)-CG",
+			Long: "Spec JSON (ImpedanceSpec object or array, mm): w, h, t, er, mask, maskEr;\n" +
+				"optional: gap (diff pair), mode (odd|even), coplanar, coverH, coverEr (stripline), step (default 0.004), extent (default 26).",
 			Args:  cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if specPath == "" {
@@ -629,6 +662,8 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 		c := &cobra.Command{
 			Use:   "check",
 			Short: "Run combined offline high-speed PCB checks (acute, corners, tune-audit, optional fanout/budget/plane-web/silk)",
+			Long: "Job JSON (pcbHSJobConfig, optional): revision, fanout, budget, planeWeb, silkProject, outlineMarginMm,\n" +
+				"outlineDrills {basis,gapMm,hard}, tolDeg, nets.",
 			Args:  cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if boardPath == "" {

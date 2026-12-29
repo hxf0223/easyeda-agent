@@ -315,3 +315,40 @@ func TestDigestSanitizesUUIDsPrefixedIDsNestedBindingsAndHardCapsSize(t *testing
 		t.Fatalf("check digest leaked identifier: %s", string(cb))
 	}
 }
+
+func TestBuildDrcDigest_DetailedV4140ClassifiesHoleToHole(t *testing.T) {
+	raw := map[string]any{
+		"passed":      false,
+		"detailed":    true,
+		"state":       "failed",
+		"failedItems": 0,
+		"violations": []any{
+			map[string]any{
+				"errorType":   "Other Spacing",
+				"explanation": "otherClearance",
+				"layerIds":    []any{float64(12)},
+				"obj1":        "e48",
+				"obj1Type":    "Hole",
+				"obj2":        "e47",
+				"obj2Type":    "Hole",
+				"clearance":   1.18,
+				"minDistance": 0.954,
+				"position":    map[string]any{"x": -219.4869, "y": -623.96555},
+			},
+			map[string]any{
+				"errorType": "Netlist Error",
+				"ruleName":  "Import Changes",
+			},
+		},
+	}
+	d := buildDrcDigest(raw, "")
+	if !d.Detailed || d.State != "failed" || d.FailedItems == nil || *d.FailedItems != 0 {
+		t.Fatalf("unexpected detailed digest header: %+v", d)
+	}
+	if d.Total != 2 || d.NonH2HCount != 1 || d.HoleToHole == nil || d.HoleToHole.Total != 1 {
+		t.Fatalf("expected 1 H2H and 1 non-H2H, got %+v", d)
+	}
+	if len(d.TopViolations) != 2 || d.TopViolations[1].Layer != "Multi-Layer" || d.TopViolations[1].ObjType != "Hole to Hole" {
+		t.Fatalf("unexpected detailed digest samples: %+v", d.TopViolations)
+	}
+}

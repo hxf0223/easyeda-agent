@@ -20,8 +20,14 @@ func snapshotToHSBoard(snap *boardSnapshot) (*pcbhs.Board, []string, error) {
 		return nil, nil, fmt.Errorf("board snapshot lacks copper inventory; run `easyeda pcb dump --include-copper`")
 	}
 	var notes []string
+	boardUUID := ""
+	if snap.Capture != nil && strings.TrimSpace(snap.Capture.DocumentUUID) != "" {
+		boardUUID = strings.TrimSpace(snap.Capture.DocumentUUID)
+	} else if strings.TrimSpace(snap.Project) != "" {
+		boardUUID = strings.TrimSpace(snap.Project)
+	}
 	board := &pcbhs.Board{
-		UUID: snap.Project,
+		UUID: boardUUID,
 	}
 
 	// Active copper layers ordered top -> bottom.
@@ -187,7 +193,7 @@ func snapshotToHSBoard(snap *boardSnapshot) (*pcbhs.Board, []string, error) {
 		})
 	}
 
-	// Copper areas: pours, poured fills, and static fills.
+	// Copper areas: pours, poured fills, and static fills (copper layers only).
 	appendSourceArea := func(stage, id, net string, layer int, src any) {
 		pts, hasArc, ok := decodeHSCopperRing(src)
 		if !ok {
@@ -202,19 +208,32 @@ func snapshotToHSBoard(snap *boardSnapshot) (*pcbhs.Board, []string, error) {
 			HasArcEdge: hasArc,
 		})
 	}
+	var skippedPours, skippedPoured, skippedFills int
+	skippedFillLayers := map[int]bool{}
 	for _, raw := range snap.Copper.Pours {
 		m, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}
-		appendSourceArea("pour-outline", asString(m["primitiveId"]), asString(m["net"]), int(asFloatDefault(m["layer"], 0)), m["source"])
+		layer := int(asFloatDefault(m["layer"], 0))
+		if !isHSCopperLayerID(layer) {
+			skippedPours++
+			continue
+		}
+		appendSourceArea("pour-outline", asString(m["primitiveId"]), asString(m["net"]), layer, m["source"])
 	}
 	for _, raw := range snap.Copper.Fills {
 		m, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}
-		appendSourceArea("fill", asString(m["primitiveId"]), asString(m["net"]), int(asFloatDefault(m["layer"], 0)), m["source"])
+		layer := int(asFloatDefault(m["layer"], 0))
+		if !isHSCopperLayerID(layer) {
+			skippedFills++
+			skippedFillLayers[layer] = true
+			continue
+		}
+		appendSourceArea("fill", asString(m["primitiveId"]), asString(m["net"]), layer, m["source"])
 	}
 	for _, raw := range snap.Copper.Poured {
 		m, ok := raw.(map[string]any)
@@ -224,6 +243,10 @@ func snapshotToHSBoard(snap *boardSnapshot) (*pcbhs.Board, []string, error) {
 		pid := asString(m["primitiveId"])
 		net := asString(m["net"])
 		layer := int(asFloatDefault(m["layer"], 0))
+		if !isHSCopperLayerID(layer) {
+			skippedPoured++
+			continue
+		}
 		fills, _ := m["fills"].([]any)
 		for idx, fRaw := range fills {
 			fm, ok := fRaw.(map[string]any)
@@ -252,8 +275,31 @@ func snapshotToHSBoard(snap *boardSnapshot) (*pcbhs.Board, []string, error) {
 			})
 		}
 	}
+	if skippedPours > 0 {
+		notes = append(notes, fmt.Sprintf("skipped %d non-copper pour(s)", skippedPours))
+	}
+	if skippedPoured > 0 {
+		notes = append(notes, fmt.Sprintf("skipped %d non-copper poured region(s)", skippedPoured))
+	}
+	if skippedFills > 0 {
+		layers := make([]int, 0, len(skippedFillLayers))
+		for lid := range skippedFillLayers {
+			layers = append(layers, lid)
+		}
+		// Simple insertion sort to keep adapter notes deterministic without extra import.
+		for i := 1; i < len(layers); i++ {
+			for j := i; j > 0 && layers[j-1] > layers[j]; j-- {
+				layers[j-1], layers[j] = layers[j], layers[j-1]
+			}
+		}
+		notes = append(notes, fmt.Sprintf("skipped %d non-copper fill(s) on layer(s) %v", skippedFills, layers))
+	}
 
 	return board, notes, nil
+}
+
+func isHSCopperLayerID(layer int) bool {
+	return layer == 1 || layer == 2 || (layer >= 15 && layer <= 44)
 }
 
 func asFloatDefault(v any, def float64) float64 {
@@ -376,20 +422,20 @@ func round4Mil(mm float64) float64 {
 }
 
 // roundedLegsToPlaybook converts mm RouteLegs back into mil pcb.line.create /
-// pcb.arc.create steps ready for `easyeda apply`.
-func roundedLegsToPlaybook(routes []pcbhs.RoundedRoute, layer int, widthMM float64) map[string]any {
+// pcb.arc.create steps in the strict `easyeda apply` playbook format.
+func roundedLegsToPlaybook(routes []pcbhs.RoundedRoute, layer int, widthMM float64) playbook {
 	widthMil := round4Mil(widthMM)
-	var steps []map[string]any
+	var steps []playbookStep
 	idx := 0
 	for _, r := range routes {
 		for _, leg := range r.Legs {
 			idx++
 			id := fmt.Sprintf("hs-%03d", idx)
 			if leg.AngleDeg == 0 {
-				steps = append(steps, map[string]any{
-					"id":     id,
-					"action": "pcb.line.create",
-					"payload": map[string]any{
+				steps = append(steps, playbookStep{
+					ID:     id,
+					Action: "pcb.line.create",
+					Payload: map[string]any{
 						"net":       r.Net,
 						"layer":     layer,
 						"lineWidth": widthMil,
@@ -400,10 +446,10 @@ func roundedLegsToPlaybook(routes []pcbhs.RoundedRoute, layer int, widthMM float
 					},
 				})
 			} else {
-				steps = append(steps, map[string]any{
-					"id":     id,
-					"action": "pcb.arc.create",
-					"payload": map[string]any{
+				steps = append(steps, playbookStep{
+					ID:     id,
+					Action: "pcb.arc.create",
+					Payload: map[string]any{
 						"net":       r.Net,
 						"layer":     layer,
 						"lineWidth": widthMil,
@@ -417,9 +463,12 @@ func roundedLegsToPlaybook(routes []pcbhs.RoundedRoute, layer int, widthMM float
 			}
 		}
 	}
-	return map[string]any{
-		"name":  "pcb-hs-round",
-		"units": "mil",
-		"steps": steps,
+	return playbook{
+		Version: 1,
+		Meta: playbookMeta{
+			Name:        "pcb-hs-round",
+			Description: "Generated by easyeda pcb hs round (mil, y-UP)",
+		},
+		Steps: steps,
 	}
 }

@@ -81,7 +81,7 @@ func newSkillReadCmd(stdout io.Writer) *cobra.Command {
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, ok := skillStageChapters[stage]; !ok {
-				return fmt.Errorf("unknown Skill stage %q; use requirements|schematic|sch-review|pcb-init|pcb-layout|pcb-routing|check|enclosure|delivery", stage)
+				return fmt.Errorf("unknown Skill stage %q; use requirements|schematic|sch-review|pcb-init|pcb-layout|pcb-routing|pcb-hs|check|enclosure|delivery", stage)
 			}
 			if index && len(sections) > 0 {
 				return fmt.Errorf("use either --index or --section")
@@ -104,7 +104,7 @@ func newSkillReadCmd(stdout io.Writer) *cobra.Command {
 			}
 			return writeJSON(stdout, result)
 		}}
-	c.Flags().StringVar(&stage, "stage", "", "required design stage; PCB uses pcb-init, pcb-layout and pcb-routing separately")
+	c.Flags().StringVar(&stage, "stage", "", "required design stage; PCB uses pcb-init, pcb-layout, pcb-routing and pcb-hs separately")
 	c.Flags().StringVar(&root, "skill-root", "", "explicit local Skill directory; otherwise use the installed Skill resolver")
 	c.Flags().BoolVar(&index, "index", false, "return the entry in full and a heading index of the stage chapters instead of their text")
 	c.Flags().StringArrayVar(&sections, "section", nil, "references/<name>.md or references/<name>.md#<n|heading> from the index; repeatable")

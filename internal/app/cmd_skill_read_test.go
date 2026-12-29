@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -172,5 +173,12 @@ func TestSkillReadIndexAndSections(t *testing.T) {
 		if _, err := run(bad...); err == nil {
 			t.Fatalf("accepted %v", bad)
 		}
+	}
+	var errOut bytes.Buffer
+	cmd := newSkillCmd(&errOut, &errOut)
+	cmd.SetArgs([]string{"read", "--stage", "invalid-stage"})
+	err = cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "pcb-hs") {
+		t.Fatalf("expected invalid stage error to list pcb-hs, got: %v", err)
 	}
 }

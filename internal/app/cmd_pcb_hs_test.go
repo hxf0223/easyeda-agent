@@ -107,7 +107,7 @@ func TestPcbHsCLI_AcuteCornersRoundAndCheck(t *testing.T) {
 		t.Fatalf("expected exit 2 for combined check, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
 	}
 
-	// round => generates rounded45 playbook in mil
+	// round => generates strict easyeda-apply rounded45 playbook in mil
 	specPath := writeTempJSON(t, dir, "round.json", map[string]any{
 		"mode": "rounded45", "net": "SIG", "layer": 1, "widthMm": 0.16, "radiusMm": 0.6,
 		"spine": []map[string]float64{{"x": 0, "y": 0}, {"x": 4, "y": 0}, {"x": 6, "y": 2}},
@@ -119,19 +119,15 @@ func TestPcbHsCLI_AcuteCornersRoundAndCheck(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("expected exit 0 for round, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
 	}
-	pbRaw, err := os.ReadFile(pbPath)
+	loadedPB, _, err := loadPlaybook(pbPath)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("exported playbook must pass loadPlaybook (DisallowUnknownFields): %v", err)
 	}
-	var pb struct {
-		Units string           `json:"units"`
-		Steps []map[string]any `json:"steps"`
+	if loadedPB.Version != 1 || loadedPB.Meta.Name != "pcb-hs-round" || len(loadedPB.Steps) != 3 {
+		t.Fatalf("unexpected exported playbook: %+v", loadedPB)
 	}
-	if err := json.Unmarshal(pbRaw, &pb); err != nil {
-		t.Fatal(err)
-	}
-	if pb.Units != "mil" || len(pb.Steps) != 3 {
-		t.Fatalf("expected 3 mil playbook steps (line+arc+line), got %+v", pb)
+	if errs := preflight(loadedPB, loadedPB.Vars); len(errs) != 0 {
+		t.Fatalf("exported playbook failed preflight: %v", errs)
 	}
 
 	// fanout-propose
@@ -209,16 +205,12 @@ func TestPcbHsCLI_AcuteCornersRoundAndCheck(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("expected exit 0 for round mode=tune, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
 	}
-	tuneRaw, err := os.ReadFile(tunePBPath)
-	if err != nil {
-		t.Fatal(err)
+	loadedTunePB, _, err := loadPlaybook(tunePBPath)
+	if err != nil || loadedTunePB.Version != 1 || len(loadedTunePB.Steps) == 0 {
+		t.Fatalf("unexpected tune playbook: %+v err=%v", loadedTunePB, err)
 	}
-	var tunePB struct {
-		Units string           `json:"units"`
-		Steps []map[string]any `json:"steps"`
-	}
-	if err := json.Unmarshal(tuneRaw, &tunePB); err != nil || tunePB.Units != "mil" || len(tunePB.Steps) == 0 {
-		t.Fatalf("unexpected tune playbook: units=%q steps=%d err=%v", tunePB.Units, len(tunePB.Steps), err)
+	if errs := preflight(loadedTunePB, loadedTunePB.Vars); len(errs) != 0 {
+		t.Fatalf("tune playbook failed preflight: %v", errs)
 	}
 }
 
@@ -338,5 +330,49 @@ func TestPcbHsCLI_PlaneWebSilkOutlinesAndImpedance(t *testing.T) {
 	}
 	if combined["planeWeb"] == nil || combined["silkOutlines"] == nil {
 		t.Fatalf("expected planeWeb and silkOutlines in combined report: %+v", combined)
+	}
+}
+
+func TestPcbHsAdapter_SkipsNonCopperFillsAndBindsDocumentUUID(t *testing.T) {
+	snap := &boardSnapshot{
+		CopperLayers: 2,
+		Capture: &pcbCaptureEvidence{
+			DocumentUUID: "pcb-doc-uuid-123",
+		},
+		Project: "project-name-fallback",
+		Copper: &boardCopperSnapshot{
+			Availability: map[string]string{
+				"routing": "available", "vias": "available", "pours": "available",
+				"poured": "available", "fills": "available",
+			},
+			Fills: []any{
+				map[string]any{"primitiveId": "f1", "layer": 1, "net": "GND", "source": []any{float64(0), float64(0), "L", float64(100), float64(0), "L", float64(100), float64(100), "L", float64(0), float64(100)}},
+				map[string]any{"primitiveId": "m1", "layer": 5, "net": "", "source": []any{float64(0), float64(0), "L", float64(100), float64(0), "L", float64(100), float64(100), "L", float64(0), float64(100)}},
+				map[string]any{"primitiveId": "m2", "layer": 6, "net": "", "source": []any{float64(0), float64(0), "L", float64(100), float64(0), "L", float64(100), float64(100), "L", float64(0), float64(100)}},
+			},
+		},
+	}
+	b, notes, err := snapshotToHSBoard(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.UUID != "pcb-doc-uuid-123" {
+		t.Fatalf("expected Board.UUID from capture.documentUuid, got %q", b.UUID)
+	}
+	if len(b.CopperAreas) != 1 || b.CopperAreas[0].ID != "f1" {
+		t.Fatalf("expected only copper fill f1, got %+v", b.CopperAreas)
+	}
+	joined := strings.Join(notes, "; ")
+	if !strings.Contains(joined, "skipped 2 non-copper fill(s) on layer(s) [5 6]") {
+		t.Fatalf("expected non-copper fill skip note, got %q", joined)
+	}
+	rep, err := pcbhs.CheckCopperCorners(b, 0.02)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range rep.Findings {
+		if f.Layer == 0 {
+			t.Fatalf("non-copper fill leaked into corner findings: %+v", f)
+		}
 	}
 }

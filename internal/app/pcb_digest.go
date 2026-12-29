@@ -107,6 +107,9 @@ type drcDigestSample struct {
 
 type drcDigestReport struct {
 	Passed           bool              `json:"passed"`
+	Detailed         bool              `json:"detailed,omitempty"`
+	State            string            `json:"state,omitempty"`
+	FailedItems      *int              `json:"failedItems,omitempty"`
 	Incomplete       bool              `json:"incomplete,omitempty"`
 	IncompleteReason string            `json:"incompleteReason,omitempty"`
 	Total            int               `json:"total"`
@@ -181,10 +184,16 @@ func collectDrcRawLeaves(node any, out *[]map[string]any) {
 		}
 	case map[string]any:
 		_, hasErrType := n["errorType"]
-		_, hasExplanation := n["explanation"]
-		if hasErrType && hasExplanation {
+		_, isExplMap := n["explanation"].(map[string]any)
+		if hasErrType && isExplMap {
 			*out = append(*out, n)
 			return
+		}
+		if hasErrType || n["rule"] != nil {
+			if _, hasList := n["list"]; !hasList {
+				*out = append(*out, n)
+				return
+			}
 		}
 		collectDrcRawLeaves(n["list"], out)
 	}
@@ -223,12 +232,18 @@ func buildDrcDigest(result map[string]any, fullPath string) drcDigestReport {
 	passed, _ := result["passed"].(bool)
 	d := drcDigestReport{
 		Passed:           passed && !incomplete,
+		Detailed:         result["detailed"] == true,
+		State:            asString(result["state"]),
 		Incomplete:       incomplete,
 		IncompleteReason: reason,
 		Counts:           map[string]int{},
 		ByRule:           map[string]int{},
 		NetCounts:        map[string]int{},
 		FullReportPath:   fullPath,
+	}
+	if fi, ok := asFloatOK(result["failedItems"]); ok && fi >= 0 {
+		v := int(fi)
+		d.FailedItems = &v
 	}
 	if b, ok := result["binding"].(map[string]any); ok {
 		d.Binding = sanitizeBindingMap(b)
@@ -241,7 +256,7 @@ func buildDrcDigest(result map[string]any, fullPath string) drcDigestReport {
 	var h2h drcH2HSummary
 
 	for _, leaf := range rawLeaves {
-		flat := flattenDrcLeaf(leaf)
+		flat := flattenDrcAnyLeaf(leaf)
 		net1, net2 := extractDrcLeafNetPair(leaf)
 		if net1 == "" {
 			net1 = flat.Net

@@ -108,3 +108,59 @@ func TestAssessFanoutGate_MidRouteAndProof(t *testing.T) {
 		t.Fatalf("expected stale proof hash to stay blocked, got %+v", gate3)
 	}
 }
+
+func TestAssessFanoutGate_SkipPlaneNetsAndEndsCap(t *testing.T) {
+	b := test2LayerBoard()
+	// 20 GND pads to trigger deduplication and truncation cap on Ends.
+	for i := 0; i < 20; i++ {
+		b.Pads = append(b.Pads, Pad{
+			Ref: "C" + string(rune('A'+i)), Num: "1", Net: "GND", Layer: 1,
+			Center: Point{float64(i) * 1.5, 0}, WidthMM: 0.4, HeightMM: 0.4, Shape: "RECT",
+		})
+	}
+	b.Pads = append(b.Pads,
+		Pad{Ref: "U1", Num: "1", Net: "SIG", Layer: 1, Center: Point{0, 5}, WidthMM: 0.4, HeightMM: 0.4, Shape: "RECT"},
+	)
+	b.Vias = []Via{
+		{ID: "vg1", Net: "GND", Center: Point{0, 0}, DrillMM: 0.2, DiamMM: 0.4, Mode: "NORMAL"},
+		{ID: "vs1", Net: "SIG", Center: Point{0.95, 5}, DrillMM: 0.2, DiamMM: 0.4, Mode: "NORMAL"},
+	}
+	cfg := testFanoutCfg()
+	gateAll, err := AssessFanoutGate(b, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gateAll.Vias) != 2 || !containsStr(gateAll.Vias[0].Ends, "(+8 more)") {
+		t.Fatalf("expected truncated GND ends summary, got %+v", gateAll.Vias)
+	}
+	cfg.SkipPlaneNets = true
+	gateSkip, err := AssessFanoutGate(b, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gateSkip.SkippedVias != 1 || len(gateSkip.Vias) != 1 || gateSkip.Vias[0].Net != "SIG" {
+		t.Fatalf("expected GND via skipped, got %+v", gateSkip)
+	}
+	cfg.SkipPlaneNets = false
+	cfg.Nets = []string{"SIG"}
+	gateNet, err := AssessFanoutGate(b, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gateNet.SkippedVias != 1 || len(gateNet.Vias) != 1 || gateNet.Vias[0].Net != "SIG" {
+		t.Fatalf("expected net filter to keep only SIG, got %+v", gateNet)
+	}
+}
+
+func containsStr(s, sub string) bool {
+	return len(s) >= len(sub) && (s == sub || len(sub) == 0 || indexStr(s, sub) >= 0)
+}
+
+func indexStr(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}

@@ -2040,14 +2040,31 @@ is also the repair path for a via that was already rounded by an older lock.`,
 	// ── save ───────────────────────────────────────────────────────────────
 	// pcb.save — PCB counterpart to `sch save`. PCB edits are in-memory until
 	// saved; the daemon also autosaves (debounced) after PCB mutations.
-	pcb.AddCommand(&cobra.Command{
-		Use:   "save",
-		Short: "Save the active PCB document to disk",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return dispatch(cfg, "pcb.save", window, nil, stdout, stderr)
-		},
-	})
+	{
+		var waitConsistent bool
+		var consistentTimeoutMs int
+		c := &cobra.Command{
+			Use:   "save",
+			Short: "Save the active PCB document to disk",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				var payload map[string]any
+				if waitConsistent {
+					if consistentTimeoutMs < 1000 || consistentTimeoutMs > 60000 {
+						return fmt.Errorf("--consistent-timeout-ms must be in 1000..60000 (got %d)", consistentTimeoutMs)
+					}
+					payload = map[string]any{
+						"waitConsistent":      true,
+						"consistentTimeoutMs": consistentTimeoutMs,
+					}
+				}
+				return dispatch(cfg, "pcb.save", window, payload, stdout, stderr)
+			},
+		}
+		c.Flags().BoolVar(&waitConsistent, "wait-consistent", false, "wait for waitForAllDocsConsistent barrier before saving (V4 hosts supporting it)")
+		c.Flags().IntVar(&consistentTimeoutMs, "consistent-timeout-ms", 15000, "timeout in ms for --wait-consistent (1000..60000)")
+		pcb.AddCommand(c)
+	}
 
 	// ── track-list / via-list (read what's routed) ─────────────────────────
 	{

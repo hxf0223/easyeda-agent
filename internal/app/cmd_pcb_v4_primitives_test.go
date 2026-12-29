@@ -189,3 +189,90 @@ func TestPcbDrcDetailedCLIAndFlatten(t *testing.T) {
 		t.Fatalf("unexpected detailed flat report: %+v", report)
 	}
 }
+
+func TestFlattenDrcDetailedV4140ShapeAndPcbSaveWaitConsistent(t *testing.T) {
+	raw := map[string]any{
+		"passed":      false,
+		"detailed":    true,
+		"state":       "failed",
+		"totalCount":  2,
+		"failedItems": 0,
+		"violations": []any{
+			map[string]any{
+				"clearance":   1.18,
+				"errorType":   "Other Spacing",
+				"explanation": "otherClearance",
+				"globalIndex": "err1662",
+				"layerIds":    []any{float64(12)},
+				"minDistance": 0.95403,
+				"obj1":        "e48",
+				"obj1Type":    "Hole",
+				"obj2":        "e47",
+				"obj2Type":    "Hole",
+				"position":    map[string]any{"x": -219.4869, "y": -623.96555},
+				"ruleName":    "otherClearance",
+			},
+			map[string]any{
+				"errorType":   "Netlist Error",
+				"ruleName":    "Import Changes",
+				"globalIndex": "err3323",
+			},
+		},
+	}
+	flat := flattenDrcResult(raw)
+	if flat.Total != 2 || !flat.Detailed || flat.State != "failed" {
+		t.Fatalf("unexpected flat header: %+v", flat)
+	}
+	var h2h *drcFlatViolation
+	for i := range flat.Violations {
+		if flat.Violations[i].Index == "err1662" {
+			h2h = &flat.Violations[i]
+		}
+	}
+	if h2h == nil {
+		t.Fatalf("missing err1662 in %+v", flat.Violations)
+	}
+	if h2h.ObjType != "Hole to Hole" || h2h.Layer != "Multi-Layer" {
+		t.Fatalf("expected Hole to Hole / Multi-Layer, got %+v", h2h)
+	}
+	if h2h.X == nil || h2h.Y == nil || *h2h.X != -219.49 || *h2h.Y != -623.97 {
+		t.Fatalf("position must stay in mil (no x10 scaling), got %+v", h2h)
+	}
+	if len(h2h.Objs) != 2 || h2h.Objs[0] != "e48" || h2h.Objs[1] != "e47" {
+		t.Fatalf("unexpected objs: %+v", h2h.Objs)
+	}
+	if !strings.Contains(h2h.Message, "9.54mil") || !strings.Contains(h2h.Message, "11.80mil") {
+		t.Fatalf("unexpected detailed message: %q", h2h.Message)
+	}
+
+	// pcb save --wait-consistent CLI dispatch + invalid timeout check
+	var lastAction string
+	var lastPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"service":"easyeda-agent","windows":[{"windowId":"w1"}]}`))
+			return
+		}
+		var req struct {
+			Action  string         `json:"action"`
+			Payload map[string]any `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		lastAction, lastPayload = req.Action, req.Payload
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"saved": true, "docsConsistent": true}})
+	}))
+	defer srv.Close()
+	host, port, _ := strings.Cut(strings.TrimPrefix(srv.URL, "http://"), ":")
+	base := []string{"--host", host, "--ports", port + "-" + port, "--window", "w1"}
+
+	var out, errBuf bytes.Buffer
+	code := Run(append(append([]string(nil), base...), "pcb", "save", "--wait-consistent", "--consistent-timeout-ms", "12000"), &out, &errBuf)
+	if code != 0 || lastAction != "pcb.save" || lastPayload["waitConsistent"] != true || lastPayload["consistentTimeoutMs"] != float64(12000) {
+		t.Fatalf("pcb save --wait-consistent failed: code=%d action=%s payload=%+v stderr=%s", code, lastAction, lastPayload, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code = Run(append(append([]string(nil), base...), "pcb", "save", "--wait-consistent", "--consistent-timeout-ms", "500"), &out, &errBuf); code == 0 {
+		t.Fatal("expected out-of-range --consistent-timeout-ms to fail")
+	}
+}

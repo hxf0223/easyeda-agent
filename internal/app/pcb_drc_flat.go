@@ -148,44 +148,147 @@ func collectDrcLeaves(node any, out *[]drcFlatViolation) {
 		}
 	case map[string]any:
 		_, hasErrType := n["errorType"]
-		_, hasExplanation := n["explanation"]
-		if hasErrType && hasExplanation {
+		_, isExplMap := n["explanation"].(map[string]any)
+		if hasErrType && isExplMap {
 			*out = append(*out, flattenDrcLeaf(n))
 			return
 		}
 		if hasErrType || n["rule"] != nil {
-			// checkDetailed may return flat violation objects without a nested explanation map.
+			// checkDetailed (V4.1.140+) returns flat violation objects without a nested explanation map.
 			if _, hasList := n["list"]; !hasList {
-				rule := asString(n["errorType"])
-				if rule == "" {
-					rule = asString(n["rule"])
-				}
-				v := drcFlatViolation{
-					Rule:     rule,
-					ObjType:  asString(n["errorObjType"]),
-					RuleName: asString(n["ruleName"]),
-					Net:      asString(n["net"]),
-					Layer:    asString(n["layer"]),
-					Message:  asString(n["message"]),
-					Index:    asString(n["globalIndex"]),
-				}
-				if v.ObjType == "" {
-					v.ObjType = asString(n["objType"])
-				}
-				if pos, ok := n["pos"].(map[string]any); ok {
-					if x, okX := asFloatOK(pos["x"]); okX {
-						if y, okY := asFloatOK(pos["y"]); okY {
-							xm, ym := round2(x*10), round2(y*10)
-							v.X, v.Y = &xm, &ym
-						}
-					}
-				}
-				*out = append(*out, v)
+				*out = append(*out, flattenDetailedDrcLeaf(n))
 				return
 			}
 		}
 		collectDrcLeaves(n["list"], out)
 	}
+}
+
+func drcLayerIDName(id int) string {
+	switch {
+	case id == 1:
+		return "TopLayer"
+	case id == 2:
+		return "BottomLayer"
+	case id == 12:
+		return "Multi-Layer"
+	case id >= 15 && id <= 44:
+		return fmt.Sprintf("Inner%d", id-14)
+	default:
+		return fmt.Sprintf("Layer%d", id)
+	}
+}
+
+// flattenDrcAnyLeaf projects either a classic nested DRC leaf or a flat
+// checkDetailed violation row.
+func flattenDrcAnyLeaf(leaf map[string]any) drcFlatViolation {
+	if _, isExplMap := leaf["explanation"].(map[string]any); isExplMap {
+		return flattenDrcLeaf(leaf)
+	}
+	return flattenDetailedDrcLeaf(leaf)
+}
+
+// flattenDetailedDrcLeaf handles flat violations emitted by V4.1.140+
+// eda.pcb_Drc.checkDetailed({includeGroups:true}) where `position` is already
+// in mil, objects sit in obj1/obj1Type/obj2/obj2Type, layers in layerIds, and
+// clearance/minDistance are mil/10.
+func flattenDetailedDrcLeaf(n map[string]any) drcFlatViolation {
+	rule := asString(n["errorType"])
+	if rule == "" {
+		rule = asString(n["rule"])
+	}
+	obj1 := asString(n["obj1"])
+	obj2 := asString(n["obj2"])
+	obj1Type := asString(n["obj1Type"])
+	obj2Type := asString(n["obj2Type"])
+	objType := asString(n["errorObjType"])
+	if objType == "" {
+		objType = asString(n["objType"])
+	}
+	if objType == "" {
+		switch {
+		case obj1Type != "" && obj2Type != "":
+			objType = obj1Type + " to " + obj2Type
+		case obj1Type != "":
+			objType = obj1Type
+		case obj2Type != "":
+			objType = obj2Type
+		}
+	}
+	layer := asString(n["layer"])
+	if layer == "" {
+		if rawIDs, ok := n["layerIds"].([]any); ok && len(rawIDs) > 0 {
+			names := make([]string, 0, len(rawIDs))
+			for _, raw := range rawIDs {
+				if id, okID := asFloatOK(raw); okID {
+					names = append(names, drcLayerIDName(int(id)))
+				}
+			}
+			layer = strings.Join(names, ",")
+		}
+	}
+	v := drcFlatViolation{
+		Rule:     rule,
+		ObjType:  objType,
+		RuleName: asString(n["ruleName"]),
+		Net:      asString(n["net"]),
+		Layer:    layer,
+		Index:    asString(n["globalIndex"]),
+	}
+	if rawObjs, ok := n["objs"].([]any); ok {
+		for _, o := range rawObjs {
+			if id := asString(o); id != "" {
+				v.Objs = append(v.Objs, id)
+			}
+		}
+	}
+	if len(v.Objs) == 0 {
+		if obj1 != "" {
+			v.Objs = append(v.Objs, obj1)
+		}
+		if obj2 != "" {
+			v.Objs = append(v.Objs, obj2)
+		}
+	}
+	// checkDetailed `position` is already in mil (do NOT multiply by 10).
+	if pos, ok := n["position"].(map[string]any); ok {
+		if x, okX := asFloatOK(pos["x"]); okX {
+			if y, okY := asFloatOK(pos["y"]); okY {
+				xm, ym := round2(x), round2(y)
+				v.X, v.Y = &xm, &ym
+			}
+		}
+	} else if pos, ok := n["pos"].(map[string]any); ok {
+		if x, okX := asFloatOK(pos["x"]); okX {
+			if y, okY := asFloatOK(pos["y"]); okY {
+				xm, ym := round2(x*10), round2(y*10)
+				v.X, v.Y = &xm, &ym
+			}
+		}
+	}
+	msg := asString(n["message"])
+	if msg == "" {
+		expl := asString(n["explanation"])
+		minDist, hasMin := asFloatOK(n["minDistance"])
+		clr, hasClr := asFloatOK(n["clearance"])
+		if hasMin && hasClr {
+			p1 := strings.TrimSpace(obj1Type + " " + obj1)
+			p2 := strings.TrimSpace(obj2Type + " " + obj2)
+			label := expl
+			if label == "" {
+				label = rule
+			}
+			if p1 != "" || p2 != "" {
+				msg = fmt.Sprintf("%s (%s to %s, dist=%.2fmil < rule=%.2fmil)", label, p1, p2, minDist*10, clr*10)
+			} else {
+				msg = fmt.Sprintf("%s (dist=%.2fmil < rule=%.2fmil)", label, minDist*10, clr*10)
+			}
+		} else {
+			msg = expl
+		}
+	}
+	v.Message = msg
+	return v
 }
 
 // flattenDrcLeaf projects one violation leaf into a flat row.

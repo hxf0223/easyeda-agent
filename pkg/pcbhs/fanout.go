@@ -61,11 +61,13 @@ type FanoutConfig struct {
 	TrackViaMM   float64          `json:"trackViaMm,omitempty"`
 	TrackHoleMM  float64          `json:"trackHoleMm,omitempty"`
 	EdgeMM       float64          `json:"edgeMm,omitempty"`
-	KeepoutsMM   [][]Point        `json:"keepoutsMm,omitempty"`
-	PlaneNets    []string         `json:"planeNets,omitempty"`
-	Mask         *MaskModel       `json:"mask,omitempty"`
-	Proofs       *FanoutProofFile `json:"proofs,omitempty"`
-	ProofBaseDir string           `json:"-"`
+	KeepoutsMM    [][]Point        `json:"keepoutsMm,omitempty"`
+	PlaneNets     []string         `json:"planeNets,omitempty"`
+	Nets          []string         `json:"nets,omitempty"`
+	SkipPlaneNets bool             `json:"skipPlaneNets,omitempty"`
+	Mask          *MaskModel       `json:"mask,omitempty"`
+	Proofs        *FanoutProofFile `json:"proofs,omitempty"`
+	ProofBaseDir  string           `json:"-"`
 }
 
 // Validate checks that required fanout dimensions are positive and consistent.
@@ -145,6 +147,7 @@ type FanoutViaResult struct {
 type FanoutGateReport struct {
 	MaskEnvelopes  bool              `json:"maskEnvelopes"`
 	GeometrySHA256 string            `json:"geometrySha256"`
+	SkippedVias    int               `json:"skippedVias,omitempty"`
 	Blocked        int               `json:"blocked"`
 	Review         int               `json:"review"`
 	ByReason       map[string]int    `json:"byReason"`
@@ -342,8 +345,29 @@ func sampleNearCandidates(p Pad, near, far, step, vr, hr float64, bends bool) []
 	return out
 }
 
+func candidateBBox(pts []Point) (float64, float64, float64, float64) {
+	minX, maxX := pts[0].X, pts[0].X
+	minY, maxY := pts[0].Y, pts[0].Y
+	for _, p := range pts[1:] {
+		if p.X < minX {
+			minX = p.X
+		}
+		if p.X > maxX {
+			maxX = p.X
+		}
+		if p.Y < minY {
+			minY = p.Y
+		}
+		if p.Y > maxY {
+			maxY = p.Y
+		}
+	}
+	return minX, minY, maxX, maxY
+}
+
 func fanoutCandidateLegal(b *Board, pad Pad, cand FanoutCandidate, widthMM, drillMM, diamMM float64, cfg FanoutConfig, ignoreIDs map[string]bool) bool {
 	vr, hr, hw := diamMM/2, drillMM/2, widthMM/2
+	cMinX, cMinY, cMaxX, cMaxY := candidateBBox(cand.Points)
 	// Board outline check.
 	if b.Outline.Valid() {
 		ring := b.Outline.Polygon()
@@ -412,6 +436,19 @@ func fanoutCandidateLegal(b *Board, pad Pad, cand FanoutCandidate, widthMM, dril
 				}
 			}
 		}
+		padR := math.Hypot(other.WidthMM, other.HeightMM) / 2
+		maxReach := viaNeed + padR
+		if other.Center.X < cand.XY.X-maxReach || other.Center.X > cand.XY.X+maxReach ||
+			other.Center.Y < cand.XY.Y-maxReach || other.Center.Y > cand.XY.Y+maxReach {
+			if traceNeed <= 0 {
+				continue
+			}
+			tReach := traceNeed + padR
+			if other.Center.X < cMinX-tReach || other.Center.X > cMaxX+tReach ||
+				other.Center.Y < cMinY-tReach || other.Center.Y > cMaxY+tReach {
+				continue
+			}
+		}
 		if PadDistanceToPoint(other, cand.XY) < viaNeed-1e-9 {
 			return false
 		}
@@ -426,14 +463,21 @@ func fanoutCandidateLegal(b *Board, pad Pad, cand FanoutCandidate, widthMM, dril
 			continue
 		}
 		need := hr + v.DrillMM/2 + cfg.HoleHoleMM
+		tNeed := 0.0
 		if !same {
 			need = math.Max(need, vr+v.DiamMM/2+cfg.CopperGapMM)
 			need = math.Max(need, hr+v.DiamMM/2+cfg.HoleCopperMM)
 			need = math.Max(need, vr+v.DrillMM/2+cfg.HoleCopperMM)
-			tNeed := math.Max(hw+v.DiamMM/2+trackVia, hw+v.DrillMM/2+trackHole)
-			if PolylineDistance([]Point{v.Center}, cand.Points) < tNeed-1e-9 {
-				return false
-			}
+			tNeed = math.Max(hw+v.DiamMM/2+trackVia, hw+v.DrillMM/2+trackHole)
+		}
+		if math.Abs(v.Center.X-cand.XY.X) > need && (tNeed <= 0 || v.Center.X < cMinX-tNeed || v.Center.X > cMaxX+tNeed) {
+			continue
+		}
+		if math.Abs(v.Center.Y-cand.XY.Y) > need && (tNeed <= 0 || v.Center.Y < cMinY-tNeed || v.Center.Y > cMaxY+tNeed) {
+			continue
+		}
+		if tNeed > 0 && PolylineDistance([]Point{v.Center}, cand.Points) < tNeed-1e-9 {
+			return false
 		}
 		if Dist(v.Center, cand.XY) < need-1e-9 {
 			return false
@@ -449,14 +493,21 @@ func fanoutCandidateLegal(b *Board, pad Pad, cand FanoutCandidate, widthMM, dril
 		}
 		r := width / 2
 		vNeed := math.Max(vr+r+trackVia, hr+r+trackHole)
-		if PolylineDistance([]Point{cand.XY}, pts) < vNeed-1e-9 {
+		tNeed := 0.0
+		if layer == pad.Layer {
+			tNeed = hw + r + cfg.CopperGapMM
+		}
+		sMinX, sMinY, sMaxX, sMaxY := candidateBBox(pts)
+		nearVia := !(sMaxX < cand.XY.X-vNeed || sMinX > cand.XY.X+vNeed || sMaxY < cand.XY.Y-vNeed || sMinY > cand.XY.Y+vNeed)
+		nearTrace := tNeed > 0 && !(sMaxX < cMinX-tNeed || sMinX > cMaxX+tNeed || sMaxY < cMinY-tNeed || sMinY > cMaxY+tNeed)
+		if !nearVia && !nearTrace {
+			return true
+		}
+		if nearVia && PolylineDistance([]Point{cand.XY}, pts) < vNeed-1e-9 {
 			return false
 		}
-		if layer == pad.Layer {
-			tNeed := hw + r + cfg.CopperGapMM
-			if PolylineDistance(cand.Points, pts) < tNeed-1e-9 {
-				return false
-			}
+		if nearTrace && PolylineDistance(cand.Points, pts) < tNeed-1e-9 {
+			return false
 		}
 		return true
 	}
@@ -674,6 +725,13 @@ func AssessFanoutGate(b *Board, cfg FanoutConfig) (FanoutGateReport, error) {
 		}
 	}
 
+	netFilter := map[string]bool{}
+	for _, n := range cfg.Nets {
+		if n = strings.TrimSpace(n); n != "" {
+			netFilter[n] = true
+		}
+	}
+
 	rep := FanoutGateReport{
 		MaskEnvelopes:  cfg.Mask != nil,
 		GeometrySHA256: token,
@@ -683,6 +741,14 @@ func AssessFanoutGate(b *Board, cfg FanoutConfig) (FanoutGateReport, error) {
 	}
 
 	for _, v := range b.Vias {
+		if len(netFilter) > 0 && !netFilter[v.Net] {
+			rep.SkippedVias++
+			continue
+		}
+		if cfg.SkipPlaneNets && planeNets[v.Net] {
+			rep.SkippedVias++
+			continue
+		}
 		vr, hr := v.DiamMM/2, v.DrillMM/2
 		// Determine which copper layers touch this via (endpoints or mid-trace).
 		layerSet := map[int]bool{}
@@ -785,7 +851,17 @@ func AssessFanoutGate(b *Board, cfg FanoutConfig) (FanoutGateReport, error) {
 			}
 		}
 		sort.Strings(endLabels)
-		row.Ends = strings.Join(endLabels, " ")
+		uniqEnds := make([]string, 0, len(endLabels))
+		for _, lbl := range endLabels {
+			if len(uniqEnds) == 0 || uniqEnds[len(uniqEnds)-1] != lbl {
+				uniqEnds = append(uniqEnds, lbl)
+			}
+		}
+		if len(uniqEnds) > 16 {
+			row.Ends = strings.Join(uniqEnds[:12], " ") + fmt.Sprintf(" ... (+%d more)", len(uniqEnds)-12)
+		} else {
+			row.Ends = strings.Join(uniqEnds, " ")
+		}
 
 		floor := math.Max(cfg.RingGapMM, cfg.DrillGapMM-(v.DiamMM-v.DrillMM)/2)
 		if nearPad != nil {
