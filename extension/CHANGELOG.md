@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [1.29.0-dev.4] - 2026-12-29
+
+- 本地开发版快照（`offline-verified`，待现场复测，非正式对外发布）。
+- 同步上游 `zhoushoujianwork/easyeda-agent` `dev`（`ff7740e7`，合并提交 `c2a504b6`）：
+  - PR #577（`413d8d25`）：`pcb check` 新增 L1/L2/L3 风险分级与 `--drc-evidence`/`--routing-evidence` 校验；`pcb drc --json` 绑定前后快照 `target`/`reloadId`/`pouredDigest`；`stalereads` 记录 PCB 重载凭据；结构化 DFM/PreSim blockers。
+  - PR #578（`d07ea068`）：协商布线按明确圆形焊盘铜面统一计算间距、端点与铺铜检查；`pcb route batch` 读取实测铺铜间距并保留默认下限。
+  - PR #579（`dfbf03c1`）：放宽 Windows DSH 打包安装测试超时并保留失败诊断。
+  - PR #580（`d463fbde`）：协商布线识别多网首孔容量不足并保留部分搜索。
+  - PR #581（`e7a45968`）：原理图紧凑布局按图元区分同位号多单元子件并核对引脚归属。
+  - PR #582（`ff7740e7`）：首孔预留同时检查其他网络引线通道并优先预留可达孔位。
+- 本地兼容融合：
+  - `pcb drc --digest --out-full` 输出与 `riskGrade` 的 `schemaVersion`/`reportKind`/`target`/`targetError` 统一；`pcb check` 在写入 `--out-full`/`--digest` 前完成 `riskGrade` 计算。
+  - `pcb route batch` 保留本地 `ViaD` 实测校验与 4 层纯内电层投影（`ParseEasyEDAWithOptions`），同时并入实测铺铜间距下限 `PourClearance`。
+  - `pcb check` 封装钻孔检查异常/缺测同步记入结构化 `DFM_HOLE_CLEARANCE_INCOMPLETE` blocker，铺铜读取失败分支保留悬空端锚定过滤。
+  - `stalereads.observeReload` 将 `pcb.track.lock` 纳入重载凭据失效条件（保留已验证改锁的 `staleRisk` 豁免）。
+  - 保留 `newClearanceCheckFixtureWithHook` 动态合成 `pcb.footprint.holes` 兜底逻辑，并校准 `TestPcbCheckTargetDriftAndCaptureMismatchAreUnstable` 的 post-snapshot 调用序号（`call == 3`）。
+
 ## [1.29.0-dev.3] - 2026-12-29
 
 - 本地开发版快照（`offline-verified`，待现场复测，非正式对外发布）。
