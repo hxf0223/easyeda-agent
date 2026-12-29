@@ -16,6 +16,8 @@ type RouteLeg struct {
 // RoundedRoute holds a generated tangent 45° route or round-crest tuning trace.
 type RoundedRoute struct {
 	Net        string     `json:"net,omitempty"`
+	Layer      int        `json:"layer,omitempty"`
+	WidthMM    float64    `json:"widthMm,omitempty"`
 	Legs       []RouteLeg `json:"legs"`
 	Centres    []Point    `json:"centres,omitempty"`
 	OffsetMM   float64    `json:"offsetMm"`
@@ -176,6 +178,7 @@ func MakeRounded45(spine []Point, widthMM, radiusMM, offsetMM, straightMM float6
 		}
 	}
 	return RoundedRoute{
+		WidthMM:    widthMM,
 		Legs:       legs,
 		Centres:    centres,
 		OffsetMM:   offsetMM,
@@ -215,6 +218,7 @@ func MakeRoundedPair(spine []Point, widthMM, gapMM, radiusMM, straightMM float64
 // TuneJob defines one single-ended or concentric differential tuning segment.
 type TuneJob struct {
 	Name      string  `json:"name"`
+	Net       string  `json:"net,omitempty"`
 	Layer     int     `json:"layer"`
 	WidthMM   float64 `json:"widthMm"`
 	Start     Point   `json:"start"`
@@ -448,8 +452,8 @@ func FitRoundTune(jobs []TuneJob, pitchesMM, radiiMM []float64, limits TuneLimit
 					break
 				}
 				routes = []RoundedRoute{
-					{Net: job.LeftNet, Legs: lLegs, OffsetMM: off, RadiusMM: r, LengthMM: round6(Dist(job.Start, job.End) + lExtra)},
-					{Net: job.RightNet, Legs: rLegs, OffsetMM: -off, RadiusMM: r, LengthMM: round6(Dist(job.Start, job.End) + lExtra)},
+					{Net: job.LeftNet, Layer: job.Layer, WidthMM: job.WidthMM, Legs: lLegs, OffsetMM: off, RadiusMM: r, LengthMM: round6(Dist(job.Start, job.End) + lExtra)},
+					{Net: job.RightNet, Layer: job.Layer, WidthMM: job.WidthMM, Legs: rLegs, OffsetMM: -off, RadiusMM: r, LengthMM: round6(Dist(job.Start, job.End) + lExtra)},
 				}
 			} else {
 				legs, extra, err := buildRoundTuneLegs(job.Start, job.End, job.WidthMM, r, 0, bestH, side, bestLobes, job.LeadMM)
@@ -457,8 +461,12 @@ func FitRoundTune(jobs []TuneJob, pitchesMM, radiiMM []float64, limits TuneLimit
 					feasible = false
 					break
 				}
+				routeNet := job.Net
+				if routeNet == "" {
+					routeNet = job.Name
+				}
 				routes = []RoundedRoute{
-					{Net: job.Name, Legs: legs, OffsetMM: 0, RadiusMM: r, LengthMM: round6(Dist(job.Start, job.End) + extra)},
+					{Net: routeNet, Layer: job.Layer, WidthMM: job.WidthMM, Legs: legs, OffsetMM: 0, RadiusMM: r, LengthMM: round6(Dist(job.Start, job.End) + extra)},
 				}
 			}
 			items = append(items, TuneJobPlan{

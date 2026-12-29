@@ -63,6 +63,11 @@ staleRisk 或代替 `save → doc reload → fresh readback`。没有已验证�
   `24/12`，已按原坐标/网络/尺寸删除重建恢复；因此本次现场只在恢复后的等价孔上完成新路径验证。
   `pcb.via.modify` 也在同一现场用本分支 daemon/CLI 执行，`verified:true`、`precision:exact`，
   保存重载后尺寸不变。
+- 圆弧锁定同类问题（D-14，EasyEDA 4.1.148）：`pcb.track.lock` 对 `arcs` 同样调用了
+  `toAsync()+reset()`，而 4.1.97~4.1.148 宿主会就地把 `getState_ArcAngle()` 改为起点极角（弧度）
+  而非扫角（度），导致将弧度直接传回 `modify()` 写坏圆弧（如 `arcAngle 4.71238898038469 → 5.456663792110932`）。
+  修复为与 `pcb.line.list` 一致，在 `toAsync()+reset()` 之前捕获原始度制 `arcAngle` 用于
+  `modify()` 补丁与锁定前后几何对比；当前标为 `offline-verified`，待热重载连接器后现场复测。
 
 ## 工程缺陷分诊
 

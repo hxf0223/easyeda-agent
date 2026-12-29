@@ -165,6 +165,7 @@ var (
 	pinControlRe  = regexp.MustCompile(`(?i)^(EN|ENABLE|PG|PGOOD|SENSE|DET|FB|ADC|CS|INT|RST|RESET|NRST|TRIG|GATE|DRV|SW|CTRL|STATUS|SHDN|PD|DIS)(\d+)?$`)
 	truthyRe      = regexp.MustCompile(`(?i)^(yes|true|1|是|y)$`)
 	tokenSplitRe  = regexp.MustCompile(`[_-]+`)
+	ledTokenRe    = regexp.MustCompile(`(?i)^LED\d*$`)
 )
 
 var excludeSuffixTokens = map[string]string{
@@ -174,8 +175,15 @@ var excludeSuffixTokens = map[string]string{
 	"RST": "control", "TRIG": "control", "GATE": "control", "DRV": "control",
 	"SW": "control", "CTRL": "control", "STATUS": "control", "SHDN": "control",
 	"PD": "control", "DIS": "control",
+	"KEY": "control", "BTN": "control", "BUTTON": "control", "IND": "control",
+	"LAMP": "control", "ANODE": "signal", "CATHODE": "signal",
 	"SENSE": "sense", "DET": "sense", "FB": "feedback", "ADC": "sense",
 	"OC": "sense", "OVP": "sense", "UVLO": "sense",
+}
+
+var pinQualifierSuffix = map[string]bool{
+	"A": true, "K": true, "N": true, "L": true, "P": true,
+	"H": true, "R": true, "G": true, "B": true,
 }
 
 // NormalizeValue trims and lowercases a property value.
@@ -406,15 +414,35 @@ func ClassifyNet(name string) NetClassification {
 		return NetClassification{PowerKind: "unknown", Confidence: "low", Basis: []string{"not-matched"}}
 	}
 	tokens := tokenSplitRe.Split(strings.ToUpper(raw), -1)
-	last := ""
-	for i := len(tokens) - 1; i >= 0; i-- {
-		if tokens[i] != "" {
-			last = tokens[i]
-			break
+	parts := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if tok != "" {
+			parts = append(parts, tok)
 		}
+	}
+	last := ""
+	if len(parts) > 0 {
+		last = parts[len(parts)-1]
 	}
 	if kind, excluded := excludeSuffixTokens[last]; excluded {
 		return NetClassification{PowerKind: kind, Confidence: "medium", Basis: []string{"exclude-suffix:" + last}}
+	}
+	if len(parts) >= 2 && (parts[0] == "PWR" || parts[0] == "POWER") {
+		if ledTokenRe.MatchString(parts[1]) {
+			return NetClassification{PowerKind: "signal", Confidence: "medium", Basis: []string{"exclude-indicator:" + parts[1]}}
+		}
+		if parts[1] == "ON" || parts[1] == "OFF" || parts[1] == "STAT" {
+			return NetClassification{PowerKind: "control", Confidence: "medium", Basis: []string{"exclude-control:" + parts[1]}}
+		}
+	}
+	if len(parts) >= 3 && (pinQualifierSuffix[last] || digitsOnlyRe.MatchString(last)) {
+		prev := parts[len(parts)-2]
+		if ledTokenRe.MatchString(prev) {
+			return NetClassification{PowerKind: "signal", Confidence: "medium", Basis: []string{"exclude-token:" + prev}}
+		}
+		if kind, excluded := excludeSuffixTokens[prev]; excluded {
+			return NetClassification{PowerKind: kind, Confidence: "medium", Basis: []string{"exclude-token:" + prev}}
+		}
 	}
 	if refNetRe.MatchString(raw) {
 		return NetClassification{IsPower: true, PowerKind: "reference", Confidence: "medium", Basis: []string{"power:reference"}}

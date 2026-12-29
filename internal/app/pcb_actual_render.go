@@ -143,9 +143,21 @@ func preparePCBActualDrawing(raw []byte, side string) (*pcbActualDrawing, error)
 	}
 	// Reject solve/model/report envelopes instead of treating their zero-value
 	// fields as an empty readback. Capture time is a required observation marker.
-	for _, key := range []string{"candidate", "candidates", "baseSemanticHash", "moveReasons", "stackup", "board"} {
+	for _, key := range []string{"candidate", "candidates", "baseSemanticHash", "moveReasons", "board", "schemaVersion"} {
 		if _, exists := fields[key]; exists {
 			return nil, fmt.Errorf("actual render requires a pcb dump readback, not a candidate/model/report (%s)", key)
+		}
+	}
+	if rawStackup, exists := fields["stackup"]; exists && !bytes.Equal(bytes.TrimSpace(rawStackup), []byte("null")) {
+		var stackupFields map[string]json.RawMessage
+		if err := json.Unmarshal(rawStackup, &stackupFields); err != nil {
+			return nil, fmt.Errorf("actual render requires a pcb dump readback, not a candidate/model/report (stackup)")
+		}
+		_, hasModelCopper := stackupFields["copper"]
+		_, hasDumpCount := stackupFields["copperLayerCount"]
+		_, hasDumpLayers := stackupFields["layers"]
+		if hasModelCopper || (!hasDumpCount && !hasDumpLayers) {
+			return nil, fmt.Errorf("actual render requires a pcb dump readback, not a candidate/model/report (stackup)")
 		}
 	}
 	if _, exists := fields["components"]; !exists {

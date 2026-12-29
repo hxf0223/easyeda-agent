@@ -376,3 +376,46 @@ func TestPcbHsAdapter_SkipsNonCopperFillsAndBindsDocumentUUID(t *testing.T) {
 		}
 	}
 }
+
+func TestPcbHsCLI_RoundTuneJobNetPlaybook(t *testing.T) {
+	dir := t.TempDir()
+	specPath := writeTempJSON(t, dir, "tune-single.json", map[string]any{
+		"mode":      "tune",
+		"pitchesMm": []float64{0.90},
+		"radiiMm":   []float64{0.45},
+		"limits":    map[string]any{"maxHeightMm": 2.5, "minGapMm": 0.20, "preferredMm": 1.3},
+		"jobs": []map[string]any{{
+			"name": "usb_dp_tune", "net": "USB_DP", "layer": 2, "widthMm": 0.24,
+			"start": map[string]float64{"x": 0, "y": 0}, "end": map[string]float64{"x": 10, "y": 0},
+			"extraMm": 2.0, "side": 1, "leadMm": 0.8, "tailMm": 0.8,
+		}},
+	})
+	pbPath := filepath.Join(dir, "tune-single.pb.json")
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"pcb", "hs", "round", "--from", specPath, "--playbook", pbPath, "--json"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	loadedPB, _, err := loadPlaybook(pbPath)
+	if err != nil {
+		t.Fatalf("loadPlaybook failed: %v", err)
+	}
+	if errs := preflight(loadedPB, loadedPB.Vars); len(errs) != 0 {
+		t.Fatalf("preflight failed: %v", errs)
+	}
+	if len(loadedPB.Steps) == 0 {
+		t.Fatal("expected generated playbook steps")
+	}
+	wantWidth := round4Mil(0.24)
+	for _, st := range loadedPB.Steps {
+		if got := st.Payload["net"]; got != "USB_DP" {
+			t.Fatalf("step %s net=%v, want USB_DP", st.ID, got)
+		}
+		if got := st.Payload["layer"]; got != float64(2) {
+			t.Fatalf("step %s layer=%v, want 2", st.ID, got)
+		}
+		if got, ok := st.Payload["lineWidth"].(float64); !ok || math.Abs(got-wantWidth) > 1e-6 {
+			t.Fatalf("step %s lineWidth=%v, want %v", st.ID, st.Payload["lineWidth"], wantWidth)
+		}
+	}
+}

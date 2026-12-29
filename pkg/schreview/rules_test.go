@@ -635,3 +635,50 @@ func TestR012BuiltInCapCeramicResonator(t *testing.T) {
 		}
 	}
 }
+
+func TestR013AndR025_PowerLedIntermediateNetNotMisclassified(t *testing.T) {
+	comps := []Component{
+		{UID: "r5", Designator: "R5", Category: "resistor", RawValue: strPtr("1k"), Pins: []Pin{
+			{Number: "1", Name: "1", Net: "3V3"},
+			{Number: "2", Name: "2", Net: "PWR_LED_A"},
+		}},
+		{UID: "led1", Designator: "LED1", Category: "led", Pins: []Pin{
+			{Number: "1", Name: "A", Net: "PWR_LED_A"},
+			{Number: "2", Name: "K", Net: "GND"},
+		}},
+		// Negative control: LED2 tied directly between 3V3 and GND must still trigger P1 R013.
+		{UID: "led2", Designator: "LED2", Category: "led", Pins: []Pin{
+			{Number: "1", Name: "A", Net: "3V3"},
+			{Number: "2", Name: "K", Net: "GND"},
+		}},
+	}
+	m := buildTestModel(comps, nil, nil, false)
+	res := LintModel(m, LintOptions{Mode: "strict"})
+
+	r013Flagged := map[string]bool{}
+	r025Nets := map[string]bool{}
+	for _, fd := range res.Findings {
+		if fd.RuleID == "R013" {
+			for _, d := range fd.Location.Designators {
+				r013Flagged[d] = true
+			}
+		}
+		if fd.RuleID == "R025" {
+			for _, n := range fd.Location.Nets {
+				r025Nets[n] = true
+			}
+		}
+	}
+	if r013Flagged["LED1"] {
+		t.Fatalf("LED1 with series R5 through PWR_LED_A must not trigger R013, flagged=%v", r013Flagged)
+	}
+	if !r013Flagged["LED2"] {
+		t.Fatalf("LED2 without series resistor must still trigger R013, flagged=%v", r013Flagged)
+	}
+	if r025Nets["PWR_LED_A"] {
+		t.Fatalf("PWR_LED_A must not trigger R025, r025Nets=%v", r025Nets)
+	}
+	if !r025Nets["3V3"] {
+		t.Fatalf("real power rail 3V3 must still trigger R025, r025Nets=%v", r025Nets)
+	}
+}

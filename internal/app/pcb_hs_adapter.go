@@ -424,10 +424,18 @@ func round4Mil(mm float64) float64 {
 // roundedLegsToPlaybook converts mm RouteLegs back into mil pcb.line.create /
 // pcb.arc.create steps in the strict `easyeda apply` playbook format.
 func roundedLegsToPlaybook(routes []pcbhs.RoundedRoute, layer int, widthMM float64) playbook {
-	widthMil := round4Mil(widthMM)
 	var steps []playbookStep
 	idx := 0
 	for _, r := range routes {
+		routeLayer := r.Layer
+		if routeLayer == 0 {
+			routeLayer = layer
+		}
+		routeWidthMM := r.WidthMM
+		if routeWidthMM <= 0 {
+			routeWidthMM = widthMM
+		}
+		routeWidthMil := round4Mil(routeWidthMM)
 		for _, leg := range r.Legs {
 			idx++
 			id := fmt.Sprintf("hs-%03d", idx)
@@ -437,8 +445,8 @@ func roundedLegsToPlaybook(routes []pcbhs.RoundedRoute, layer int, widthMM float
 					Action: "pcb.line.create",
 					Payload: map[string]any{
 						"net":       r.Net,
-						"layer":     layer,
-						"lineWidth": widthMil,
+						"layer":     routeLayer,
+						"lineWidth": routeWidthMil,
 						"startX":    round4Mil(leg.Start.X),
 						"startY":    round4Mil(leg.Start.Y),
 						"endX":      round4Mil(leg.End.X),
@@ -451,8 +459,8 @@ func roundedLegsToPlaybook(routes []pcbhs.RoundedRoute, layer int, widthMM float
 					Action: "pcb.arc.create",
 					Payload: map[string]any{
 						"net":       r.Net,
-						"layer":     layer,
-						"lineWidth": widthMil,
+						"layer":     routeLayer,
+						"lineWidth": routeWidthMil,
 						"startX":    round4Mil(leg.Start.X),
 						"startY":    round4Mil(leg.Start.Y),
 						"endX":      round4Mil(leg.End.X),

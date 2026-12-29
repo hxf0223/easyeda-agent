@@ -12654,7 +12654,7 @@ export function importConfirmStepSource(
 export async function clickImportConfirm(timeoutMs: number, clock = {
 	now: () => Date.now(),
 	pause: sleep,
-}, landed?: () => Promise<boolean>): Promise<string> {
+}, landed?: () => Promise<boolean>, directReady?: () => Promise<boolean>): Promise<string> {
 	const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor as {
 		new (body: string): () => Promise<unknown>;
 	};
@@ -12680,6 +12680,7 @@ export async function clickImportConfirm(timeoutMs: number, clock = {
 			return 'dialog-open';
 		}
 		if (r === 'no-button') return 'no-button';
+		if (directReady && await directReady()) return 'no-dialog';
 		await clock.pause(250);
 	}
 	return 'no-dialog';
@@ -12759,11 +12760,18 @@ const pcbImportChanges: Handler = async (payload) => {
 	// queue on the live board). So: fire it WITHOUT awaiting, click 应用修改
 	// concurrently, and cap the wait — the component-count delta below is the
 	// ground truth either way.
+	let importResolved: boolean | undefined;
 	const importPromise: Promise<boolean> = eda.pcb_Document.importChanges(schematicUuid)
-		.catch(() => false);
+		.then(ok => { importResolved = ok; return ok; })
+		.catch(() => { importResolved = false; return false; });
 	let confirmOutcome = 'skipped';
 	if (autoConfirm) {
-		confirmOutcome = await clickImportConfirm(8_000, undefined, inventoryChanged);
+		confirmOutcome = await clickImportConfirm(
+			8_000,
+			undefined,
+			inventoryChanged,
+			async () => importResolved === true && await inventoryChanged(),
+		);
 	}
 	let imported: boolean | undefined;
 	let apiTimedOut = false;
@@ -12780,6 +12788,12 @@ const pcbImportChanges: Handler = async (payload) => {
 	// counted 1 immediately, 20 a few seconds later) — poll until the count is
 	// stable across two reads before reporting it as ground truth.
 	let componentsAfter = await countComponents();
+	let inventoryAfter = await inventorySignature();
+	const hasInventoryChange = (count: number, sig: string | undefined): boolean =>
+		componentsBefore >= 0 && count >= 0
+		&& (count !== componentsBefore
+			|| (inventoryBefore !== undefined && sig !== undefined && sig !== inventoryBefore));
+	let directSettled = false;
 	if (confirmOutcome === 'applied') {
 		const settleBy = Date.now() + 10_000;
 		while (Date.now() < settleBy) {
@@ -12789,6 +12803,23 @@ const pcbImportChanges: Handler = async (payload) => {
 			// add or remove parts); removals used to wait out the full 10s.
 			if (again === componentsAfter && again !== componentsBefore) break;
 			componentsAfter = again;
+		}
+		inventoryAfter = await inventorySignature();
+	}
+	else if (confirmOutcome === 'no-dialog' && imported === true && !apiTimedOut
+		&& hasInventoryChange(componentsAfter, inventoryAfter)) {
+		const settleBy = Date.now() + 10_000;
+		while (Date.now() < settleBy) {
+			await sleep(1_000);
+			const againCount = await countComponents();
+			const againSig = await inventorySignature();
+			if (againCount === componentsAfter && againSig === inventoryAfter
+				&& againSig !== undefined && hasInventoryChange(againCount, againSig)) {
+				directSettled = true;
+				break;
+			}
+			componentsAfter = againCount;
+			inventoryAfter = againSig;
 		}
 	}
 	let duplicateUniqueIds: ReturnType<typeof pcbImportDuplicateIdentities> = [];
@@ -12806,8 +12837,15 @@ const pcbImportChanges: Handler = async (payload) => {
 	// An already-synced board raises no 确认导入信息 dialog and importChanges resolves
 	// true at once; with the inventory unchanged that is a verified no-op, not a
 	// partial import (live 2026-10-14: re-import after sync exited 1 as "not verified").
-	const noChanges = imported === true && confirmOutcome === 'no-dialog' && componentsAfter === componentsBefore;
-	const verified = imported === true && (confirmOutcome === 'applied' || noChanges) && identityInventoryAvailable
+	// On host 4.1.148, importChanges can also land parts directly without opening a
+	// confirmation dialog; verify only when the API resolved cleanly (no timeout),
+	// inventory changed and stabilized across two reads, and identities are clean.
+	const inventoryDidChange = hasInventoryChange(componentsAfter, inventoryAfter);
+	const noChanges = imported === true && !apiTimedOut && confirmOutcome === 'no-dialog'
+		&& componentsBefore >= 0 && componentsAfter === componentsBefore && !inventoryDidChange;
+	const directApplied = imported === true && !apiTimedOut && confirmOutcome === 'no-dialog'
+		&& inventoryDidChange && directSettled;
+	const verified = imported === true && (confirmOutcome === 'applied' || noChanges || directApplied) && identityInventoryAvailable
 		&& duplicateUniqueIds.length === 0 && componentsAfter >= 0;
 	const partial = !verified && (imported === true || confirmOutcome === 'dialog-open');
 	if (verified && recomputeRatline) {
@@ -12823,6 +12861,7 @@ const pcbImportChanges: Handler = async (payload) => {
 			// still closing (background tab), not by the modal disappearing.
 			...(dialogLagged && confirmOutcome === 'applied' ? { dialogLagged: true } : {}),
 			noChanges,
+			directApplied,
 			apiTimedOut,
 			componentsBefore,
 			componentsAfter,
@@ -16584,7 +16623,20 @@ const pcbLockApi = (kind: PcbLockKind): {
 	}
 };
 
-function pcbLockGeometry(kind: PcbLockKind, p: PcbLockPrimitive): PcbLockGeometry | null {
+// Host 4.1.97+ quirk (also handled in pcbLineList): toAsync().reset() mutates
+// an arc primitive in-place so getState_ArcAngle() returns the start polar angle
+// in radians instead of the sweep angle in degrees. Read the display sweep angle
+// BEFORE calling precisePcbPrimitive().
+function readRawArcAngle(p: PcbLockPrimitive): number | undefined {
+	if (typeof p.getState_ArcAngle !== 'function') return undefined;
+	try {
+		const value = p.getState_ArcAngle();
+		return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+	}
+	catch { return undefined; }
+}
+
+function pcbLockGeometry(kind: PcbLockKind, p: PcbLockPrimitive, rawArcAngle?: number): PcbLockGeometry | null {
 	const field = (getter: (() => unknown) | undefined): number | string | null => {
 		if (typeof getter !== 'function') return null;
 		try {
@@ -16606,7 +16658,7 @@ function pcbLockGeometry(kind: PcbLockKind, p: PcbLockPrimitive): PcbLockGeometr
 			? [
 				['startX', p.getState_StartX], ['startY', p.getState_StartY],
 				['endX', p.getState_EndX], ['endY', p.getState_EndY],
-				['arcAngle', p.getState_ArcAngle], ['lineWidth', p.getState_LineWidth],
+				['arcAngle', rawArcAngle !== undefined ? () => rawArcAngle : p.getState_ArcAngle], ['lineWidth', p.getState_LineWidth],
 			]
 			: kind === 'vias'
 				? [
@@ -16633,7 +16685,7 @@ function pcbLockGeometry(kind: PcbLockKind, p: PcbLockPrimitive): PcbLockGeometr
  * 24.0199/12.01 via as 24/12. Sending the precise geometry back explicitly is
  * what keeps the lock write dimension-preserving.
  */
-function pcbLockPatch(kind: PcbLockKind, p: PcbLockPrimitive, locked: boolean): Record<string, unknown> {
+function pcbLockPatch(kind: PcbLockKind, p: PcbLockPrimitive, locked: boolean, rawArcAngle?: number): Record<string, unknown> {
 	const patch: Record<string, unknown> = { primitiveLock: locked };
 	const put = (key: string, value: unknown) => { if (value !== undefined) patch[key] = value; };
 	const call = (getter: (() => unknown) | undefined): unknown => {
@@ -16658,7 +16710,7 @@ function pcbLockPatch(kind: PcbLockKind, p: PcbLockPrimitive, locked: boolean): 
 		put('endX', call(p.getState_EndX));
 		put('endY', call(p.getState_EndY));
 		put('lineWidth', call(p.getState_LineWidth));
-		if (kind === 'arcs') put('arcAngle', call(p.getState_ArcAngle));
+		if (kind === 'arcs') put('arcAngle', rawArcAngle !== undefined ? rawArcAngle : call(p.getState_ArcAngle));
 		return patch;
 	}
 	put('complexPolygon', call(p.getState_ComplexPolygon));
@@ -16733,24 +16785,26 @@ const pcbTrackLock: Handler = async (payload) => {
 				// patch rewrote 24.0199/12.01 as 24/12). Require an exact pre-read and
 				// send every geometry field back explicitly; without it, refuse rather
 				// than risk corrupting persisted dimensions.
+				const beforeRawArcAngle = kind === 'arcs' ? readRawArcAngle(p) : undefined;
 				const before = await precisePcbPrimitive(p);
 				if (!before) {
 					failures.push(`${kind} ${pid}: precise geometry readback unavailable; refusing the lock write because the host would round it`);
 					continue;
 				}
-				const beforeGeometry = pcbLockGeometry(kind, before);
+				const beforeGeometry = pcbLockGeometry(kind, before, beforeRawArcAngle);
 				if (!beforeGeometry) {
 					failures.push(`${kind} ${pid}: geometry is unreadable; refusing the lock write`);
 					continue;
 				}
-				await api.modify(pid, pcbLockPatch(kind, before, locked));
+				await api.modify(pid, pcbLockPatch(kind, before, locked, beforeRawArcAngle));
 				const fresh = await api.get(pid);
 				if (!fresh || fresh.getState_PrimitiveId() !== pid || fresh.getState_PrimitiveLock() !== locked) {
 					failures.push(`${kind} ${pid}: host did not apply the lock write`);
 					continue;
 				}
+				const afterRawArcAngle = kind === 'arcs' ? readRawArcAngle(fresh) : undefined;
 				const after = await precisePcbPrimitive(fresh);
-				const afterGeometry = after ? pcbLockGeometry(kind, after) : null;
+				const afterGeometry = after ? pcbLockGeometry(kind, after, afterRawArcAngle) : null;
 				if (!afterGeometry) {
 					unverified.push(`${kind} ${pid}: precise geometry readback unavailable after the lock write`);
 				}

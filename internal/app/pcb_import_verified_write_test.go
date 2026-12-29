@@ -128,3 +128,22 @@ func TestPCBImportAcceptsConfirmedVerifiedResult(t *testing.T) {
 		t.Fatalf("lost success result: %s", out.String())
 	}
 }
+
+func TestPCBImportAcceptsVerifiedDirectApplyResult(t *testing.T) {
+	cfg, _, cleanup := newAutolayoutTestDaemon(t, func(_ int, _ autolayoutTestCall) string {
+		return `{"ok":true,"result":{"imported":true,"confirm":"no-dialog","noChanges":false,"directApplied":true,"verified":true,"partial":false}}`
+	})
+	defer cleanup()
+	var out, stderr bytes.Buffer
+	cmd := newPcbCmd(cfg, &out, &stderr)
+	cmd.SetArgs([]string{"import-changes", "--window", "w1", "--no-sync-attrs", "--no-sync-designators"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(out.Bytes(), []byte(`"directApplied":true`)) {
+		t.Fatalf("lost directApplied result: %s", out.String())
+	}
+	if !strings.Contains(stderr.String(), "直导变更已核验") {
+		t.Fatalf("expected direct apply notice, got stderr=%q", stderr.String())
+	}
+}

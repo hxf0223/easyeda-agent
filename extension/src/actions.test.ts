@@ -4979,7 +4979,7 @@ for (const mode of ['delayed', 'never-closes', 'lagged-close', 'no-button', 'dup
 }
 
 for (const grew of [false, true]) {
-	test(`PCB import with no dialog is a verified no-op only when the inventory is unchanged: grew=${grew}`, async t => {
+	test(`PCB import with no dialog verifies unchanged no-op or settled direct apply: grew=${grew}`, async t => {
 		const g = globalThis as any, previousDocument = g.document, previousEda = g.eda;
 		t.after(() => { g.document = previousDocument; g.eda = previousEda; });
 		let now = 0, ratlines = 0, reads = 0;
@@ -4991,14 +4991,62 @@ for (const grew of [false, true]) {
 		const part = (id: string) => ({ getState_PrimitiveId: () => id, getState_UniqueId: () => `u-${id}` });
 		g.eda = {
 			dmt_Board: { getCurrentBoardInfo: async () => ({ name: 'board', schematic: { uuid: 'sch' }, pcb: { uuid: 'pcb' } }) },
-			pcb_PrimitiveComponent: { getAll: async () => (grew && reads++ > 0) ? [part('a'), part('b')] : [part('a')] },
+			// First two reads are componentsBefore + inventoryBefore; subsequent reads reflect the landed parts.
+			pcb_PrimitiveComponent: { getAll: async () => (grew && reads++ >= 2) ? [part('a'), part('b')] : [part('a')] },
 			pcb_Document: { importChanges: async () => true, startCalculatingRatline: async () => { ratlines++; return true; } },
 		};
 		const result: any = (await runAction('pcb.import_changes', {})).result;
 		assert.equal(result.confirm, 'no-dialog');
 		assert.equal(result.noChanges, !grew);
-		assert.equal(result.verified, !grew, 'an unchanged inventory without a dialog is already in sync');
-		assert.equal(result.partial, grew, 'parts appearing without a dialog stay unverified');
+		assert.equal(result.directApplied, grew);
+		assert.equal(result.verified, true);
+		assert.equal(result.partial, false);
+		assert.equal(ratlines, 1);
+	});
+}
+
+for (const mode of ['api-timeout', 'duplicates', 'unreadable-identities', 'unstable-settle']) {
+	test(`PCB direct import without dialog stays unverified on ${mode}`, async t => {
+		const g = globalThis as any, previousDocument = g.document, previousEda = g.eda;
+		t.after(() => { g.document = previousDocument; g.eda = previousEda; });
+		let now = 0, ratlines = 0, reads = 0;
+		t.mock.method(Date, 'now', () => now);
+		t.mock.method(globalThis, 'setTimeout', (callback: () => void, ms: number) => {
+			return setImmediate(() => { now += ms; callback(); }) as unknown as ReturnType<typeof setTimeout>;
+		});
+		g.document = { querySelectorAll: () => [] };
+		const part = (id: string, uid = `u-${id}`) => ({
+			getState_PrimitiveId: () => id,
+			getState_UniqueId: () => {
+				if (mode === 'unreadable-identities' && reads > 2) throw new Error('read failed');
+				return uid;
+			},
+		});
+		g.eda = {
+			dmt_Board: { getCurrentBoardInfo: async () => ({ name: 'board', schematic: { uuid: 'sch' }, pcb: { uuid: 'pcb' } }) },
+			pcb_PrimitiveComponent: {
+				getAll: async () => {
+					const i = reads++;
+					if (i < 2) return [part('a')];
+					if (mode === 'unstable-settle') return Array.from({ length: i }, (_, idx) => part(`p${idx}`));
+					if (mode === 'duplicates') return [part('a', 'dup'), part('b', 'dup')];
+					return [part('a'), part('b')];
+				},
+			},
+			pcb_Document: {
+				importChanges: () => mode === 'api-timeout' ? new Promise<boolean>(() => {}) : Promise.resolve(true),
+				startCalculatingRatline: async () => { ratlines++; return true; },
+			},
+		};
+		const result: any = (await runAction('pcb.import_changes', {})).result;
+		assert.equal(result.confirm, 'no-dialog');
+		assert.equal(result.verified, false);
+		assert.equal(result.partial, mode !== 'api-timeout');
+		assert.equal(ratlines, 0);
+		if (mode === 'api-timeout' || mode === 'unstable-settle') assert.equal(result.directApplied, false);
+		if (mode === 'api-timeout') assert.equal(result.apiTimedOut, true);
+		if (mode === 'duplicates') assert.deepEqual(result.duplicateUniqueIds, [{ uniqueId: 'dup', primitiveIds: ['a', 'b'] }]);
+		if (mode === 'unreadable-identities') assert.equal(result.identityInventoryAvailable, false);
 	});
 }
 
@@ -5839,6 +5887,117 @@ test('pcb.line.list precise read keeps raw arc sweep when reset mutates angle to
 		assert.equal(res.result.arcs[0].lineWidth, 5.01);
 		assert.equal(res.result.precision, 'exact');
 		assert.equal(res.result.precise, true);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.track.lock preserves arc sweep angle in degrees when reset() mutates getState_ArcAngle to radians', async () => {
+	const state = { arcAngle: 90, lineWidth: 9.45, locked: false };
+	const patches: Array<Record<string, unknown>> = [];
+	const makeArc = () => {
+		let curAngle = state.arcAngle;
+		let curWidth = Math.round(state.lineWidth * 10) / 10; // display grid 9.5
+		const prim: any = {
+			getState_PrimitiveId: () => 'a41148',
+			getState_Net: () => 'USB_DP',
+			getState_Layer: () => 1,
+			getState_StartX: () => 800,
+			getState_StartY: () => 660,
+			getState_EndX: () => 840,
+			getState_EndY: () => 700,
+			getState_ArcAngle: () => curAngle,
+			getState_LineWidth: () => curWidth,
+			getState_PrimitiveLock: () => state.locked,
+		};
+		prim.toAsync = () => prim;
+		// Host 4.1.97~4.1.148 quirk: reset() mutates the same object in-place so
+		// getState_ArcAngle() returns start polar angle in radians (3π/2 = 270°)
+		// while width becomes exact (9.45).
+		prim.reset = async () => {
+			curAngle = 4.71238898038469;
+			curWidth = state.lineWidth;
+			return prim;
+		};
+		return prim;
+	};
+	(globalThis as any).eda = {
+		pcb_PrimitiveLine: { getAll: async () => [] },
+		pcb_PrimitiveVia: { getAll: async () => [] },
+		pcb_PrimitiveFill: { getAll: async () => [] },
+		pcb_PrimitiveArc: {
+			getAll: async () => [makeArc()],
+			get: async (id: string) => id === 'a41148' ? makeArc() : undefined,
+			modify: async (_id: string, patch: Record<string, unknown>) => {
+				patches.push(patch);
+				if (typeof patch.arcAngle === 'number') state.arcAngle = patch.arcAngle;
+				if (typeof patch.lineWidth === 'number') state.lineWidth = patch.lineWidth;
+				if (typeof patch.primitiveLock === 'boolean') state.locked = patch.primitiveLock;
+				return makeArc();
+			},
+		},
+	};
+	try {
+		const res: any = await runAction('pcb.track.lock', { net: 'USB_DP', locked: true });
+		assert.equal(patches.length, 1);
+		assert.equal(patches[0].arcAngle, 90, 'must send raw sweep degrees, not reset() radians');
+		assert.equal(patches[0].lineWidth, 9.45, 'must still send exact width from reset()');
+		assert.equal(patches[0].primitiveLock, true);
+		assert.equal(res.result.counts.arcs, 1);
+		assert.equal(res.result.verified, true);
+		assert.equal(res.result.geometryVerified, true);
+		assert.deepEqual(res.result.geometryChanged, []);
+		assert.equal(state.arcAngle, 90);
+		assert.equal(state.lineWidth, 9.45);
+		assert.equal(state.locked, true);
+	}
+	finally { delete (globalThis as any).eda; }
+});
+
+test('pcb.track.lock detects host arcAngle corruption even when reset() mutates angle to radians', async () => {
+	const state = { arcAngle: 90, lineWidth: 9.45, locked: false };
+	const makeArc = () => {
+		let curAngle = state.arcAngle;
+		let curWidth = state.lineWidth;
+		const prim: any = {
+			getState_PrimitiveId: () => 'a41148',
+			getState_Net: () => 'USB_DP',
+			getState_Layer: () => 1,
+			getState_StartX: () => 800,
+			getState_StartY: () => 660,
+			getState_EndX: () => 840,
+			getState_EndY: () => 700,
+			getState_ArcAngle: () => curAngle,
+			getState_LineWidth: () => curWidth,
+			getState_PrimitiveLock: () => state.locked,
+		};
+		prim.toAsync = () => prim;
+		prim.reset = async () => {
+			curAngle = 4.71238898038469;
+			curWidth = state.lineWidth;
+			return prim;
+		};
+		return prim;
+	};
+	(globalThis as any).eda = {
+		pcb_PrimitiveLine: { getAll: async () => [] },
+		pcb_PrimitiveVia: { getAll: async () => [] },
+		pcb_PrimitiveFill: { getAll: async () => [] },
+		pcb_PrimitiveArc: {
+			getAll: async () => [makeArc()],
+			get: async (id: string) => id === 'a41148' ? makeArc() : undefined,
+			modify: async (_id: string, patch: Record<string, unknown>) => {
+				state.arcAngle = 45; // simulate host corrupting sweep angle
+				if (typeof patch.primitiveLock === 'boolean') state.locked = patch.primitiveLock;
+				return makeArc();
+			},
+		},
+	};
+	try {
+		const res: any = await runAction('pcb.track.lock', { net: 'USB_DP', locked: true });
+		assert.equal(res.result.verified, false);
+		assert.equal(res.result.geometryVerified, false);
+		assert.equal(res.result.geometryChanged.length, 1);
+		assert.match(res.result.geometryChanged[0], /arcAngle 90 → 45/);
 	}
 	finally { delete (globalThis as any).eda; }
 });

@@ -108,9 +108,19 @@ func TestClassifyChineseLibraryAndTopologyRefinements(t *testing.T) {
 	}
 	for _, tc := range cases {
 		if tc.name == "en-net-not-power" {
-			for _, n := range []string{"VCC_EN", "VDD_PG", "VOUT_FB"} {
+			for _, n := range []string{
+				"VCC_EN", "VDD_PG", "VOUT_FB",
+				"PWR_LED_A", "PWR_LED_K", "PWR_LED", "PWR_LED1", "POWER_LED",
+				"PWR_KEY", "PWR_KEY_N", "PWR_BTN", "PWR_IND",
+				"3V3_LED_A", "5V_LED_K", "VCC_EN_N", "VDD_PG_N",
+			} {
 				if ClassifyNet(n).IsPower {
-					t.Fatalf("net %s must not classify as power", n)
+					t.Fatalf("net %s must not classify as power: %+v", n, ClassifyNet(n))
+				}
+			}
+			for _, n := range []string{"3V3", "3V3_A", "VDD_A", "VDDA", "VLED", "PWR_5V", "PWR_3V3", "5V_LED"} {
+				if !ClassifyNet(n).IsPower {
+					t.Fatalf("net %s must stay classified as power: %+v", n, ClassifyNet(n))
 				}
 			}
 			continue

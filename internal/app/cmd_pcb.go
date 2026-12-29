@@ -1025,9 +1025,12 @@ write that resets them. Disable with --no-sync-designators.`,
 				// An already-synced board raises no dialog; the connector verifies that
 				// no-op (noChanges) — nothing landed and nothing needs to.
 				noChanges, _ := res.Result["noChanges"].(bool)
-				landed := imported && confirmState == "applied"
+				directApplied, _ := res.Result["directApplied"].(bool)
+				landed := imported && (confirmState == "applied" || (confirmState == "no-dialog" && directApplied))
 				if noChanges && confirmState == "no-dialog" {
 					fmt.Fprintln(stderr, "✓ 原理图与 PCB 已同步，无需导入（no-dialog，器件清单未变）")
+				} else if directApplied && confirmState == "no-dialog" {
+					fmt.Fprintln(stderr, "✓ 原理图变更已直接导入 PCB（no-dialog，直导变更已核验）")
 				} else if imported && !landed {
 					fmt.Fprintf(stderr, "⚠ import resolved but the apply was NOT confirmed (confirm=%s) — expected 应用修改 / Apply Changes; stop and inspect the dialog/readback, then fix the typed import handler before retrying\n", confirmState)
 				}

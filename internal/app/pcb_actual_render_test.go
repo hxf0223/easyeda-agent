@@ -478,3 +478,49 @@ func TestPCBActualRenderFreeStringHangsBelowAnchor(t *testing.T) {
 		t.Fatal("designator baseline changed")
 	}
 }
+
+func TestPCBActualRenderAcceptsDumpStackupAndRejectsModelStackup(t *testing.T) {
+	var m map[string]any
+	if err := json.Unmarshal(actualRenderFixture(t), &m); err != nil {
+		t.Fatal(err)
+	}
+	m["stackup"] = map[string]any{
+		"copperLayerCount": 4,
+		"layers": []any{
+			map[string]any{"id": 1, "name": "Top Layer", "type": "TOP"},
+			map[string]any{"id": 15, "name": "Inner1", "type": "SIGNAL"},
+			map[string]any{"id": 16, "name": "Inner2", "type": "SIGNAL"},
+			map[string]any{"id": 2, "name": "Bottom Layer", "type": "BOTTOM"},
+		},
+		"source": "pcb.layers.list",
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := renderPCBActualSVG(&out, raw, "both"); err != nil {
+		t.Fatalf("modern pcb dump with stackup must render: %v", err)
+	}
+	_, meta := actualSVGElements(t, out.Bytes())
+	if meta.SourceSHA256 != sha256String(raw) {
+		t.Fatalf("metadata sourceSha256 mismatch: got %s want %s", meta.SourceSHA256, sha256String(raw))
+	}
+
+	// Model-style stackup with copper array must still be rejected.
+	m["stackup"] = map[string]any{"copper": []any{map[string]any{"id": 1, "role": "signal"}}}
+	rawModel, _ := json.Marshal(m)
+	out.Reset()
+	if err := renderPCBActualSVG(&out, rawModel, "top"); err == nil {
+		t.Fatal("expected pcbmodel stackup to be rejected")
+	}
+
+	// pcbmodel.Board schemaVersion marker must be rejected even with dump-like stackup.
+	m["stackup"] = map[string]any{"copperLayerCount": 2, "layers": []any{}}
+	m["schemaVersion"] = 1
+	rawSchema, _ := json.Marshal(m)
+	out.Reset()
+	if err := renderPCBActualSVG(&out, rawSchema, "top"); err == nil {
+		t.Fatal("expected schemaVersion envelope to be rejected")
+	}
+}

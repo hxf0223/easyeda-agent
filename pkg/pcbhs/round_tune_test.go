@@ -173,3 +173,44 @@ func TestFitRoundTune_DifferentialConcentric(t *testing.T) {
 		t.Fatalf("expected zero flat-cap findings on differential concentric tune, got %+v", flats)
 	}
 }
+
+func TestFitRoundTune_SingleEndedJobNetAndLayerWidth(t *testing.T) {
+	jobs := []TuneJob{
+		{
+			Name: "usb_dp_tune", Net: "USB_DP", Layer: 2, WidthMM: 0.24,
+			Start: Point{0, 0}, End: Point{10, 0}, ExtraMM: 2.0, Side: 1, LeadMM: 0.8, TailMM: 0.8,
+		},
+		{
+			Name: "D0", Layer: 1, WidthMM: 0.14,
+			Start: Point{0, 3}, End: Point{10, 3}, ExtraMM: 2.0, Side: 1, LeadMM: 0.8, TailMM: 0.8,
+		},
+		{
+			Name: "DIFF", Layer: 15, WidthMM: 0.14,
+			Start: Point{0, 6}, End: Point{12, 6}, ExtraMM: 2.0, Side: 1, LeadMM: 1.0, TailMM: 1.0,
+			LeftNet: "DP", RightNet: "DN", PairGapMM: 0.18,
+		},
+	}
+	sols, err := FitRoundTune(jobs, []float64{0.90}, []float64{0.45}, TuneLimits{
+		MaxHeightMM: 2.5, MinGapMM: 0.20, PreferredMM: 1.3,
+	})
+	if err != nil || len(sols) == 0 {
+		t.Fatalf("expected round tuning solution, got len=%d err=%v", len(sols), err)
+	}
+	items := sols[0].Items
+	if len(items) != 3 {
+		t.Fatalf("expected 3 job plans, got %d", len(items))
+	}
+	r0 := items[0].Routes[0]
+	if r0.Net != "USB_DP" || r0.Layer != 2 || r0.WidthMM != 0.24 {
+		t.Fatalf("expected job.Net=USB_DP, Layer=2, WidthMM=0.24, got %+v", r0)
+	}
+	r1 := items[1].Routes[0]
+	if r1.Net != "D0" || r1.Layer != 1 || r1.WidthMM != 0.14 {
+		t.Fatalf("expected fallback Net=D0, Layer=1, WidthMM=0.14, got %+v", r1)
+	}
+	for _, rt := range items[2].Routes {
+		if rt.Layer != 15 || rt.WidthMM != 0.14 {
+			t.Fatalf("expected differential route Layer=15, WidthMM=0.14, got %+v", rt)
+		}
+	}
+}

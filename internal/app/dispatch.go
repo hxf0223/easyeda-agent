@@ -127,10 +127,11 @@ func dispatchTimed(cfg *appConfig, action, window string, payload any, timeout t
 		Result struct {
 			PrimitiveID any    `json:"primitiveId"`
 			Saved       any    `json:"saved"`
-			Imported    bool   `json:"imported"`
-			Confirm     string `json:"confirm"`
-			NoChanges   bool   `json:"noChanges"`
-			OK          *bool  `json:"ok"`
+			Imported      bool   `json:"imported"`
+			Confirm       string `json:"confirm"`
+			NoChanges     bool   `json:"noChanges"`
+			DirectApplied bool   `json:"directApplied"`
+			OK            *bool  `json:"ok"`
 			Verified    *bool  `json:"verified"`
 			Partial     bool   `json:"partial"`
 		} `json:"result"`
@@ -227,8 +228,10 @@ func dispatchTimed(cfg *appConfig, action, window string, payload any, timeout t
 		}
 	case "pcb.import_changes":
 		return pcbImportResultError(action, map[string]any{"imported": parsed.Result.Imported,
-			"confirm": parsed.Result.Confirm, "noChanges": parsed.Result.NoChanges, "verified": parsed.Result.Verified != nil && *parsed.Result.Verified,
-			"partial": parsed.Result.Partial})
+			"confirm": parsed.Result.Confirm, "noChanges": parsed.Result.NoChanges,
+			"directApplied": parsed.Result.DirectApplied,
+			"verified":      parsed.Result.Verified != nil && *parsed.Result.Verified,
+			"partial":       parsed.Result.Partial})
 	case "pcb.pour.create", "pcb.fill.create":
 		return pourBoundaryError(action, map[string]any{"primitiveId": parsed.Result.PrimitiveID,
 			"verified": parsed.Result.Verified != nil && *parsed.Result.Verified, "partial": parsed.Result.Partial})
@@ -263,8 +266,11 @@ func pcbImportResultError(action string, result map[string]any) error {
 		return nil
 	}
 	// An already-synced board raises no dialog: the connector verifies that no-op
-	// (unchanged inventory) as noChanges, and it is a success, not a partial import.
-	applied := result["confirm"] == "applied" || (result["confirm"] == "no-dialog" && result["noChanges"] == true)
+	// (unchanged inventory) as noChanges. On host 4.1.148, importChanges can also
+	// apply directly without a dialog: the connector verifies that as directApplied
+	// after confirming no timeout, settled inventory changes, and clean identities.
+	applied := result["confirm"] == "applied" ||
+		(result["confirm"] == "no-dialog" && (result["noChanges"] == true || result["directApplied"] == true))
 	if result["imported"] != true || !applied || result["verified"] != true || result["partial"] == true {
 		return &unverifiedPCBImportError{confirm: asString(result["confirm"])}
 	}

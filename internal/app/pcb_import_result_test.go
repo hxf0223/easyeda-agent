@@ -6,6 +6,7 @@ func TestPcbImportResultErrorAcceptsVerifiedNoOp(t *testing.T) {
 	ok := []map[string]any{
 		{"imported": true, "confirm": "applied", "verified": true, "partial": false},
 		{"imported": true, "confirm": "no-dialog", "noChanges": true, "verified": true, "partial": false},
+		{"imported": true, "confirm": "no-dialog", "directApplied": true, "verified": true, "partial": false},
 	}
 	for _, r := range ok {
 		if err := pcbImportResultError("pcb.import_changes", r); err != nil {
@@ -13,8 +14,10 @@ func TestPcbImportResultErrorAcceptsVerifiedNoOp(t *testing.T) {
 		}
 	}
 	bad := []map[string]any{
-		{"imported": true, "confirm": "no-dialog", "verified": true},                     // no-op not proven by the connector
-		{"imported": true, "confirm": "no-dialog", "noChanges": true, "verified": false}, // inventory check failed
+		{"imported": true, "confirm": "no-dialog", "verified": true},                        // no-op not proven by the connector
+		{"imported": true, "confirm": "no-dialog", "noChanges": true, "verified": false},    // inventory check failed
+		{"imported": true, "confirm": "no-dialog", "directApplied": true, "verified": false},
+		{"imported": true, "confirm": "no-dialog", "directApplied": true, "verified": true, "partial": true},
 		{"imported": true, "confirm": "dialog-open", "verified": false, "partial": true},
 	}
 	for _, r := range bad {
