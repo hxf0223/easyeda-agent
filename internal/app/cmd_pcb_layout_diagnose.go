@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -53,7 +52,7 @@ plan is complete and independently checked; the CLI exits zero for either.`,
 				ctx, cancel = context.WithTimeout(ctx, timeout)
 				defer cancel()
 			}
-			requestRaw, err := os.ReadFile(fromPath)
+			requestRaw, err := readUTF8File(fromPath)
 			if err != nil {
 				return fmt.Errorf("read diagnose request: %w", err)
 			}
@@ -79,7 +78,7 @@ plan is complete and independently checked; the CLI exits zero for either.`,
 			}
 			var laneConfig *pcbsolve.LanePlanConfig
 			if lanePlanPath != "" {
-				raw, err := os.ReadFile(lanePlanPath)
+				raw, err := readUTF8File(lanePlanPath)
 				if err != nil {
 					return fmt.Errorf("read lane plan: %w", err)
 				}

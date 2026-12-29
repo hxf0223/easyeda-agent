@@ -251,7 +251,7 @@ No automatic pagination, symbol scaling or source-page deletion is performed.`, 
 		if err := validateSchCompositionOutputPaths([]string{from, before, layoutPage, connectivityEdits}, []string{out, playbookOut}); err != nil {
 			return err
 		}
-		raw, err := os.ReadFile(from)
+		raw, err := readUTF8File(from)
 		if err != nil {
 			return err
 		}
@@ -272,7 +272,7 @@ No automatic pagination, symbol scaling or source-page deletion is performed.`, 
 			if err = validateSchCompositionPreplacedSourceJSON(raw); err != nil {
 				return err
 			}
-			pageRaw, e := os.ReadFile(layoutPage)
+			pageRaw, e := readUTF8File(layoutPage)
 			if e != nil {
 				return e
 			}
@@ -289,13 +289,13 @@ No automatic pagination, symbol scaling or source-page deletion is performed.`, 
 			if before == "" {
 				return fmt.Errorf("--playbook requires a fresh --before target snapshot")
 			}
-			b, err := os.ReadFile(before)
+			b, err := readUTF8File(before)
 			if err != nil {
 				return err
 			}
 			var edits *schConnectivityEdits
 			if connectivityEdits != "" {
-				delta, err := os.ReadFile(connectivityEdits)
+				delta, err := readUTF8File(connectivityEdits)
 				if err != nil {
 					return err
 				}

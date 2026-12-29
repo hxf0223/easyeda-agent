@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -326,7 +325,7 @@ moves a component. Output is deterministic: identical inputs give identical byte
 			}
 			var poses lsPoseFile
 			if posesPath != "" {
-				raw, err := os.ReadFile(posesPath)
+				raw, err := readUTF8File(posesPath)
 				if err != nil {
 					return fmt.Errorf("read poses: %w", err)
 				}
@@ -341,7 +340,7 @@ moves a component. Output is deterministic: identical inputs give identical byte
 			so.KeepUnmoved, so.Spread, so.Rigid = keepUnmoved, spread, rigid
 			so.Anchors, so.ExcludeMain = designatorSet(anchorCSV), designatorSet(excludeMainCSV)
 			if ownersPath != "" {
-				raw, err := os.ReadFile(ownersPath)
+				raw, err := readUTF8File(ownersPath)
 				if err != nil {
 					return fmt.Errorf("read owners: %w", err)
 				}

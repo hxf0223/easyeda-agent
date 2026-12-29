@@ -298,7 +298,7 @@ func newLibraryFootprintCmd(cfg *appConfig, stdout, stderr io.Writer, window *st
 				if uuid == "" || libraryUUID == "" || specPath == "" {
 					return fmt.Errorf("--uuid, --library and --spec are required")
 				}
-				data, err := os.ReadFile(specPath)
+				data, err := readUTF8File(specPath)
 				if err != nil {
 					return fmt.Errorf("read --spec: %w", err)
 				}
@@ -396,7 +396,7 @@ func newLibrarySymbolCmd(cfg *appConfig, stdout, stderr io.Writer, window *strin
 			if uuid == "" || libraryUUID == "" || specPath == "" {
 				return fmt.Errorf("--uuid, --library and --spec are required")
 			}
-			data, err := os.ReadFile(specPath)
+			data, err := readUTF8File(specPath)
 			if err != nil {
 				return fmt.Errorf("read --spec: %w", err)
 			}
@@ -445,7 +445,7 @@ func newLibraryModel3DCmd(cfg *appConfig, stdout, stderr io.Writer, window *stri
 			if name == "" || file == "" {
 				return fmt.Errorf("--name and --file are required")
 			}
-			data, err := os.ReadFile(file)
+			data, err := readUTF8File(file)
 			if err != nil {
 				return fmt.Errorf("read --file: %w", err)
 			}

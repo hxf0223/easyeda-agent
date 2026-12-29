@@ -10,7 +10,14 @@ import (
 // fails with the next step instead of a bare "unknown flag".
 func TestJSONFlagAcceptedOnJSONReadsAndExplainedElsewhere(t *testing.T) {
 	root := newRootCmd(&bytes.Buffer{}, &bytes.Buffer{})
-	for _, path := range [][]string{{"pcb", "list"}, {"sch", "list"}} {
+	for _, path := range [][]string{
+		{"health"}, {"daemon", "health"},
+		{"pcb", "list"}, {"sch", "list"},
+		{"pcb", "report"}, {"pcb", "drc-rules"}, {"pcb", "ratlines"},
+		{"pcb", "layers"}, {"pcb", "nets"}, {"pcb", "board-info"},
+		{"pcb", "outline-get"}, {"pcb", "track-list"}, {"pcb", "via-list"},
+		{"pcb", "pour-list"},
+	} {
 		c, _, err := root.Find(path)
 		if err != nil {
 			t.Fatalf("%v: %v", path, err)

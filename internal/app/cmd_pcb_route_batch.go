@@ -49,7 +49,7 @@ func newPCBRouteBatchCmd(stdout, stderr io.Writer) *cobra.Command {
 			if _, err := os.Lstat(out); !os.IsNotExist(err) {
 				return fmt.Errorf("use a new --out path: %s", out)
 			}
-			raw, err := os.ReadFile(input)
+			raw, err := readUTF8File(input)
 			if err != nil {
 				return err
 			}

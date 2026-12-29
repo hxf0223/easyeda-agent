@@ -201,7 +201,7 @@ func specLivePageSet(pages []string) map[string]bool {
 // 重建」的唯一解药:那些死页的归属戳就是当前工程,projectUuid 收窄对它们透明。
 // nil 表示拿不到页表(离线 / 读失败),行为与收窄前一致。
 func runSpecBackfillLive(path, project, liveUUID string, livePages map[string]bool) (specBackfillResult, []byte, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return specBackfillResult{}, nil, fmt.Errorf("read spec: %w", err)
 	}

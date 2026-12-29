@@ -46,7 +46,7 @@ type libraryBuildValidationSummary struct {
 }
 
 func readLibraryAssetBuildSpec(path string) (libraryAssetBuildSpec, error) {
-	data, err := os.ReadFile(path)
+	data, err := readUTF8File(path)
 	if err != nil {
 		return libraryAssetBuildSpec{}, fmt.Errorf("read --spec: %w", err)
 	}

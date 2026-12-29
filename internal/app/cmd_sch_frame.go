@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"regexp"
 	"strings"
 
@@ -176,7 +175,7 @@ Unknown write outcomes stop and retain a recovery receipt rather than retrying.`
 				raw := []byte(data)
 				if from != "" {
 					var err error
-					raw, err = os.ReadFile(from)
+					raw, err = readUTF8File(from)
 					if err != nil {
 						return err
 					}

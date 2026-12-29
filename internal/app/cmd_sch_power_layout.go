@@ -127,7 +127,7 @@ already be in their target positions and on their expected nets.`,
 			if framesOnly && playbookOut == "" {
 				return fmt.Errorf("--frames-only requires --playbook")
 			}
-			raw, err := os.ReadFile(from)
+			raw, err := readUTF8File(from)
 			if err != nil {
 				return err
 			}

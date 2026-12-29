@@ -29,7 +29,7 @@ does not prove correct semantics. JSON goes to stdout or a distinct --report fil
 			if err := schLayoutReportPaths(from, "", report); err != nil {
 				return err
 			}
-			raw, err := os.ReadFile(from)
+			raw, err := readUTF8File(from)
 			if err != nil {
 				return err
 			}

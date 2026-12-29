@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"strings"
 	"time"
 
@@ -106,7 +105,7 @@ func addCbbAuthoringCommands(group *cobra.Command, cfg *appConfig, stdout, stder
 			if strings.TrimSpace(symbol) == "" || specPath == "" {
 				return fmt.Errorf("--symbol and --spec are required")
 			}
-			data, err := os.ReadFile(specPath)
+			data, err := readUTF8File(specPath)
 			if err != nil {
 				return err
 			}
@@ -147,7 +146,7 @@ func addCbbAuthoringCommands(group *cobra.Command, cfg *appConfig, stdout, stder
 			if strings.TrimSpace(symbol) == "" || specPath == "" {
 				return fmt.Errorf("--symbol and --spec are required")
 			}
-			data, err := os.ReadFile(specPath)
+			data, err := readUTF8File(specPath)
 			if err != nil {
 				return err
 			}

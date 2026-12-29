@@ -149,7 +149,7 @@ func writeSchDesignDiffPlaybook(raw [2][]byte, paths []string, snapshotPath, out
 	if sameSchDiffPath(out, snapshotPath) || sameSchDiffPath(out, paths[0]) || sameSchDiffPath(out, paths[1]) {
 		return fmt.Errorf("--playbook must not overwrite either plan or the fresh snapshot")
 	}
-	snapshot, err := os.ReadFile(snapshotPath)
+	snapshot, err := readUTF8File(snapshotPath)
 	if err != nil {
 		return err
 	}

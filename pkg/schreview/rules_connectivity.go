@@ -13,8 +13,10 @@ var (
 	optPowerOutPinRe = regexp.MustCompile(`(?i)^(VOUT|VO\d*|VBUS|\d+(\.\d+)?V\d*OUT)$`)
 	earthGroundRe    = regexp.MustCompile(`(?i)^(EARTH|CHASSIS|FG)([_-]|$)`)
 	portStyleNameRe  = regexp.MustCompile(`^[A-Za-z]{1,4}\d+$`)
-	pairSuffixRe     = regexp.MustCompile(`(?i)^(.*?)(DP|DM|DN|SCL|SDA|POS|NEG|TX|RX|P|N|H|L|A|B|\+|-)$`)
-	enumSuffixRe     = regexp.MustCompile(`(?i)^(.*?[_-])(A|B|C|U|V|W|R|G|X|Y|Z)$`)
+	pairSuffixRe          = regexp.MustCompile(`(?i)^(.*?)(MISO|MOSI|SDI|SDO|TXD|RXD|DP|DM|DN|SCL|SDA|POS|NEG|TX|RX|P|N|H|L|A|B|\+|-)$`)
+	delimitedPairSuffixRe = regexp.MustCompile(`(?i)^(.*?[_-])(IN|OUT|A|K|DI|DO|SI|SO)$`)
+	delimitedPairPrefixRe = regexp.MustCompile(`(?i)^(HSE|LSE|HSI|LSI|TX|RX|DP|DM|DN|MISO|MOSI|SDI|SDO|SCL|SDA|POS|NEG)([_-].+)$`)
+	enumSuffixRe          = regexp.MustCompile(`(?i)^(.*?[_-])(A|B|C|U|V|W|R|G|X|Y|Z)$`)
 	digitSkeletonRe  = regexp.MustCompile(`\d+`)
 	trailingDigitsRe = regexp.MustCompile(`\d+$`)
 	autoShortNameRe  = regexp.MustCompile(`(?i)^[A-Z]{1,3}\d{3,}$`)
@@ -429,8 +431,29 @@ func evalConnectivityRules(ctx *lintCtx) {
 }
 
 var intentionalPairSuffixes = [][2]string{
+	{"MISO", "MOSI"}, {"SDI", "SDO"}, {"TXD", "RXD"},
 	{"DP", "DM"}, {"DP", "DN"}, {"P", "N"}, {"+", "-"},
 	{"H", "L"}, {"A", "B"}, {"TX", "RX"}, {"SCL", "SDA"}, {"POS", "NEG"},
+}
+
+var intentionalDelimitedPairSuffixes = [][2]string{
+	{"IN", "OUT"}, {"A", "K"}, {"DI", "DO"}, {"SI", "SO"},
+}
+
+var intentionalDelimitedPairPrefixes = [][2]string{
+	{"HSE", "LSE"}, {"HSI", "LSI"}, {"TX", "RX"},
+	{"DP", "DM"}, {"DP", "DN"}, {"MISO", "MOSI"}, {"SDI", "SDO"},
+	{"SCL", "SDA"}, {"POS", "NEG"},
+}
+
+func matchesPairToken(a, b string, pairs [][2]string) bool {
+	xa, xb := strings.ToUpper(a), strings.ToUpper(b)
+	for _, p := range pairs {
+		if (xa == p[0] && xb == p[1]) || (xa == p[1] && xb == p[0]) {
+			return true
+		}
+	}
+	return false
 }
 
 var intentionalEnumGroups = [][]string{
@@ -452,9 +475,22 @@ func isIntentionalNetPair(a, b string) bool {
 	sb := trailingDigitsRe.ReplaceAllString(b, "")
 	if ma := pairSuffixRe.FindStringSubmatch(sa); len(ma) == 3 {
 		if mb := pairSuffixRe.FindStringSubmatch(sb); len(mb) == 3 && strings.EqualFold(ma[1], mb[1]) {
-			xa, xb := strings.ToUpper(ma[2]), strings.ToUpper(mb[2])
-			for _, p := range intentionalPairSuffixes {
-				if (xa == p[0] && xb == p[1]) || (xa == p[1] && xb == p[0]) {
+			if matchesPairToken(ma[2], mb[2], intentionalPairSuffixes) {
+				return true
+			}
+		}
+	}
+	if ma := delimitedPairSuffixRe.FindStringSubmatch(sa); len(ma) == 3 {
+		if mb := delimitedPairSuffixRe.FindStringSubmatch(sb); len(mb) == 3 && strings.EqualFold(ma[1], mb[1]) {
+			if matchesPairToken(ma[2], mb[2], intentionalDelimitedPairSuffixes) {
+				return true
+			}
+		}
+	}
+	for _, pair := range [][2]string{{a, b}, {sa, sb}} {
+		if ma := delimitedPairPrefixRe.FindStringSubmatch(pair[0]); len(ma) == 3 {
+			if mb := delimitedPairPrefixRe.FindStringSubmatch(pair[1]); len(mb) == 3 && strings.EqualFold(ma[2], mb[2]) {
+				if matchesPairToken(ma[1], mb[1], intentionalDelimitedPairPrefixes) {
 					return true
 				}
 			}

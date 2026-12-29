@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -83,7 +82,7 @@ func newPcbRefineCmd(cfg *appConfig, window *string, stdout, stderr io.Writer) *
 
 			var s0 *spec.Spec
 			if specPath != "" {
-				raw, err := os.ReadFile(specPath)
+				raw, err := readUTF8File(specPath)
 				if err != nil {
 					return fmt.Errorf("read spec: %w", err)
 				}

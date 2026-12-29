@@ -46,11 +46,11 @@ routing or saved editor state. Re-run after any geometry/rule/intent change.`,
 					}
 				}
 			}
-			layoutRaw, err := os.ReadFile(fromPath)
+			layoutRaw, err := readUTF8File(fromPath)
 			if err != nil {
 				return err
 			}
-			boardRaw, err := os.ReadFile(boardPath)
+			boardRaw, err := readUTF8File(boardPath)
 			if err != nil {
 				return err
 			}

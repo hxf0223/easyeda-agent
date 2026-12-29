@@ -376,7 +376,7 @@ func newSchReviewReportCmd(stdout, stderr io.Writer) *cobra.Command {
 				return exitCodeError{code: schReviewErrExitCode(err)}
 			}
 			var shots schreview.CaptureSummary
-			if data, rErr := os.ReadFile(filepath.Join(outDir, "screenshots", "index.json")); rErr == nil {
+			if data, rErr := readUTF8File(filepath.Join(outDir, "screenshots", "index.json")); rErr == nil {
 				_ = json.Unmarshal(data, &shots)
 			}
 			htmlPath, _, err := schreview.RenderReport(model, merged, shots, schreview.ReportOptions{
@@ -405,7 +405,7 @@ func newSchReviewReportCmd(stdout, stderr io.Writer) *cobra.Command {
 }
 
 func readModelJSON(path string) (*schreview.Model, error) {
-	data, err := os.ReadFile(path)
+	data, err := readUTF8File(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %s", schreview.ErrInputMissing, path)
@@ -421,7 +421,7 @@ func readModelJSON(path string) (*schreview.Model, error) {
 
 func readMergeJSON(path string) (schreview.MergeResult, error) {
 	var m schreview.MergeResult
-	data, err := os.ReadFile(path)
+	data, err := readUTF8File(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return m, fmt.Errorf("%w: %s", schreview.ErrInputMissing, path)
@@ -437,7 +437,7 @@ func readMergeJSON(path string) (schreview.MergeResult, error) {
 func loadOrRunLint(model *schreview.Model, f *schReviewFlags) (schreview.LintResult, int, error) {
 	if f.outDir != "" {
 		lintPath := filepath.Join(f.outDir, "findings.lint.json")
-		if data, err := os.ReadFile(lintPath); err == nil {
+		if data, err := readUTF8File(lintPath); err == nil {
 			var res schreview.LintResult
 			if json.Unmarshal(data, &res) == nil && res.SchemaVersion != "" && strings.EqualFold(res.Mode, f.mode) {
 				return res, schExitOK, nil
@@ -678,7 +678,7 @@ func loadSchReviewModel(f *schReviewFlags) (*schreview.Model, error) {
 		return nil, fmt.Errorf("%w: pass --netlist <design.enet> or --from <connectivity.json>", schreview.ErrInputMissing)
 	}
 	if from != "" {
-		data, err := os.ReadFile(from)
+		data, err := readUTF8File(from)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, fmt.Errorf("%w: %s", schreview.ErrInputMissing, from)

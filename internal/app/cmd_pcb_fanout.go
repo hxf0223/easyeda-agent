@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -14,7 +13,7 @@ import (
 // loadPCBFanoutPlan reads the escape-plan report and the dump it was computed
 // on, and converts them into a verified plan-apply target.
 func loadPCBFanoutPlan(escapesPath, boardPath string) (*pcbFanoutPlan, error) {
-	escRaw, err := os.ReadFile(escapesPath)
+	escRaw, err := readUTF8File(escapesPath)
 	if err != nil {
 		return nil, err
 	}
@@ -22,7 +21,7 @@ func loadPCBFanoutPlan(escapesPath, boardPath string) (*pcbFanoutPlan, error) {
 	if err := json.Unmarshal(escRaw, &esc); err != nil {
 		return nil, fmt.Errorf("parse escape report %s: %w", escapesPath, err)
 	}
-	boardRaw, err := os.ReadFile(boardPath)
+	boardRaw, err := readUTF8File(boardPath)
 	if err != nil {
 		return nil, err
 	}

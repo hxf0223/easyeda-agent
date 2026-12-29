@@ -141,7 +141,7 @@ func writeJSONLine(w io.Writer, v any) error {
 // into the enclosure package's mm input.
 func enclosurePlanInput(boardPath, modelsPath string) (enclosure.PlanInput, error) {
 	var in enclosure.PlanInput
-	data, err := os.ReadFile(boardPath)
+	data, err := readUTF8File(boardPath)
 	if err != nil {
 		return in, err
 	}
@@ -228,7 +228,7 @@ func footprintName(v any) string {
 
 // readModels3D accepts the raw "pcb 3d models" response or its result object.
 func readModels3D(path string) (map[string]map[string]any, error) {
-	data, err := os.ReadFile(path)
+	data, err := readUTF8File(path)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +274,7 @@ manifest.json and preview.png are written and the command exits non-zero.`,
 			if specPath == "" || out == "" {
 				return fmt.Errorf("--spec and --out are required")
 			}
-			data, err := os.ReadFile(specPath)
+			data, err := readUTF8File(specPath)
 			if err != nil {
 				return err
 			}

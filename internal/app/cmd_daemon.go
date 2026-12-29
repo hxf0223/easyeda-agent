@@ -159,7 +159,7 @@ func newHealthAliasCmd(cfg *appConfig, stdout, stderr io.Writer) *cobra.Command 
 }
 
 func newDaemonHealthCmd(cfg *appConfig, stdout, stderr io.Writer) *cobra.Command {
-	return &cobra.Command{
+	c := &cobra.Command{
 		Use:   "health",
 		Short: "Check daemon health across the port range",
 		Args:  cobra.NoArgs,
@@ -198,6 +198,8 @@ func newDaemonHealthCmd(cfg *appConfig, stdout, stderr io.Writer) *cobra.Command
 			return nil
 		},
 	}
+	acceptJSONFlag(c)
+	return c
 }
 
 // ── PID file helpers ──────────────────────────────────────────────────────

@@ -48,7 +48,7 @@ func newPcbFloorplanCmd(cfg *appConfig, window *string, stdout, stderr io.Writer
 			if specPath == "" {
 				return fmt.Errorf("--spec is required: the floorplan comes from the S0 flow, there is nothing to infer it from")
 			}
-			raw, err := os.ReadFile(specPath)
+			raw, err := readUTF8File(specPath)
 			if err != nil {
 				return fmt.Errorf("read spec: %w", err)
 			}

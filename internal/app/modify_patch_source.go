@@ -1,10 +1,8 @@
 package app
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"os"
 
 	"github.com/spf13/cobra"
 )
@@ -17,11 +15,11 @@ func readModifyPatchSource(cmd *cobra.Command, inline, path string) (string, err
 		if cmd.Flags().Changed("patch") {
 			return "", fmt.Errorf("--patch and --patch-file are mutually exclusive")
 		}
-		data, err := os.ReadFile(path)
+		data, err := readUTF8File(path)
 		if err != nil {
 			return "", fmt.Errorf("read --patch-file: %w", err)
 		}
-		inline = string(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}))
+		inline = string(data)
 		source = "--patch-file"
 	} else if !cmd.Flags().Changed("patch") {
 		return "", nil

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -358,11 +357,11 @@ func newSchDesignatorsPlanCmd(stdout io.Writer) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		beforeRaw, err := os.ReadFile(beforeAbs)
+		beforeRaw, err := readUTF8File(beforeAbs)
 		if err != nil {
 			return err
 		}
-		targetRaw, err := os.ReadFile(targetAbs)
+		targetRaw, err := readUTF8File(targetAbs)
 		if err != nil {
 			return err
 		}
@@ -701,11 +700,11 @@ func newSchDesignatorsVerifyCmd(cfg *appConfig, window *string, stdout io.Writer
 		if beforePath == "" || targetPath == "" || beforeSHA == "" || targetSHA == "" {
 			return fmt.Errorf("--before, --target, --before-sha and --target-sha are required; use the guarded plan")
 		}
-		beforeRaw, err := os.ReadFile(beforePath)
+		beforeRaw, err := readUTF8File(beforePath)
 		if err != nil {
 			return err
 		}
-		targetRaw, err := os.ReadFile(targetPath)
+		targetRaw, err := readUTF8File(targetPath)
 		if err != nil {
 			return err
 		}

@@ -335,7 +335,7 @@ func blockLayoutComponentLabel(component map[string]any, index int) string {
 
 // loadStandardParts reads the parts library into the role-id → device bridge.
 func loadStandardParts(path string) (map[string]bapDevice, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return nil, err
 	}

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -997,7 +996,7 @@ unless you pass --replace, which deletes the old flag+wire and reconnects.`,
 
 			var conns []acConnSpec
 			if spec != "" {
-				raw, err := os.ReadFile(spec)
+				raw, err := readUTF8File(spec)
 				if err != nil {
 					return fmt.Errorf("read --spec: %w", err)
 				}

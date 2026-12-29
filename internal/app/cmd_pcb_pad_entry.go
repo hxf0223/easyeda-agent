@@ -581,7 +581,7 @@ func readTeardropPlan(path string) ([]peLine, error) {
 		Units string   `json:"units"`
 		Lines []peLine `json:"lines"`
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return nil, err
 	}

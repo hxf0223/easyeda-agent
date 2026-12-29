@@ -56,7 +56,7 @@ are pre-routed; re-run after any geometry or rule change.`,
 			if err := rejectLayoutOutputAliases([]string{boardPath}, []string{outPath}); err != nil {
 				return err
 			}
-			raw, err := os.ReadFile(boardPath)
+			raw, err := readUTF8File(boardPath)
 			if err != nil {
 				return err
 			}

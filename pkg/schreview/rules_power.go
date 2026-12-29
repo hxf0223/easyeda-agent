@@ -59,47 +59,28 @@ func evalPowerRules(ctx *lintCtx) {
 		}
 	}
 
-	// R023: power input protection missing (also check 1 hop across power-path passives such as milliohm shunt/ferrite/diode).
+	// R023: power input protection missing (trace power-path passives and upstream protected regulators).
 	for _, net := range ctx.model.Nets {
 		if !net.IsPower || net.IsGround {
 			continue
 		}
-		touching := ctx.componentsTouching(net.Name)
-		hasConn, hasProt := false, false
-		for _, c := range touching {
+		hasConn := false
+		for _, c := range ctx.componentsTouching(net.Name) {
 			if c.Category == "connector" {
 				hasConn = true
-			}
-			if c.Category == "fuse" || c.Category == "tvs" {
-				hasProt = true
+				break
 			}
 		}
-		if hasConn && !hasProt {
-			for _, c := range touching {
-				if !isPowerPathTwoPin(c) {
-					continue
-				}
-				other := otherPinNet(c, net.Name)
-				if other == "" || isGroundNetName(other) {
-					continue
-				}
-				for _, nc := range ctx.componentsTouching(other) {
-					if nc.Category == "fuse" || nc.Category == "tvs" {
-						hasProt = true
-						break
-					}
-				}
-				if hasProt {
-					break
-				}
-			}
+		if !hasConn {
+			continue
 		}
-		if hasConn && !hasProt {
-			ctx.add(mkFinding("R023", "P3", "low", "power",
-				map[string]any{"net": net.Name},
-				[]Evidence{netEv(net)},
-				Location{Nets: []string{net.Name}}))
+		if hasRailProtection(ctx, net.Name) || isProtectedRegulatedOutput(ctx, net.Name, map[string]bool{}, 0) {
+			continue
 		}
+		ctx.add(mkFinding("R023", "P3", "low", "power",
+			map[string]any{"net": net.Name},
+			[]Evidence{netEv(net)},
+			Location{Nets: []string{net.Name}}))
 	}
 
 	// R025: test point on key rails (strict).
@@ -515,6 +496,114 @@ func isPowerPathTwoPin(comp Component) bool {
 	default:
 		return false
 	}
+}
+
+func hasRailProtection(ctx *lintCtx, startNet string) bool {
+	if startNet == "" || isGroundNetName(startNet) {
+		return false
+	}
+	visited := map[string]bool{startNet: true}
+	frontier := []string{startNet}
+	for depth := 0; depth <= 4 && len(frontier) > 0; depth++ {
+		var next []string
+		for _, net := range frontier {
+			touching := ctx.componentsTouching(net)
+			for _, c := range touching {
+				if c.Category == "fuse" || c.Category == "tvs" {
+					return true
+				}
+			}
+			if depth == 4 {
+				continue
+			}
+			for _, c := range touching {
+				if !isPowerPathTwoPin(c) {
+					continue
+				}
+				other := otherPinNet(c, net)
+				if other == "" || isGroundNetName(other) || visited[other] {
+					continue
+				}
+				visited[other] = true
+				next = append(next, other)
+			}
+		}
+		frontier = next
+	}
+	return false
+}
+
+func pinMatchesAny(pin Pin, res ...*regexp.Regexp) bool {
+	for _, seg := range PinNameSegments(pin.Name) {
+		for _, re := range res {
+			if re.MatchString(seg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isProtectedRegulatedOutput(ctx *lintCtx, railNet string, visited map[string]bool, depth int) bool {
+	if depth > 4 || railNet == "" || isGroundNetName(railNet) || visited[railNet] {
+		return false
+	}
+	visited[railNet] = true
+
+	// Find candidate nets feeding railNet: railNet itself (direct LDO/reg OUT) or up to
+	// 2 hops backwards across power-path elements (e.g. Buck SW -> L -> [D] -> railNet).
+	seenBack := map[string]bool{railNet: true}
+	frontier := []string{railNet}
+	for hop := 0; hop <= 2 && len(frontier) > 0; hop++ {
+		var next []string
+		for _, curNet := range frontier {
+			for _, c := range ctx.componentsTouching(curNet) {
+				if c.Category == "regulator" {
+					isDriver := false
+					for _, p := range c.Pins {
+						if p.Net != curNet {
+							continue
+						}
+						if hop == 0 && pinMatchesAny(p, outPinRe, pwrOutPinRe) {
+							isDriver = true
+							break
+						}
+						if hop > 0 && pinMatchesAny(p, swPinRe, outPinRe, pwrOutPinRe) {
+							isDriver = true
+							break
+						}
+					}
+					if isDriver {
+						for _, p := range c.Pins {
+							if p.Net == "" || p.Net == railNet || isGroundNetName(p.Net) {
+								continue
+							}
+							isIn := pinMatchesAny(p, inPinRe)
+							if !isIn {
+								cls := ClassifyPinName(p.Name, p.PinType)
+								isIn = cls.IsPower && !cls.IsGround && !pinMatchesAny(p, outPinRe, pwrOutPinRe, swPinRe)
+							}
+							if !isIn {
+								continue
+							}
+							if hasRailProtection(ctx, p.Net) || isProtectedRegulatedOutput(ctx, p.Net, visited, depth+1) {
+								return true
+							}
+						}
+					}
+				}
+				if hop < 2 && isPowerPathTwoPin(c) {
+					other := otherPinNet(c, curNet)
+					if other != "" && !isGroundNetName(other) && !seenBack[other] {
+						seenBack[other] = true
+						next = append(next, other)
+					}
+				}
+			}
+		}
+		frontier = next
+	}
+	return false
 }
 
 func hasPowerSource(ctx *lintCtx, start string) bool {

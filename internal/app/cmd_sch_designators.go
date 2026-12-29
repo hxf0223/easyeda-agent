@@ -91,7 +91,7 @@ func schDesignatorsDistinctFiles(paths ...string) error {
 }
 
 func schDesignatorsReadJSON(path string, out any) error {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return err
 	}

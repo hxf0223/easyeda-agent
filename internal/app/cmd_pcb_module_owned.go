@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"sort"
 	"strings"
 
@@ -33,15 +32,15 @@ as modules[].existingObjects. Shared net names never grant ownership.`,
 			if outPath == candidatePath || outPath == journalPath || outPath == boardPath {
 				return fmt.Errorf("output must not overwrite an input file")
 			}
-			candidateRaw, err := os.ReadFile(candidatePath)
+			candidateRaw, err := readUTF8File(candidatePath)
 			if err != nil {
 				return err
 			}
-			journalRaw, err := os.ReadFile(journalPath)
+			journalRaw, err := readUTF8File(journalPath)
 			if err != nil {
 				return err
 			}
-			boardRaw, err := os.ReadFile(boardPath)
+			boardRaw, err := readUTF8File(boardPath)
 			if err != nil {
 				return err
 			}

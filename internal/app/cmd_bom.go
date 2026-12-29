@@ -220,7 +220,7 @@ func newBomCheckCmd(cfg *appConfig, window *string, stdout, stderr io.Writer) *c
 				}
 				model = m
 			case fromPath != "":
-				raw, err := os.ReadFile(fromPath)
+				raw, err := readUTF8File(fromPath)
 				if err != nil {
 					fmt.Fprintf(stderr, "error: read --from %s: %v\n", fromPath, err)
 					return exitCodeError{code: schExitInput}

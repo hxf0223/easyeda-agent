@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 )
 
@@ -29,7 +28,7 @@ type zoneArrangeSceneFile struct {
 // questions decoupling asks are answered from the file itself: every net a pin,
 // wire or marker names, plus projectNets.
 func readZoneArrangeScene(path string) (zaInput, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return zaInput{}, fmt.Errorf("read --scene: %w", err)
 	}

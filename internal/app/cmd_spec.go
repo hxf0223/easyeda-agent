@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -52,7 +51,7 @@ func newSpecValidateCmd(stdout, stderr io.Writer) *cobra.Command {
 			"  easyeda spec validate s0.json --json",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			raw, err := os.ReadFile(args[0])
+			raw, err := readUTF8File(args[0])
 			if err != nil {
 				return fmt.Errorf("read spec: %w", err)
 			}
@@ -100,7 +99,7 @@ func newSpecShowCmd(stdout io.Writer) *cobra.Command {
 			"实际读到的意图」与你写的是不是一回事。",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			raw, err := os.ReadFile(args[0])
+			raw, err := readUTF8File(args[0])
 			if err != nil {
 				return fmt.Errorf("read spec: %w", err)
 			}

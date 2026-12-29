@@ -56,7 +56,7 @@ Examples:
 		if from == "" {
 			return fmt.Errorf("--from is required")
 		}
-		b, e := os.ReadFile(from)
+		b, e := readUTF8File(from)
 		if e != nil {
 			return e
 		}

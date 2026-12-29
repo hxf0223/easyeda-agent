@@ -3,7 +3,6 @@ package app
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 
@@ -20,7 +19,7 @@ type memoryRequirementsQuery struct {
 }
 
 func loadMemoryRequirements(path, factsPath string) (*memoryRequirementsQuery, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return nil, fmt.Errorf("read requirements: %w", err)
 	}
@@ -49,7 +48,7 @@ func loadMemoryRequirements(path, factsPath string) (*memoryRequirementsQuery, e
 		q.TextBlob = strings.ToLower(string(encoded))
 	}
 	if factsPath != "" {
-		factsRaw, err := os.ReadFile(factsPath)
+		factsRaw, err := readUTF8File(factsPath)
 		if err != nil {
 			return nil, fmt.Errorf("read facts: %w", err)
 		}
@@ -106,7 +105,7 @@ func memoryParseBindingsFile(path string, provided bool) (any, string, error) {
 	if !provided {
 		return nil, "", nil
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return nil, "", fmt.Errorf("read bindings: %w", err)
 	}

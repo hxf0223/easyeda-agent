@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"sort"
 	"strings"
 )
@@ -109,7 +108,7 @@ type zonePinXY struct {
 }
 
 func readZoneArrangePins(path string) (*zoneArrangePins, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return nil, fmt.Errorf("read --pins: %w", err)
 	}
@@ -161,7 +160,7 @@ func shortHash(h string) string {
 
 // readZoneArrangePlan loads a plan written by `zone-arrange --json`.
 func readZoneArrangePlan(path string) (*zoneArrangeOut, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return nil, fmt.Errorf("read --plan: %w", err)
 	}

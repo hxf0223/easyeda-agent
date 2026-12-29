@@ -225,7 +225,7 @@ and otherwise reserved for later capture adapters.`,
 			var rm *memoryRoleMap
 			roleMapSHA := ""
 			if roleMap != "" {
-				raw, err := os.ReadFile(roleMap)
+				raw, err := readUTF8File(roleMap)
 				if err != nil {
 					return fmt.Errorf("read role map: %w", err)
 				}
@@ -256,7 +256,7 @@ and otherwise reserved for later capture adapters.`,
 			} else if used[proofID] {
 				return memoryFormatError("duplicate proof id %q", proofID)
 			}
-			raw, err := os.ReadFile(filePath)
+			raw, err := readUTF8File(filePath)
 			if err != nil {
 				return fmt.Errorf("read input file: %w", err)
 			}
@@ -434,7 +434,7 @@ atomic rename; seal never contacts daemon/connector/EDA.`,
 				if err != nil {
 					return fmt.Errorf("notes %s: %w", name, err)
 				}
-				raw, err := os.ReadFile(full)
+				raw, err := readUTF8File(full)
 				if err != nil {
 					if isStageName(name) {
 						stageStatuses[name] = designmemory.StatusMissing
@@ -493,7 +493,7 @@ atomic rename; seal never contacts daemon/connector/EDA.`,
 					if err != nil {
 						return fmt.Errorf("capture source %s: summary file: %w", s.ID, err)
 					}
-					sumRaw, err := os.ReadFile(sumFull)
+					sumRaw, err := readUTF8File(sumFull)
 					if err != nil {
 						return fmt.Errorf("capture source %s: summary file unreadable: %w", s.ID, err)
 					}

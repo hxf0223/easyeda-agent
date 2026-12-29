@@ -582,6 +582,114 @@ func TestR007AndR023PowerPathTraversal(t *testing.T) {
 	}
 }
 
+func TestR020SymmetricFunctionalPairExemptions(t *testing.T) {
+	comps := []Component{
+		{UID: "u1", Designator: "U1", Pins: []Pin{
+			{Number: "1", Name: "PA6", Net: "SPI1_MISO"},
+			{Number: "2", Name: "PA7", Net: "SPI1_MOSI"},
+			{Number: "3", Name: "PH0", Net: "HSE_IN"},
+			{Number: "4", Name: "PC14", Net: "LSE_IN"},
+			{Number: "5", Name: "PH1", Net: "HSE_OUT"},
+			{Number: "6", Name: "PC15", Net: "LSE_OUT"},
+			{Number: "7", Name: "PC13", Net: "USER_LED_A"},
+			{Number: "8", Name: "GND", Net: "USER_LED_K"},
+			{Number: "9", Name: "PB0", Net: "OSC_IN"},
+			{Number: "10", Name: "PB1", Net: "OSC_OUT"},
+			{Number: "11", Name: "PB2", Net: "SENSOR_DATA"},
+			{Number: "12", Name: "PB3", Net: "SENSOR_DATK"},
+			{Number: "13", Name: "PB4", Net: "SENSOR_DATC"},
+			{Number: "14", Name: "PA9", Net: "UART1_TX"},
+			{Number: "15", Name: "PA2", Net: "UART2_TX"},
+		}},
+	}
+	m := buildTestModel(comps, nil, nil, false)
+	for _, mode := range []string{"standard", "strict"} {
+		res := LintModel(m, LintOptions{Mode: mode})
+		var pairs [][2]string
+		for _, fd := range res.Findings {
+			if fd.RuleID == "R020" && len(fd.Location.Nets) == 2 {
+				pairs = append(pairs, [2]string{fd.Location.Nets[0], fd.Location.Nets[1]})
+			}
+		}
+		hasPair := func(a, b string) bool {
+			for _, p := range pairs {
+				if (p[0] == a && p[1] == b) || (p[0] == b && p[1] == a) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, ex := range [][2]string{
+			{"SPI1_MISO", "SPI1_MOSI"},
+			{"HSE_IN", "LSE_IN"},
+			{"HSE_OUT", "LSE_OUT"},
+			{"USER_LED_A", "USER_LED_K"},
+			{"OSC_IN", "OSC_OUT"},
+		} {
+			if hasPair(ex[0], ex[1]) {
+				t.Errorf("mode=%s: expected %s/%s exempt from R020, got pairs=%v", mode, ex[0], ex[1], pairs)
+			}
+		}
+		for _, want := range [][2]string{
+			{"SENSOR_DATA", "SENSOR_DATK"},
+			{"SENSOR_DATA", "SENSOR_DATC"},
+			{"UART1_TX", "UART2_TX"},
+		} {
+			if !hasPair(want[0], want[1]) {
+				t.Errorf("mode=%s: expected %s/%s to trigger R020, got pairs=%v", mode, want[0], want[1], pairs)
+			}
+		}
+	}
+}
+
+func TestR023UpstreamProtectedRegulatorOutput(t *testing.T) {
+	comps := []Component{
+		// Protected chain: J1 -> VBUS -> F1(fuse) -> VBUS_PROT -> D1(diode) -> +5V -> U3(AMS1117-3.3) -> 3V3 -> J4
+		{UID: "j1", Designator: "J1", Category: "connector", Pins: []Pin{{Number: "1", Name: "VBUS", Net: "VBUS"}}},
+		{UID: "f1", Designator: "F1", Category: "fuse", Pins: []Pin{{Number: "1", Name: "1", Net: "VBUS"}, {Number: "2", Name: "2", Net: "VBUS_PROT"}}},
+		{UID: "d1", Designator: "D1", Category: "diode", Pins: []Pin{{Number: "1", Name: "A", Net: "VBUS_PROT"}, {Number: "2", Name: "K", Net: "+5V"}}},
+		{UID: "u3", Designator: "U3", Category: "regulator", Name: "AMS1117-3.3", Pins: []Pin{
+			{Number: "1", Name: "GND", Net: "GND"},
+			{Number: "2", Name: "OUT", Net: "3V3"},
+			{Number: "3", Name: "IN", Net: "+5V"},
+		}},
+		{UID: "j4", Designator: "J4", Category: "connector", Pins: []Pin{{Number: "1", Name: "1", Net: "3V3"}}},
+
+		// Unprotected chain: J2 -> 5V_RAW -> U4(LDO) -> 3V3_RAW -> J5 (no fuse/TVS anywhere upstream)
+		{UID: "j2", Designator: "J2", Category: "connector", Pins: []Pin{{Number: "1", Name: "1", Net: "5V_RAW"}}},
+		{UID: "u4", Designator: "U4", Category: "regulator", Name: "AMS1117-3.3", Pins: []Pin{
+			{Number: "1", Name: "GND", Net: "GND"},
+			{Number: "2", Name: "OUT", Net: "3V3_RAW"},
+			{Number: "3", Name: "IN", Net: "5V_RAW"},
+		}},
+		{UID: "j5", Designator: "J5", Category: "connector", Pins: []Pin{{Number: "1", Name: "1", Net: "3V3_RAW"}}},
+
+		// High-ohm resistor bridge to protected rail must NOT exempt.
+		{UID: "j6", Designator: "J6", Category: "connector", Pins: []Pin{{Number: "1", Name: "1", Net: "12V_EXT"}}},
+		{UID: "r_hi", Designator: "R99", Category: "resistor", RawValue: strPtr("10k"), Pins: []Pin{{Number: "1", Name: "1", Net: "12V_EXT"}, {Number: "2", Name: "2", Net: "VBUS"}}},
+	}
+	m := buildTestModel(comps, nil, nil, false)
+	res := LintModel(m, LintOptions{Mode: "standard"})
+	r023 := map[string]bool{}
+	for _, fd := range res.Findings {
+		if fd.RuleID == "R023" {
+			for _, n := range fd.Location.Nets {
+				r023[n] = true
+			}
+		}
+	}
+	for _, exempt := range []string{"VBUS", "+5V", "3V3"} {
+		if r023[exempt] {
+			t.Errorf("expected %s to be exempt from R023, got %v", exempt, r023)
+		}
+	}
+	for _, want := range []string{"5V_RAW", "3V3_RAW", "12V_EXT"} {
+		if !r023[want] {
+			t.Errorf("expected %s to trigger R023, got %v", want, r023)
+		}
+	}
+}
+
 func TestR012BuiltInCapCeramicResonator(t *testing.T) {
 	comps := []Component{
 		// 3-pin ceramic resonator with GND pin and built-in load cap metadata -> EXEMPT.

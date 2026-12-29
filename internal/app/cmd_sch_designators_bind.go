@@ -3,7 +3,6 @@ package app
 import (
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 
 	"github.com/spf13/cobra"
@@ -40,7 +39,7 @@ func newSchDesignatorsBindCmd(stdout io.Writer) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		beforeRaw, err := os.ReadFile(beforeAbs)
+		beforeRaw, err := readUTF8File(beforeAbs)
 		if err != nil {
 			return err
 		}
@@ -55,7 +54,7 @@ func newSchDesignatorsBindCmd(stdout io.Writer) *cobra.Command {
 		if err = schDesignatorsWriteJSON(targetAbs, target, stdout); err != nil {
 			return err
 		}
-		targetRaw, err := os.ReadFile(targetAbs)
+		targetRaw, err := readUTF8File(targetAbs)
 		if err != nil {
 			return err
 		}

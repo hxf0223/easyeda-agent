@@ -79,7 +79,7 @@ or an unreadable copper category is incomplete, never an empty/pass result.`,
 			}
 			var requirements *pcbLayoutPlanInput
 			if requirementsPath != "" {
-				data, err := os.ReadFile(requirementsPath)
+				data, err := readUTF8File(requirementsPath)
 				if err != nil {
 					return fmt.Errorf("read independent requirements: %w", err)
 				}

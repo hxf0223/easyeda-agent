@@ -42,19 +42,6 @@ type pcbHSRoundSpec struct {
 	Limits     *pcbhs.TuneLimits `json:"limits,omitempty"`
 }
 
-func readJSONFile[T any](path string) (T, error) {
-	var zero T
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return zero, err
-	}
-	var out T
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return zero, fmt.Errorf("decode %s: %w", path, err)
-	}
-	return out, nil
-}
-
 func writeJSONOut(stdout io.Writer, v any) error {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -144,8 +131,8 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 						return err
 					}
 				} else {
-					fmt.Fprintf(stdout, "corners: areas=%d tips=%d notches=%d blocking=%d unsupported=%d\n",
-						rep.AreasChecked, rep.Tips, rep.Notches, rep.Blocking, len(rep.Unsupported))
+					fmt.Fprintf(stdout, "corners: areas=%d tips=%d notches=%d advisory=%d blocking=%d unsupported=%d\n",
+						rep.AreasChecked, rep.Tips, rep.Notches, rep.Advisory, rep.Blocking, len(rep.Unsupported))
 				}
 				if rep.Blocking > 0 {
 					return exitCodeError{code: 2}
@@ -482,7 +469,7 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				raw, err := os.ReadFile(cfgPath)
+				raw, err := readUTF8File(cfgPath)
 				if err != nil {
 					return err
 				}
@@ -610,7 +597,7 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 				if specPath == "" {
 					return fmt.Errorf("--from is required")
 				}
-				raw, err := os.ReadFile(specPath)
+				raw, err := readUTF8File(specPath)
 				if err != nil {
 					return err
 				}
@@ -780,8 +767,8 @@ func newPcbHsCmd(stdout, stderr io.Writer) *cobra.Command {
 						return err
 					}
 				} else {
-					fmt.Fprintf(stdout, "pcb hs check: verdict=%s acute(b=%d,r=%d) corners(b=%d) tune=%d\n",
-						verdict, acute.Blocking, acute.Review, corners.Blocking, len(tune))
+					fmt.Fprintf(stdout, "pcb hs check: verdict=%s acute(b=%d,r=%d) corners(b=%d,a=%d) tune=%d\n",
+						verdict, acute.Blocking, acute.Review, corners.Blocking, corners.Advisory, len(tune))
 				}
 				if blocking {
 					return exitCodeError{code: 2}

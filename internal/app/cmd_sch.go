@@ -585,7 +585,8 @@ non-zero; the page still exists — run 'sch save --doc <pageUuid>' or
 	// schematic.components.list
 	{
 		var allPages, includeBBox, includePins, includeWires, includePagePrimitives, includeDeviceIdentity, stay bool
-		var page string
+		var partsOnly, excludeSheet bool
+		var page, componentType string
 		var attributeIDs, attributeParents []string
 		c := &cobra.Command{
 			Use:   "list",
@@ -594,6 +595,10 @@ non-zero; the page still exists — run 'sch save --doc <pageUuid>' or
 			Long: `List components on the active (or all) schematic page(s).
 
 Each component carries a structured device field {libraryUuid, uuid, name}.
+The raw listing also includes drawing sheet/frame records (componentType:"sheet"),
+which are tagged with isSheetFrame:true alongside result.partCount,
+result.sheetCount, and result.nonPartCount summaries. Use --parts-only or
+--exclude-sheet to drop sheet placeholders, or --component-type to filter.
 Use --include-device-identity for replay or composition baselines: raw device.uuid
 may be a 16-character placed-symbol id. Hydration resolves it to a 32-character
 device-library uuid and reports deviceIdentityError if exact identity is unknown.
@@ -601,6 +606,9 @@ The component/symbol/footprint/uniqueId fields are instance identifiers and must
 not be replayed as a device-library uuid. Missing identity is unavailable evidence,
 not permission to substitute a similar symbol.`,
 			Example: `  easyeda sch list
+  easyeda sch list --parts-only
+  easyeda sch list --exclude-sheet
+  easyeda sch list --component-type sheet
   easyeda sch list --all-pages
   easyeda sch list --include-bbox
   easyeda sch list --include-pins
@@ -609,6 +617,12 @@ not permission to substitute a similar symbol.`,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if page != "" && allPages {
 					return fmt.Errorf("--page and --all-pages are mutually exclusive")
+				}
+				if partsOnly && componentType != "" {
+					return fmt.Errorf("--parts-only and --component-type are mutually exclusive")
+				}
+				if partsOnly && excludeSheet {
+					return fmt.Errorf("--parts-only and --exclude-sheet are mutually exclusive")
 				}
 				if page != "" {
 					scope, err := switchToPage(cfg, window, page)
@@ -623,6 +637,11 @@ not permission to substitute a similar symbol.`,
 				payload := map[string]any{}
 				if allPages {
 					payload["allPages"] = true
+				}
+				if partsOnly {
+					payload["componentType"] = "part"
+				} else if componentType != "" {
+					payload["componentType"] = componentType
 				}
 				if includeWires {
 					payload["includeWires"] = true
@@ -647,28 +666,38 @@ not permission to substitute a similar symbol.`,
 				if includeDeviceIdentity {
 					payload["includeDeviceIdentity"] = true
 				}
-				if len(payload) == 0 {
-					return dispatch(cfg, "schematic.components.list", window, nil, stdout, stderr)
+				var reqPayload map[string]any
+				if len(payload) > 0 {
+					reqPayload = payload
 				}
+				var raw bytes.Buffer
+				if err := dispatch(cfg, "schematic.components.list", window, reqPayload, &raw, stderr); err != nil {
+					_, _ = stdout.Write(raw.Bytes())
+					return err
+				}
+				out := raw.Bytes()
 				if attributeFilter {
-					var raw bytes.Buffer
-					if err := dispatch(cfg, "schematic.components.list", window, payload, &raw, stderr); err != nil {
-						_, _ = stdout.Write(raw.Bytes())
-						return err
-					}
-					filtered, err := filterSchListAttributes(raw.Bytes(), attributeIDs, attributeParents)
+					filtered, err := filterSchListAttributes(out, attributeIDs, attributeParents)
 					if err != nil {
 						return err
 					}
 					_, err = stdout.Write(filtered)
 					return err
 				}
-				return dispatch(cfg, "schematic.components.list", window, payload, stdout, stderr)
+				processed, err := processSchListOutput(out, partsOnly, excludeSheet)
+				if err != nil {
+					return err
+				}
+				_, err = stdout.Write(processed)
+				return err
 			},
 		}
 		c.Flags().BoolVar(&allPages, "all-pages", false, "list components across all schematic pages (WARNING: non-active pages return shallow data — pins/bbox may be empty; use `doc switch` to that page for accurate data)")
 		c.Flags().StringVar(&page, "page", "", "switch to this page (name|uuid), wait for it to settle, then list — makes the page an explicit parameter instead of relying on the active tab (issue #67)")
 		c.Flags().BoolVar(&stay, "stay", false, "with --page, stay on the target page after listing instead of switching back")
+		c.Flags().StringVar(&componentType, "component-type", "", "filter schematic items by componentType (e.g. part, sheet, netflag, netport, netlabel)")
+		c.Flags().BoolVar(&partsOnly, "parts-only", false, "list only real parts (componentType=part); mutually exclusive with --component-type and --exclude-sheet")
+		c.Flags().BoolVar(&excludeSheet, "exclude-sheet", false, "omit drawing sheet/frame placeholder records (componentType=sheet) from result.components")
 		c.Flags().BoolVar(&includeWires, "include-wires", false, "include existing wire segment geometry for composition comparison")
 		c.Flags().BoolVar(&includePagePrimitives, "include-page-primitives", false, "include complete active-page primitive IDs and native drawing state for guarded replacement")
 		c.Flags().StringSliceVar(&attributeIDs, "attribute-id", nil, "print only these active-page attribute records (CSV or repeated primitiveIds) under result.pagePrimitives.attributes, each complete enough to paste as attribute-move expected; implies --include-page-primitives")

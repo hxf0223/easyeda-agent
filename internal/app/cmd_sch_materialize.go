@@ -28,7 +28,7 @@ func newSchMaterializeCmd(stdout, stderr io.Writer) *cobra.Command {
 			if withConnectivity {
 				return fmt.Errorf("--with-connectivity 已停用：逐脚 connect_pin 缺少碰撞规划及接线前几何验证，可能短接相邻引脚；请使用 sch lib-layout → sch compose --before <snapshot> --playbook <apply>，materialize 仅用于基础放置")
 			}
-			raw, err := os.ReadFile(args[0])
+			raw, err := readUTF8File(args[0])
 			if err != nil {
 				return err
 			}

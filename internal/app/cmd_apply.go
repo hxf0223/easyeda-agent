@@ -308,7 +308,7 @@ know which fields an action returns, so read the action once if unsure.`,
 // ── load + preflight ────────────────────────────────────────────────────────
 
 func loadPlaybook(path string) (*playbook, []byte, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read playbook: %w", err)
 	}

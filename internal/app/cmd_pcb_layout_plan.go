@@ -58,11 +58,11 @@ means this finite search failed, not that every possible placement is impossible
 			if maxCandidates < 1 || maxCandidates > 3 {
 				return fmt.Errorf("--candidates must be between 1 and 3")
 			}
-			layoutRaw, err := os.ReadFile(fromPath)
+			layoutRaw, err := readUTF8File(fromPath)
 			if err != nil {
 				return fmt.Errorf("read layout input: %w", err)
 			}
-			boardRaw, err := os.ReadFile(boardPath)
+			boardRaw, err := readUTF8File(boardPath)
 			if err != nil {
 				return fmt.Errorf("read board snapshot: %w", err)
 			}

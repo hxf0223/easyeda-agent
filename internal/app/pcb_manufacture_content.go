@@ -234,7 +234,7 @@ func decodeManufactureCSV(data []byte) ([]byte, error) {
 		order = binary.BigEndian
 	}
 	if order == nil {
-		data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
+		data = stripUTF8BOM(data)
 		if !utf8.Valid(data) {
 			return nil, fmt.Errorf("placement CSV requires UTF-8 or BOM-marked UTF-16")
 		}

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -505,7 +504,7 @@ func captureLayoutQuality(cfg *appConfig, window, specPath string, minScore floa
 	}
 	var s0 *spec.Spec
 	if specPath != "" {
-		raw, rerr := os.ReadFile(specPath)
+		raw, rerr := readUTF8File(specPath)
 		if rerr != nil {
 			return nil, fmt.Errorf("read spec: %w", rerr)
 		}

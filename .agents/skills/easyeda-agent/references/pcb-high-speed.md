@@ -47,6 +47,7 @@
 ### 3.3 铜皮轮廓禁尖角
 
 - 所有铜层（`pour-outline` / `poured` / `fill`）的外环与所有内孔环禁止出现直角或锐角（铜侧内角须严格在 $(90°, 270°)$）。外凸尖角（`tip`）与内凹缺口（`notch`）均需 45° 倒角或相切圆弧过渡。
+- 整板覆盖（宽高各 ≥ 板框 70%）的**内层/平面矩形铺铜**（`pour-outline` / `poured`）的 4 个 90° 外角单独计入 `advisory`（非阻断）；锐角、内凹缺口、内孔环、局部小铜块与外层铺铜仍计入 `blocking`。
 - 命令行：`easyeda pcb hs corners --board board.json --tol-deg 0.02 --json`。
 
 ---

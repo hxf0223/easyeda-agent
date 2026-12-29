@@ -59,6 +59,10 @@ import (
 var staleExemptActions = map[string]bool{
 	"pcb.save":         true,
 	"pcb.pour.rebuild": true,
+	// pcb.track.lock updates lock metadata only and does not invalidate geometry
+	// when readback verification passes. If geometryVerified or verified is false
+	// (e.g. host arc-angle corruption #403), observe() still arms the stale flag.
+	"pcb.track.lock": true,
 }
 
 // staleViewOnlyActions are catalog-Mutates PCB actions that change only what the
@@ -181,7 +185,22 @@ func (g *staleGuard) observe(req *protocol.Request, resp *protocol.Response) {
 	}
 	if pcbStaleMarks(req) {
 		g.last[req.WindowID] = req.Action
+	} else if req.Action == "pcb.track.lock" && trackLockMutatedGeometry(resp) {
+		g.last[req.WindowID] = req.Action
 	}
+}
+
+func trackLockMutatedGeometry(resp *protocol.Response) bool {
+	if resp == nil || resp.Result == nil {
+		return false
+	}
+	if gv, ok := resp.Result["geometryVerified"].(bool); ok && !gv {
+		return true
+	}
+	if v, ok := resp.Result["verified"].(bool); ok && !v {
+		return true
+	}
+	return false
 }
 
 // staleRiskMessage builds the advisory. Deliberately free of timestamps so the

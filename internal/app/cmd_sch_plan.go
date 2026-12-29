@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"reflect"
 	"sort"
 
@@ -183,7 +182,7 @@ func newSchPlanCmd(stdout io.Writer) *cobra.Command {
 	return &cobra.Command{Use: "plan <before.json> <after.json>", Short: "Generate a guarded sch apply playbook for explicit marker additions, including NC-to-connected pins (offline)", Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
 		var docs [2]connectivity.Document
 		for i, path := range args {
-			raw, e := os.ReadFile(path)
+			raw, e := readUTF8File(path)
 			if e != nil {
 				return e
 			}

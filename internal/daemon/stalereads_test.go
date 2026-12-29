@@ -299,3 +299,34 @@ func TestIsDryRunRequest(t *testing.T) {
 		t.Error("nil request must not be treated as a dry run")
 	}
 }
+
+func TestStaleGuard_TrackLockMetadataDoesNotMarkOrClear(t *testing.T) {
+	// Clean board + verified track.lock -> no staleRisk.
+	g := newStaleGuard()
+	runStaleResult(g, "pcb.track.lock", "w1", true, nil, map[string]any{
+		"verified": true, "geometryVerified": true,
+	})
+	for _, read := range []string{"pcb.line.list", "pcb.drc.check"} {
+		if resp := runStale(g, read, "w1", true, nil); resp.StaleRisk != "" {
+			t.Errorf("%s after verified pcb.track.lock: want no staleRisk, got %q", read, resp.StaleRisk)
+		}
+	}
+
+	// Mutated board + verified track.lock -> preserves earlier mutation name.
+	runStale(g, "pcb.line.create", "w1", true, nil)
+	runStaleResult(g, "pcb.track.lock", "w1", true, nil, map[string]any{
+		"verified": true, "geometryVerified": true,
+	})
+	if resp := runStale(g, "pcb.drc.check", "w1", true, nil); !strings.Contains(resp.StaleRisk, "pcb.line.create") {
+		t.Errorf("verified pcb.track.lock must preserve earlier mutation staleRisk, got %q", resp.StaleRisk)
+	}
+
+	// Clean board + track.lock reporting geometry drift -> MUST arm staleRisk.
+	g2 := newStaleGuard()
+	runStaleResult(g2, "pcb.track.lock", "w1", true, nil, map[string]any{
+		"verified": false, "geometryVerified": false,
+	})
+	if resp := runStale(g2, "pcb.drc.check", "w1", true, nil); !strings.Contains(resp.StaleRisk, "pcb.track.lock") {
+		t.Errorf("unverified pcb.track.lock must arm staleRisk, got %q", resp.StaleRisk)
+	}
+}

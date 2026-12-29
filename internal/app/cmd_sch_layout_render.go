@@ -43,7 +43,7 @@ without sheet placement constraints (not an entire-page validation).
 				return fmt.Errorf("--out must not overwrite input")
 			}
 		}
-		raw, e := os.ReadFile(from)
+		raw, e := readUTF8File(from)
 		if e != nil {
 			return e
 		}
@@ -132,7 +132,7 @@ Does not edit EDA, merge nets, or generate an Apply queue.`, Args: cobra.NoArgs,
 		if a == b || (fi != nil && fo != nil && os.SameFile(fi, fo)) {
 			return fmt.Errorf("output must not overwrite input")
 		}
-		raw, e := os.ReadFile(from)
+		raw, e := readUTF8File(from)
 		if e != nil {
 			return e
 		}

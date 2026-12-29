@@ -64,11 +64,11 @@ Check verifies provenance and geometry without rerunning solve.`,
 				if err := pcbRouteOutputSafe(previewPath, append(inputs, outPath)); err != nil {
 					return err
 				}
-				boardRaw, err := os.ReadFile(boardPath)
+				boardRaw, err := readUTF8File(boardPath)
 				if err != nil {
 					return err
 				}
-				requestRaw, err := os.ReadFile(fromPath)
+				requestRaw, err := readUTF8File(fromPath)
 				if err != nil {
 					return err
 				}
@@ -89,7 +89,7 @@ Check verifies provenance and geometry without rerunning solve.`,
 				if mode == "solve" {
 					resultErr = solvePCBRoute(cmd.Context(), in, &snap, &report)
 				} else {
-					planRaw, err := os.ReadFile(planPath)
+					planRaw, err := readUTF8File(planPath)
 					if err != nil {
 						return err
 					}

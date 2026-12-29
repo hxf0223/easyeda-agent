@@ -108,7 +108,7 @@ is supplied. --report records hashes, selected strategy and relative changes.`,
 				return err
 			}
 
-			sourceRaw, err := os.ReadFile(sourcePath)
+			sourceRaw, err := readUTF8File(sourcePath)
 			if err != nil {
 				return err
 			}
@@ -116,7 +116,7 @@ is supplied. --report records hashes, selected strategy and relative changes.`,
 			if err != nil {
 				return fmt.Errorf("source: %w", err)
 			}
-			pageRaw, err := os.ReadFile(pagePath)
+			pageRaw, err := readUTF8File(pagePath)
 			if err != nil {
 				return err
 			}
@@ -124,7 +124,7 @@ is supplied. --report records hashes, selected strategy and relative changes.`,
 			if err != nil {
 				return fmt.Errorf("page: %w", err)
 			}
-			snapshotRaw, err := os.ReadFile(snapshotPath)
+			snapshotRaw, err := readUTF8File(snapshotPath)
 			if err != nil {
 				return err
 			}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/spf13/cobra"
 	"github.com/zhoushoujianwork/easyeda-agent/internal/connectivity"
@@ -52,7 +51,7 @@ or incomplete canonical evidence; 1 malformed input or operational error.`,
 			var inputs [2]schDesignInput
 			var rawInputs [2][]byte
 			for i, path := range args {
-				raw, err := os.ReadFile(path)
+				raw, err := readUTF8File(path)
 				if err != nil {
 					return err
 				}

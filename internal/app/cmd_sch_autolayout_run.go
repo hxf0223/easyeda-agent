@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -1076,7 +1075,7 @@ Spec shape:
 			if spec == "" {
 				return fmt.Errorf("--spec is required for --engine template (a layout spec JSON file); or use --engine official for the platform fallback")
 			}
-			raw, err := os.ReadFile(spec)
+			raw, err := readUTF8File(spec)
 			if err != nil {
 				return fmt.Errorf("read --spec: %w", err)
 			}

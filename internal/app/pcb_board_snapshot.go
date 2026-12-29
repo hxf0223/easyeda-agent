@@ -1487,9 +1487,12 @@ func roundSemanticNumbers(v any) any {
 
 // loadBoardSnapshotFile 从磁盘读回一份快照（金标准回归 / --from 离线打分）。
 func loadBoardSnapshotFile(r io.Reader) (*boardSnapshot, error) {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("read board snapshot: %w", err)
+	}
 	var snap boardSnapshot
-	dec := json.NewDecoder(r)
-	if err := dec.Decode(&snap); err != nil {
+	if err := json.Unmarshal(stripUTF8BOM(raw), &snap); err != nil {
 		return nil, fmt.Errorf("parse board snapshot: %w", err)
 	}
 	// 坏 polygon 可能已经落在旧 dump 里 —— 回放路径同样要过护栏。

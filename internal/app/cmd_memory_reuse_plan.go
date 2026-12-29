@@ -206,7 +206,7 @@ the verdict.`,
 			}
 			connectivitySHA := ""
 			if connectivityPath != "" {
-				raw, err := os.ReadFile(connectivityPath)
+				raw, err := readUTF8File(connectivityPath)
 				if err != nil {
 					return fmt.Errorf("read connectivity: %w", err)
 				}

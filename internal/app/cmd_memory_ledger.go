@@ -155,7 +155,7 @@ func memorySuggestAttribution(overalls []string, stage, failureClass string) des
 }
 
 func memoryParseReusePlanForLedger(path string) (map[string]any, string, []string, []string, string, string, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return nil, "", nil, nil, "", "", fmt.Errorf("read reuse plan: %w", err)
 	}
@@ -240,7 +240,7 @@ stored only as sha256 references; no project UUID or raw text is written.`,
 			if err != nil {
 				return err
 			}
-			planRaw, _ := os.ReadFile(reusePath)
+			planRaw, _ := readUTF8File(reusePath)
 			line := memoryOutcomeLine{
 				SchemaVersion: 1, Kind: "outcome", RecordedAt: time.Now().UTC().Format(time.RFC3339Nano),
 				RecordID: memID, UnitIDs: unitIDs, MemoryContentSha256: contentSHA,
@@ -327,7 +327,7 @@ modified; statistics use the latest valid correction.`,
 			if !designmemory.ValidAttribution(designmemory.Attribution(attribution)) {
 				return memoryFormatError("invalid --attribution %q", attribution)
 			}
-			raw, err := os.ReadFile(memoryLedgerPath("outcomes.jsonl"))
+			raw, err := readUTF8File(memoryLedgerPath("outcomes.jsonl"))
 			if err != nil {
 				return fmt.Errorf("read outcome ledger: %w", err)
 			}
@@ -419,7 +419,7 @@ func newMemoryUsageCmd(stdout io.Writer) *cobra.Command {
 				"unitId":        unitID,
 			}
 			if reusePath != "" {
-				raw, err := os.ReadFile(reusePath)
+				raw, err := readUTF8File(reusePath)
 				if err != nil {
 					return fmt.Errorf("read reuse plan: %w", err)
 				}

@@ -66,7 +66,7 @@ never replaces the exact router or independent Check.`,
 			if err := rejectLayoutOutputAliases([]string{boardPath, fromPath}, []string{outPath, solveSVGPath(outPath)}); err != nil {
 				return err
 			}
-			requestRaw, err := os.ReadFile(fromPath)
+			requestRaw, err := readUTF8File(fromPath)
 			if err != nil {
 				return fmt.Errorf("read solve request: %w", err)
 			}
@@ -143,7 +143,7 @@ func newPcbLayoutCheckCmd(stdout, stderr io.Writer) *cobra.Command {
 			if err := rejectLayoutOutputAliases([]string{boardPath, fromPath, candidatePath}, []string{outPath, solveSVGPath(outPath)}); err != nil {
 				return err
 			}
-			requestRaw, err := os.ReadFile(fromPath)
+			requestRaw, err := readUTF8File(fromPath)
 			if err != nil {
 				return err
 			}
@@ -222,7 +222,7 @@ func newPcbLayoutRenderCmd(stdout, stderr io.Writer) *cobra.Command {
 				if err := rejectLayoutOutputAliases([]string{boardPath}, []string{outPath}); err != nil {
 					return err
 				}
-				raw, err := os.ReadFile(boardPath)
+				raw, err := readUTF8File(boardPath)
 				if err != nil {
 					return fmt.Errorf("read board snapshot: %w", err)
 				}
@@ -271,7 +271,7 @@ func newPcbLayoutRenderCmd(stdout, stderr io.Writer) *cobra.Command {
 			var svg bytes.Buffer
 			note := strings.Join(candidate.MoveReasons, "; ")
 			if fromPath != "" {
-				raw, err := os.ReadFile(fromPath)
+				raw, err := readUTF8File(fromPath)
 				if err != nil {
 					return err
 				}
@@ -311,7 +311,7 @@ func newPcbLayoutRenderCmd(stdout, stderr io.Writer) *cobra.Command {
 }
 
 func readSolveBoard(path string) (*boardSnapshot, []byte, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read board snapshot: %w", err)
 	}
@@ -323,7 +323,7 @@ func readSolveBoard(path string) (*boardSnapshot, []byte, error) {
 }
 
 func readSolveCandidate(path, id string) (pcbsolve.Candidate, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return pcbsolve.Candidate{}, fmt.Errorf("read candidate: %w", err)
 	}

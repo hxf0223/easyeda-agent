@@ -1,6 +1,7 @@
 package route_test
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 	"time"
@@ -111,6 +112,38 @@ func TestEnclosedPad(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("Diagnose did not report the enclosed pad")
+	}
+}
+
+func TestToPlanOctilinearOffGridPads(t *testing.T) {
+	b := newBoard(400, 300)
+	var nets []string
+	// Metric 0.5 mm = 19.685 mil pitch (intentionally off the 2.5 mil routing grid).
+	for i := 0; i < 6; i++ {
+		n := string(rune('a' + i))
+		nets = append(nets, n)
+		x0 := 100.3 + float64(i)*19.685
+		y0 := 80.7 + float64(i)*0.41
+		pad(b, "U1."+n, n, 0, x0, y0, 10, 26)
+		pad(b, "U2."+n, n, 0, x0+110.37, y0+120.83, 10, 26)
+	}
+	plans := solve(t, b, nets)
+	if f := failed(plans); f != 0 {
+		t.Fatalf("%d of 6 off-grid nets unrouted", f)
+	}
+	for _, pn := range plans {
+		for _, l := range pn.Lines {
+			ang := math.Atan2(l.Y2-l.Y1, l.X2-l.X1) * 180 / math.Pi
+			if ang < 0 {
+				ang += 180
+			}
+			r := math.Mod(ang, 45)
+			off := math.Min(r, 45-r)
+			if off > 0.1 {
+				t.Fatalf("net %s emitted non-octilinear segment %.2f°: (%.3f,%.3f)->(%.3f,%.3f)",
+					pn.Net, ang, l.X1, l.Y1, l.X2, l.Y2)
+			}
+		}
 	}
 }
 

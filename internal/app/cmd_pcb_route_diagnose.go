@@ -62,11 +62,11 @@ Without --out the report JSON goes to stdout.`,
 					return err
 				}
 			}
-			boardRaw, err := os.ReadFile(boardPath)
+			boardRaw, err := readUTF8File(boardPath)
 			if err != nil {
 				return err
 			}
-			drcRaw, err := os.ReadFile(drcPath)
+			drcRaw, err := readUTF8File(drcPath)
 			if err != nil {
 				return err
 			}

@@ -1,6 +1,10 @@
 package route
 
-import "math"
+import (
+	"math"
+
+	"github.com/zhoushoujianwork/easyeda-agent/pkg/pcbrouting/negotiated/geom"
+)
 
 // Line is one straight track piece on a layer index.
 type Line struct {
@@ -49,11 +53,77 @@ func emit(pts []pt3, out *[]Line) {
 	}
 }
 
+// cellLegal reports whether p's track map permits net nid at the grid cell nearest e.
+func cellLegal(p *Problem, nid int16, e pt3) bool {
+	i := int(math.Round((e.x - p.X0) / p.Rules.Grid))
+	j := int(math.Round((e.y - p.Y0) / p.Rules.Grid))
+	if i < 0 || i >= p.NX || j < 0 || j >= p.NY {
+		return false
+	}
+	o := p.St[e.l][j*p.NX+i]
+	return o == 0 || o == nid
+}
+
+func isCollinearSameDir(a, b, c pt3) bool {
+	ux, uy := b.x-a.x, b.y-a.y
+	vx, vy := c.x-b.x, c.y-b.y
+	if math.Hypot(ux, uy) < 1e-6 || math.Hypot(vx, vy) < 1e-6 {
+		return false
+	}
+	cross := ux*vy - uy*vx
+	dot := ux*vx + uy*vy
+	return math.Abs(cross) < 1e-5 && dot > 0
+}
+
+// octilinearPadJoin connects from -> to (one pad center, one grid cell inside pd.Rect)
+// using a 0°/45°/90° elbow contained in pd.Rect whenever legal, preferring the elbow
+// whose final segment continues collinearly into next (so emit merges them cleanly).
+func octilinearPadJoin(p *Problem, nid int16, pd *PadCells, from, to pt3, next *pt3, preferDiagFirst bool) []pt3 {
+	dx := to.x - from.x
+	dy := to.y - from.y
+	adx, ady := math.Abs(dx), math.Abs(dy)
+	if adx < 1e-6 || ady < 1e-6 || math.Abs(adx-ady) < 1e-6 {
+		return []pt3{from, to}
+	}
+	m := math.Min(adx, ady)
+	sx, sy := 1.0, 1.0
+	if dx < 0 {
+		sx = -1
+	}
+	if dy < 0 {
+		sy = -1
+	}
+	var orthoFirst pt3
+	if adx > ady {
+		orthoFirst = pt3{to.x - sx*m, from.y, from.l}
+	} else {
+		orthoFirst = pt3{from.x, to.y - sy*m, from.l}
+	}
+	diagFirst := pt3{from.x + sx*m, from.y + sy*m, from.l}
+
+	cands := [2]pt3{orthoFirst, diagFirst}
+	if preferDiagFirst {
+		cands = [2]pt3{diagFirst, orthoFirst}
+	}
+	if next != nil && next.l == from.l {
+		if isCollinearSameDir(cands[1], to, *next) && !isCollinearSameDir(cands[0], to, *next) {
+			cands[0], cands[1] = cands[1], cands[0]
+		}
+	}
+	for _, e := range cands {
+		if pd.Rect.Contains(geom.Pt{X: e.x, Y: e.y}) && cellLegal(p, nid, e) {
+			return []pt3{from, e, to}
+		}
+	}
+	return []pt3{from, to}
+}
+
 // ToPlan converts grid paths into track segments and vias, joining path ends to pad centres.
 func ToPlan(p *Problem, outs []NetOut) []PlanNet {
 	plans := make([]PlanNet, len(outs))
 	for i, o := range outs {
 		in := p.Nets[i]
+		nid := int16(i + 1)
 		pn := PlanNet{Net: o.Name, Width: p.Rules.Width, Failed: o.Failed, Lines: []Line{}, Vias: [][2]float64{}}
 		if in.Join {
 			pn.Join = true
@@ -94,11 +164,25 @@ func ToPlan(p *Problem, outs []NetOut) []PlanNet {
 				continue
 			}
 			if pd := padAt(pts[0].x, pts[0].y, pts[0].l); pd != nil {
-				pts = append([]pt3{{pd.X, pd.Y, pts[0].l}}, pts...)
+				var next *pt3
+				if len(pts) > 1 {
+					next = &pts[1]
+				}
+				join := octilinearPadJoin(p, nid, pd, pt3{pd.X, pd.Y, pts[0].l}, pts[0], next, false)
+				// join ends with pts[0], so prepend join[:len(join)-1].
+				pts = append(join[:len(join)-1], pts...)
 			}
 			if e := pts[len(pts)-1]; true {
 				if pd := padAt(e.x, e.y, e.l); pd != nil {
-					pts = append(pts, pt3{pd.X, pd.Y, e.l})
+					var prev *pt3
+					if len(pts) > 1 {
+						prev = &pts[len(pts)-2]
+					}
+					join := octilinearPadJoin(p, nid, pd, pt3{pd.X, pd.Y, e.l}, e, prev, false)
+					// Reverse join so it runs from e -> [elbow] -> padCenter; skip duplicate e.
+					for k := len(join) - 2; k >= 0; k-- {
+						pts = append(pts, join[k])
+					}
 				}
 			}
 			cur := []pt3{pts[0]}

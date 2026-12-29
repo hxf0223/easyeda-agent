@@ -30,7 +30,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"sort"
 	"strings"
 
@@ -320,7 +319,7 @@ with --spec stackup.layers refuses before routing; no default layer count is ass
 			// 读不动就早死,别等到板子已经被前面的步骤写过。
 			declared := 0
 			if specPath != "" {
-				raw, rerr := os.ReadFile(specPath)
+				raw, rerr := readUTF8File(specPath)
 				if rerr != nil {
 					return fmt.Errorf("read spec: %w", rerr)
 				}

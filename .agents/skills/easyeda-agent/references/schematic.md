@@ -42,7 +42,7 @@ NC 设置按当前页唯一位号定位后只读取目标器件；重复位号�
   单元分在多页时，页级修复拒绝只改一部分。这类 component 不能经 compose（含 `--preserve-instances`）
   或 materialize 重新放置，保留原实例。
 - `sch read` 是语义检查快照；`sch list` 加上述选项才是 compose 所需的完整实测基线。
-  两者直接输出 JSON，没有 `--json` 参数。`--include-wires` 同时带活动页连接图元计数。
+  两者直接输出 JSON（`sch list` 亦兼容 `--json`）；`sch list` 会把图框/边框占位项（`componentType:"sheet"`）标注为 `isSheetFrame:true`，并附 `partCount`/`sheetCount`/`nonPartCount` 汇总，可传 `--parts-only`、`--exclude-sheet` 或 `--component-type` 过滤。`--include-wires` 同时带活动页连接图元计数。
 - 放置需要官方器件库 UUID；实例的 `primitiveId` 是修改句柄，`uniqueId` 是 sch↔PCB
   关联键，二者均不能当库 UUID。无法解析 device identity、pins 或网络时先补数据，不能猜测。
 - 临时 JSON、计划和回读结果放入项目已忽略的临时目录。保留原始快照，在副本中设计目标。

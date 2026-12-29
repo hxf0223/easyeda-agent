@@ -105,7 +105,7 @@ func newPcbLayoutScoreCmd(cfg *appConfig, window *string, stdout, stderr io.Writ
 			// S0 意图：给了就读，读不动就报错（用户明确要求用它，静默忽略是最差的）。
 			var s0 *spec.Spec
 			if specPath != "" {
-				raw, rerr := os.ReadFile(specPath)
+				raw, rerr := readUTF8File(specPath)
 				if rerr != nil {
 					return fmt.Errorf("read spec: %w", rerr)
 				}

@@ -15,7 +15,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os"
 	"sort"
 	"strings"
 )
@@ -38,7 +37,7 @@ type zoneArrangeGroups struct {
 }
 
 func readZoneArrangeGroups(path string) (*zoneArrangeGroups, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return nil, fmt.Errorf("read --groups: %w", err)
 	}

@@ -840,14 +840,18 @@ so in a single-design project you can just run 'easyeda pcb new-board'.`,
 
 	// ── layers ────────────────────────────────────────────────────────────
 	// pcb.layers.list
-	pcb.AddCommand(&cobra.Command{
-		Use:   "layers",
-		Short: "List layers of the active PCB (+ current layer, copper count)",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return dispatch(cfg, "pcb.layers.list", window, nil, stdout, stderr)
-		},
-	})
+	{
+		c := &cobra.Command{
+			Use:   "layers",
+			Short: "List layers of the active PCB (+ current layer, copper count)",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return dispatch(cfg, "pcb.layers.list", window, nil, stdout, stderr)
+			},
+		}
+		acceptJSONFlag(c)
+		pcb.AddCommand(c)
+	}
 
 	// pcb.layers.set_current — switch the active/edit layer.
 	{
@@ -949,25 +953,33 @@ edits as a workaround because those change persistent design data.`,
 
 	// ── nets ──────────────────────────────────────────────────────────────
 	// pcb.nets.list
-	pcb.AddCommand(&cobra.Command{
-		Use:   "nets",
-		Short: "List nets on the active PCB (name, length, color)",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return dispatch(cfg, "pcb.nets.list", window, nil, stdout, stderr)
-		},
-	})
+	{
+		c := &cobra.Command{
+			Use:   "nets",
+			Short: "List nets on the active PCB (name, length, color)",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return dispatch(cfg, "pcb.nets.list", window, nil, stdout, stderr)
+			},
+		}
+		acceptJSONFlag(c)
+		pcb.AddCommand(c)
+	}
 
 	// ── board-info ────────────────────────────────────────────────────────
 	// pcb.board.info
-	pcb.AddCommand(&cobra.Command{
-		Use:   "board-info",
-		Short: "Read the current Board (schematic↔PCB linkage) + PCB info",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return dispatch(cfg, "pcb.board.info", window, nil, stdout, stderr)
-		},
-	})
+	{
+		c := &cobra.Command{
+			Use:   "board-info",
+			Short: "Read the current Board (schematic↔PCB linkage) + PCB info",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return dispatch(cfg, "pcb.board.info", window, nil, stdout, stderr)
+			},
+		}
+		acceptJSONFlag(c)
+		pcb.AddCommand(c)
+	}
 
 	// ── import-changes ────────────────────────────────────────────────────
 	// pcb.import_changes — the schematic→PCB bridge (components arrive here).
@@ -1579,6 +1591,7 @@ see why an outline degrades to its bbox (outlineFormat) on a real board.`,
 			},
 		}
 		c.Flags().BoolVar(&withSources, "sources", false, "also print the raw polygon source of every outline polyline (diagnostics)")
+		acceptJSONFlag(c)
 		pcb.AddCommand(c)
 	}
 	{
@@ -1672,22 +1685,30 @@ editor only; every primitive keeps the same API/data coordinates and geometry.`,
 	// ── report / drc-rules (read-only PCB analysis) ────────────────────────
 	// pcb.report (per-net length + net-class/diff-pair/equal-length views),
 	// pcb.drc.rules (the design-rule config without running a check).
-	pcb.AddCommand(&cobra.Command{
-		Use:   "report",
-		Short: "Read-only design report: per-net length, net-class totals, diff-pair skew, equal-length spread",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return dispatch(cfg, "pcb.report", window, nil, stdout, stderr)
-		},
-	})
-	pcb.AddCommand(&cobra.Command{
-		Use:   "drc-rules",
-		Short: "Read the active PCB's DRC rule configuration without running a check",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return dispatch(cfg, "pcb.drc.rules", window, nil, stdout, stderr)
-		},
-	})
+	{
+		c := &cobra.Command{
+			Use:   "report",
+			Short: "Read-only design report: per-net length, net-class totals, diff-pair skew, equal-length spread",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return dispatch(cfg, "pcb.report", window, nil, stdout, stderr)
+			},
+		}
+		acceptJSONFlag(c)
+		pcb.AddCommand(c)
+	}
+	{
+		c := &cobra.Command{
+			Use:   "drc-rules",
+			Short: "Read the active PCB's DRC rule configuration without running a check",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return dispatch(cfg, "pcb.drc.rules", window, nil, stdout, stderr)
+			},
+		}
+		acceptJSONFlag(c)
+		pcb.AddCommand(c)
+	}
 	// net-classes — print the role→width ladder (规范线宽) that route-short and
 	// `pcb check width-under-spec` use. Seeded from the board's LIVE rules (signal =
 	// live default; power roles step up per §7.8), so it reflects the actual board.
@@ -1817,7 +1838,7 @@ pours reflow under the new clearance.`,
 					if cmd.Flags().Changed("pour-clearance") {
 						return fmt.Errorf("--from and --pour-clearance are mutually exclusive")
 					}
-					data, err := os.ReadFile(fromPath)
+					data, err := readUTF8File(fromPath)
 					if err != nil {
 						return fmt.Errorf("read --from: %w", err)
 					}
@@ -2097,6 +2118,7 @@ is also the repair path for a via that was already rounded by an older lock.`,
 		c.Flags().StringVar(&net, "net", "", "filter by net name")
 		c.Flags().IntVar(&layer, "layer", 0, "filter by copper layer id (TOP=1, BOTTOM=2)")
 		c.Flags().BoolVar(&precise, "precise", false, "read exact width/endpoints per primitive (slower; default sizes are display-rounded to 0.1 mil)")
+		acceptJSONFlag(c)
 		pcb.AddCommand(c)
 	}
 	{
@@ -2126,6 +2148,7 @@ Pass --fast for a plain bulk read when IDs are all you need.`,
 		}
 		c.Flags().StringVar(&net, "net", "", "filter by net name")
 		c.Flags().BoolVar(&fast, "fast", false, "plain bulk read (sizes display-rounded to 0.1 mil)")
+		acceptJSONFlag(c)
 		pcb.AddCommand(c)
 	}
 
@@ -2184,26 +2207,40 @@ Pass --fast for a plain bulk read when IDs are all you need.`,
 		pcb.AddCommand(c)
 	}
 
-	// ── via-delete / track-delete (surgical, by primitiveId) ───────────────
+	// ── via-delete / track-delete / arc-delete (surgical, by primitiveId) ──
 	// pcb.route.delete — rip-up's precise sibling: one bad via no longer costs
 	// re-routing the whole net. The `kind` guard makes each subcommand refuse
-	// ids of the other kind (paste protection); removed[] echoes full
+	// ids of another kind (paste protection); removed[] echoes full
 	// before-state so the audit log can recreate what was deleted.
-	for _, spec := range []struct{ use, kind, short, example string }{
+	for _, spec := range []struct {
+		use, kind, short, example, idsHint string
+		allowKindFlag                      bool
+	}{
 		{
 			use: "via-delete", kind: "via",
 			short: "Delete specific vias by primitiveId (rip-up is net-scoped; this is surgical)",
 			example: `  easyeda pcb via-delete --ids 184fd1d7742ac942
   easyeda pcb via-delete --ids id1,id2      # ids from 'pcb via-list' or 'pcb drc --json' objs`,
+			idsHint: "--ids is required (pull fresh ids from 'pcb via-list', they churn after edits)",
 		},
 		{
-			use: "track-delete", kind: "track",
-			short: "Delete specific copper tracks by primitiveId (rip-up is net-scoped; this is surgical)",
+			use: "track-delete", kind: "track", allowKindFlag: true,
+			short: "Delete specific copper tracks (or arcs/mixed routes with --kind) by primitiveId",
 			example: `  easyeda pcb track-delete --ids 666de996beeb75f4
-  easyeda pcb track-delete --ids id1,id2    # ids from 'pcb track-list' or 'pcb drc --json' objs`,
+  easyeda pcb track-delete --ids id1,id2            # ids from 'pcb track-list' or 'pcb drc --json' objs
+  easyeda pcb track-delete --ids a1 --kind arc      # delete arc primitives explicitly
+  easyeda pcb track-delete --ids t1,a1 --kind any   # delete mixed track/arc ids`,
+			idsHint: "--ids is required (pull fresh ids from 'pcb track-list', they churn after edits)",
+		},
+		{
+			use: "arc-delete", kind: "arc",
+			short: "Delete specific copper arcs by primitiveId (rip-up is net-scoped; this is surgical)",
+			example: `  easyeda pcb arc-delete --ids 666de996beeb75f4
+  easyeda pcb arc-delete --ids id1,id2      # ids from 'pcb dump --include-copper' or 'pcb drc --json' objs`,
+			idsHint: "--ids is required (pull fresh arc ids from 'pcb dump --include-copper' or 'pcb drc --json' objs, they churn after edits)",
 		},
 	} {
-		var idsRaw string
+		var idsRaw, kindOpt string
 		c := &cobra.Command{
 			Use:     spec.use,
 			Short:   spec.short,
@@ -2211,17 +2248,32 @@ Pass --fast for a plain bulk read when IDs are all you need.`,
 			Example: spec.example,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if idsRaw == "" {
-					return fmt.Errorf("--ids is required (pull fresh ids from 'pcb %s-list', they churn after edits)", spec.kind)
+					return fmt.Errorf("%s", spec.idsHint)
 				}
 				ids, err := parseIDList(idsRaw)
 				if err != nil {
 					return err
 				}
-				payload := map[string]any{"primitiveIds": ids, "kind": spec.kind}
+				payload := map[string]any{"primitiveIds": ids}
+				if spec.allowKindFlag {
+					switch kindOpt {
+					case "track", "arc":
+						payload["kind"] = kindOpt
+					case "any":
+						// Omit kind so the connector accepts mixed track/arc route IDs.
+					default:
+						return fmt.Errorf("invalid --kind %q (expected track, arc, or any)", kindOpt)
+					}
+				} else {
+					payload["kind"] = spec.kind
+				}
 				return dispatch(cfg, "pcb.route.delete", window, payload, stdout, stderr)
 			},
 		}
 		c.Flags().StringVar(&idsRaw, "ids", "", "primitiveId(s) to delete — CSV: id1,id2")
+		if spec.allowKindFlag {
+			c.Flags().StringVar(&kindOpt, "kind", "track", "route primitive guard: track | arc | any")
+		}
 		pcb.AddCommand(c)
 	}
 
@@ -2495,6 +2547,7 @@ plane. fill = solid (default) | grid | grid45.`,
 			},
 		}
 		c.Flags().StringVar(&net, "net", "", "filter by net name")
+		acceptJSONFlag(c)
 		pcb.AddCommand(c)
 	}
 	{
@@ -2622,6 +2675,7 @@ instead of being reported as empty.`,
 		c.Flags().BoolVar(&all, "all", false, "fetch all ratline pages via nextCursor (fails closed on stalled cursor)")
 		c.Flags().StringVar(&cursor, "cursor", "", "resume from a specific pagination cursor (exclusive with --all)")
 		c.Flags().StringVar(&net, "net", "", "filter returned ratlines by net name")
+		acceptJSONFlag(c)
 		pcb.AddCommand(c)
 	}
 
@@ -3364,7 +3418,7 @@ in this conversation; without it the command refuses before touching the board.`
 				if err := requireAutorouteConsent("pcb import-autoroute", userRequested); err != nil {
 					return err
 				}
-				data, err := os.ReadFile(args[0])
+				data, err := readUTF8File(args[0])
 				if err != nil {
 					return fmt.Errorf("read routed file: %w", err)
 				}
@@ -3559,7 +3613,7 @@ getDsnFile drops keep-out regions, so verify the DSN before trusting that path.`
 				}
 
 				// 3. Import the routed SES.
-				data, err := os.ReadFile(sesPath)
+				data, err := readUTF8File(sesPath)
 				if err != nil {
 					return fmt.Errorf("read SES: %w", err)
 				}
@@ -4672,7 +4726,7 @@ Pre-simulation heuristic layer (default ON, high/medium-confidence subset only):
 			RunE: func(cmd *cobra.Command, args []string) error {
 				var checkSpec *spec.Spec
 				if checkSpecPath != "" {
-					raw, rerr := os.ReadFile(checkSpecPath)
+					raw, rerr := readUTF8File(checkSpecPath)
 					if rerr != nil {
 						return fmt.Errorf("read spec: %w", rerr)
 					}
@@ -4694,7 +4748,7 @@ Pre-simulation heuristic layer (default ON, high/medium-confidence subset only):
 					if !preSim {
 						return fmt.Errorf("--pre-sim-config requires the pre-sim layer (remove --pre-sim=false)")
 					}
-					raw, rerr := os.ReadFile(preSimConfigPath)
+					raw, rerr := readUTF8File(preSimConfigPath)
 					if rerr != nil {
 						return fmt.Errorf("read pre-sim config: %w", rerr)
 					}
@@ -5359,7 +5413,7 @@ After a real import, follow reload → pcb.silk.list / pcb check → pcb save.`,
 				}
 				var data []byte
 				if file != "" {
-					b, err := os.ReadFile(file)
+					b, err := readUTF8File(file)
 					if err != nil {
 						return fmt.Errorf("read --file: %w", err)
 					}

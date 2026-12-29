@@ -28,7 +28,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 	"strings"
 
@@ -365,7 +364,7 @@ func newPcbZonesSetCmd(cfg *appConfig, window *string, stdout, stderr io.Writer)
 			case specPath != "" && len(modules) > 0:
 				return fmt.Errorf("--spec and --module are mutually exclusive")
 			case specPath != "":
-				raw, rerr := os.ReadFile(specPath)
+				raw, rerr := readUTF8File(specPath)
 				if rerr != nil {
 					return rerr
 				}

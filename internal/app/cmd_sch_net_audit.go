@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -56,7 +55,7 @@ func newSchNetAuditCmd(cfg *appConfig, window *string, stdout, stderr io.Writer)
 			}
 			var connDoc connectivity.Document
 			if strings.TrimSpace(fromPath) != "" {
-				blob, err := os.ReadFile(fromPath)
+				blob, err := readUTF8File(fromPath)
 				if err != nil {
 					return fmt.Errorf("sch net-audit: read --from %s: %w", fromPath, err)
 				}

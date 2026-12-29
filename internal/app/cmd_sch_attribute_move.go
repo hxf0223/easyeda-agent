@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"reflect"
 	"strings"
 
@@ -37,7 +36,7 @@ does not prove visual clearance or persistence.`,
 			if strings.TrimSpace(from) == "" {
 				return fmt.Errorf("--from is required")
 			}
-			data, err := os.ReadFile(from)
+			data, err := readUTF8File(from)
 			if err != nil {
 				return err
 			}

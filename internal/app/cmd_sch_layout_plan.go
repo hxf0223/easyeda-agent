@@ -102,7 +102,7 @@ Example:
 				}
 			}
 		}()
-		raw, err := os.ReadFile(from)
+		raw, err := readUTF8File(from)
 		if err != nil {
 			return err
 		}

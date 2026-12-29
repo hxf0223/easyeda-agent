@@ -934,6 +934,16 @@ var (
 	staleRiskSeen = map[string]bool{}
 )
 
+// staleRiskDedupKey strips the per-read-action suffix (" — <read> (and DRC) ...")
+// so composite commands (pcb dump, pcb check, report …) collapse repeated
+// warnings for the same underlying mutation into one stderr line.
+func staleRiskDedupKey(msg string) string {
+	if idx := strings.Index(msg, " — "); idx > 0 {
+		return msg[:idx]
+	}
+	return msg
+}
+
 // warnStaleRisk surfaces a daemon-attached staleRisk advisory (PCB read after
 // an un-reloaded PCB mutation — SKILL iron rule 5) on STDERR, so JSON/table
 // output on stdout stays machine-parseable. Best-effort and non-blocking.
@@ -944,9 +954,10 @@ func warnStaleRisk(respBody []byte, stderr io.Writer) {
 	if json.Unmarshal(respBody, &parsed) != nil || parsed.StaleRisk == "" {
 		return
 	}
+	key := staleRiskDedupKey(parsed.StaleRisk)
 	staleRiskMu.Lock()
-	seen := staleRiskSeen[parsed.StaleRisk]
-	staleRiskSeen[parsed.StaleRisk] = true
+	seen := staleRiskSeen[key]
+	staleRiskSeen[key] = true
 	staleRiskMu.Unlock()
 	if seen {
 		return

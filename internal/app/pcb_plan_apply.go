@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -758,7 +757,7 @@ func parsePlanApplyLayerMap(s string) (map[int]int, error) {
 // lines on plan layer indices, via centres) and the nets whose copper it replaces.
 // With replace empty the plan's own nets are replaced.
 func loadPlanApplyTarget(path string, layerMap map[int]int, replace []string) (*planApplyTarget, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readUTF8File(path)
 	if err != nil {
 		return nil, err
 	}
