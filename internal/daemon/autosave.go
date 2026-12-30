@@ -116,6 +116,7 @@ type autosaveEntry struct {
 	ticket        autosaveTicket
 	timer         *time.Timer
 	deferredSince time.Time
+	claimed       bool
 }
 
 // AutosaveStatus is observational evidence, never a permission gate. Failed or
@@ -185,13 +186,15 @@ func (a *autosaver) snapshot() []AutosaveStatus {
 
 func (a *autosaver) armLocked(e *autosaveEntry) {
 	ticket := e.ticket
+	e.claimed = false
 	e.timer = time.AfterFunc(a.debounce, func() {
 		a.mu.Lock()
 		current := a.timers[ticket.key()]
-		if a.stopped || current != e {
+		if a.stopped || current != e || e.claimed {
 			a.mu.Unlock()
 			return
 		}
+		e.claimed = true
 		e.timer = nil
 		a.mu.Unlock()
 		a.save(ticket)
@@ -269,10 +272,11 @@ func (a *autosaver) finish(ticket autosaveTicket, state, err string) {
 	a.setStatusLocked(ticket.autosaveTarget, state, err)
 }
 
-// pendingTicketsForSwitch returns pending autosave tickets belonging to
-// windowID whose document UUID differs from nextDocUUID, sorted by key.
-func (a *autosaver) pendingTicketsForSwitch(windowID, nextDocUUID string) []autosaveTicket {
-	if a == nil || windowID == "" {
+// claimPendingForSwitch atomically claims pending autosave tickets belonging
+// to windowID and activeDoc (when switching to a different nextDocUUID),
+// stopping their timers so a timer callback cannot double-fire after flush.
+func (a *autosaver) claimPendingForSwitch(windowID, activeDoc, nextDocUUID string) []autosaveTicket {
+	if a == nil || windowID == "" || activeDoc == "" || activeDoc == nextDocUUID {
 		return nil
 	}
 	a.mu.Lock()
@@ -282,12 +286,17 @@ func (a *autosaver) pendingTicketsForSwitch(windowID, nextDocUUID string) []auto
 	}
 	out := make([]autosaveTicket, 0, len(a.timers))
 	for _, e := range a.timers {
-		if e == nil || e.ticket.WindowID != windowID {
+		if e == nil || e.claimed || e.ticket.WindowID != windowID {
 			continue
 		}
-		if e.ticket.Context.DocumentUUID == nextDocUUID {
+		if e.ticket.Context.DocumentUUID != activeDoc || e.ticket.Context.DocumentUUID == nextDocUUID {
 			continue
 		}
+		if e.timer != nil {
+			e.timer.Stop()
+			e.timer = nil
+		}
+		e.claimed = true
 		out = append(out, e.ticket)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].key() < out[j].key() })
@@ -574,11 +583,8 @@ func (s *Server) flushPendingBeforeSwitch(ctx context.Context, windowID, nextDoc
 	if activeDoc == "" || activeDoc == nextDocUUID {
 		return
 	}
-	tickets := s.autosave.pendingTicketsForSwitch(windowID, nextDocUUID)
+	tickets := s.autosave.claimPendingForSwitch(windowID, activeDoc, nextDocUUID)
 	for _, ticket := range tickets {
-		if ticket.Context.DocumentUUID != activeDoc {
-			continue
-		}
 		s.dispatchSaveNow(ctx, ticket, false)
 	}
 }

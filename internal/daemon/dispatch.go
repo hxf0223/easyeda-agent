@@ -124,6 +124,28 @@ func docTypeForAction(action string) string {
 
 // handleAction accepts a typed action request, validates it, answers daemon-local
 // actions directly, and forwards the rest to the target connector.
+// switchTargetDocUUID extracts the destination document UUID for tab-switching
+// actions (document.open uses "uuid"; schematic.page.open uses
+// "schematicPageUuid" with a fallback to "uuid").
+func switchTargetDocUUID(req *protocol.Request) string {
+	if req == nil || req.Payload == nil {
+		return ""
+	}
+	switch req.Action {
+	case "document.open":
+		u, _ := req.Payload["uuid"].(string)
+		return strings.TrimSpace(u)
+	case "schematic.page.open":
+		if u, _ := req.Payload["schematicPageUuid"].(string); strings.TrimSpace(u) != "" {
+			return strings.TrimSpace(u)
+		}
+		u, _ := req.Payload["uuid"].(string)
+		return strings.TrimSpace(u)
+	default:
+		return ""
+	}
+}
+
 func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -286,10 +308,8 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.Action == "document.open" || req.Action == "schematic.page.open" {
-		if nextUUID, _ := req.Payload["uuid"].(string); strings.TrimSpace(nextUUID) != "" {
-			s.flushPendingBeforeSwitch(r.Context(), req.WindowID, strings.TrimSpace(nextUUID))
-		}
+	if nextUUID := switchTargetDocUUID(&req); nextUUID != "" {
+		s.flushPendingBeforeSwitch(r.Context(), req.WindowID, nextUUID)
 	}
 
 	executionBudget := requestTimeout(&req)

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -703,4 +704,66 @@ func TestAutosaveRearmsAfterPreconditionRefusedWhenDocReturns(t *testing.T) {
 	if s.autosave.rearmIfReturned(sheet1.WindowID, sheet1.Context) {
 		t.Fatal("rearmIfReturned must consume the deferred entry once")
 	}
+}
+
+func TestAutosaveFlushesDirtyDocBeforeSchematicPageOpenSwitch(t *testing.T) {
+	s, base := newAutosaveDispatchFixture(t, 40*time.Millisecond)
+	sheet1 := testAutosaveTarget("switch-page-open-win", "schematic")
+	sheet1.Context.DocumentUUID = "sheet-1"
+	sheet1.Context.TabID = "sheet-1@proj"
+	var mu sync.Mutex
+	var order []string
+	var savedDoc string
+	var saveCount atomic.Int32
+	autosaveDispatchPeer(t, s, base, sheet1.WindowID, func(req protocol.Request) protocol.Response {
+		mu.Lock()
+		order = append(order, req.Action)
+		mu.Unlock()
+		switch req.Action {
+		case "schematic.titleblock.modify":
+			resp := *testAutosaveResponse(sheet1)
+			resp.Result = map[string]any{"modified": true}
+			return resp
+		case "schematic.save":
+			saveCount.Add(1)
+			exp, _ := req.Payload["expectedContext"].(map[string]any)
+			mu.Lock()
+			savedDoc, _ = exp["documentUuid"].(string)
+			mu.Unlock()
+			resp := *testAutosaveResponse(sheet1)
+			resp.Result = map[string]any{"saved": true}
+			return resp
+		case "schematic.page.open":
+			next := sheet1.Context
+			next.DocumentUUID = "sheet-2"
+			next.TabID = "sheet-2@proj"
+			return protocol.Response{OK: true, Context: &next, Result: map[string]any{"tabId": next.TabID, "ready": true}}
+		default:
+			return protocol.Response{OK: true, Result: map[string]any{}}
+		}
+	})
+	resp := postAction(t, base, `{"action":"schematic.titleblock.modify","windowId":"switch-page-open-win"}`)
+	if !resp.OK {
+		t.Fatalf("modify failed: %+v", resp)
+	}
+	openResp := postAction(t, base, `{"action":"schematic.page.open","windowId":"switch-page-open-win","payload":{"schematicPageUuid":"sheet-2"}}`)
+	if !openResp.OK {
+		t.Fatalf("schematic.page.open failed: %+v", openResp)
+	}
+	mu.Lock()
+	gotOrder := strings.Join(order, ",")
+	gotSavedDoc := savedDoc
+	mu.Unlock()
+	wantOrder := "schematic.titleblock.modify,schematic.save,schematic.page.open"
+	if gotOrder != wantOrder {
+		t.Fatalf("expected save before schematic.page.open (%s), got %s", wantOrder, gotOrder)
+	}
+	if gotSavedDoc != "sheet-1" {
+		t.Fatalf("expected saved expectedContext.documentUuid=sheet-1, got %q", gotSavedDoc)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := saveCount.Load(); got != 1 {
+		t.Fatalf("expected stopped timer not to double-fire schematic.save, got count=%d", got)
+	}
+	requireAutosaveHealthState(t, base, sheet1, "saved")
 }
