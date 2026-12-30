@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [1.29.0-dev.10] - 2026-12-30
+
+- 本地开发版快照（`offline-verified`，待重装插件后现场实测，非正式对外发布）。
+- 同步上游 `zhoushoujianwork/easyeda-agent` `dev`（`904412e1`，合并提交 `be7e8323`，PR #583–#588）：
+  - PR #583（`feat/terminal-splice`）：单端焊盘切点局部重布与折返旧线单端小窗口回退。
+  - PR #584（`feat/ground-corridor`）：双网共享窄口扩拆第 4 网与地铜断口局部通道引导重试。
+  - PR #585（`feat/retain-best`）：多轮迭代保留地铜断口递减的私有中间态与对侧层软偏好。
+  - PR #586（`feat/pcb-source-restore`）：实验性 `doc source restore --pcb`（`pcb-dochead-v1`）整板快照写回探针（需重装连接器后现场验证）。
+  - PR #587（`feat/plane-bridge`）：双层板双替代阻挡三网联合试探，以及迁孔/双孔跨层桥接修复地铜断口。
+  - PR #588（`feat/chain-route`）：消除冗余成对换层过孔（`shortcut.go`）并冻结局部三网解链式续解剩余请求（`chain.go`）。
+- 本地兼容融合：
+  - `pkg/pcbrouting/negotiated/solve.go` 保留本地 `attempt` 4 参数签名、`fastForwardOnBlocked` 与 `fastForwardedRound0` 末轮回退逻辑，并将 `limits` 提前声明以融入 `retryPlane`、`probeAlternatives` 与 `extendGroup`。
+
 ## [1.29.0-dev.9] - 2026-12-30
 
 - 本地开发版快照（非正式对外发布）。
