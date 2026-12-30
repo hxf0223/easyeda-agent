@@ -144,6 +144,75 @@ func pcbReadCacheKey(window, action string, payload any) (string, bool) {
 	return window + "\x00" + action + "\x00" + string(b), true
 }
 
+func normalizePcbCachePayload(payload any) (map[string]any, bool) {
+	if payload == nil {
+		return map[string]any{}, true
+	}
+	if m, ok := payload.(map[string]any); ok {
+		return m, true
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return nil, false
+	}
+	if string(b) == "null" {
+		return map[string]any{}, true
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, false
+	}
+	if m == nil {
+		m = map[string]any{}
+	}
+	return m, true
+}
+
+func onlyKeys(m map[string]any, allowed ...string) bool {
+	if len(m) == 0 {
+		return true
+	}
+	set := make(map[string]bool, len(allowed))
+	for _, k := range allowed {
+		set[k] = true
+	}
+	for k := range m {
+		if !set[k] {
+			return false
+		}
+	}
+	return true
+}
+
+func filterCachedFillsByLayer(src *actionResult, layer float64) *actionResult {
+	if src == nil || src.Result == nil {
+		return nil
+	}
+	rawFills, ok := src.Result["fills"].([]any)
+	if !ok {
+		return nil
+	}
+	filtered := make([]any, 0)
+	for _, item := range rawFills {
+		fm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fl, ok := asFloatOK(fm["layer"]); ok && fl == layer {
+			filtered = append(filtered, item)
+		}
+	}
+	resCopy := make(map[string]any, len(src.Result)+2)
+	for k, v := range src.Result {
+		resCopy[k] = v
+	}
+	resCopy["fills"] = filtered
+	resCopy["count"] = len(filtered)
+	copyRes := *src
+	copyRes.Result = resCopy
+	return &copyRes
+}
+
 func (c *pcbReadCache) get(window, action string, payload any) (*actionResult, bool) {
 	if c == nil {
 		return nil, false
@@ -154,8 +223,50 @@ func (c *pcbReadCache) get(window, action string, payload any) (*actionResult, b
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	res, hit := c.entries[key]
-	return res, hit
+	if res, hit := c.entries[key]; hit {
+		return res, true
+	}
+	// Superset fallbacks for single-phase read passes (e.g. pcb check preSnap → gather).
+	m, mok := normalizePcbCachePayload(payload)
+	if !mok {
+		return nil, false
+	}
+	lookupSuperset := func(supPayload map[string]any) (*actionResult, bool) {
+		sk, sok := pcbReadCacheKey(window, action, supPayload)
+		if !sok {
+			return nil, false
+		}
+		res, hit := c.entries[sk]
+		return res, hit
+	}
+	switch action {
+	case "pcb.components.list":
+		if onlyKeys(m, "includePads") {
+			if len(m) == 0 || m["includePads"] == true || m["includePads"] == false {
+				return lookupSuperset(map[string]any{"includeBBox": true, "includePads": true})
+			}
+		}
+	case "pcb.line.list", "pcb.via.list":
+		if len(m) == 0 {
+			return lookupSuperset(map[string]any{"precise": true})
+		}
+	case "pcb.fill.list":
+		if len(m) == 0 {
+			return lookupSuperset(map[string]any{"includeBBox": true})
+		}
+		if onlyKeys(m, "layer", "includeBBox") {
+			if layer, lok := asFloatOK(m["layer"]); lok {
+				if incRaw, hasInc := m["includeBBox"]; !hasInc || incRaw == true || incRaw == false {
+					if sup, hit := lookupSuperset(map[string]any{"includeBBox": true}); hit {
+						if filtered := filterCachedFillsByLayer(sup, layer); filtered != nil {
+							return filtered, true
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil, false
 }
 
 func (c *pcbReadCache) set(window, action string, payload any, res *actionResult) {
@@ -238,15 +349,15 @@ func dispatchTimed(cfg *appConfig, action, window string, payload any, timeout t
 	var parsed struct {
 		OK     bool `json:"ok"`
 		Result struct {
-			PrimitiveID any    `json:"primitiveId"`
-			Saved       any    `json:"saved"`
+			PrimitiveID   any    `json:"primitiveId"`
+			Saved         any    `json:"saved"`
 			Imported      bool   `json:"imported"`
 			Confirm       string `json:"confirm"`
 			NoChanges     bool   `json:"noChanges"`
 			DirectApplied bool   `json:"directApplied"`
 			OK            *bool  `json:"ok"`
-			Verified    *bool  `json:"verified"`
-			Partial     bool   `json:"partial"`
+			Verified      *bool  `json:"verified"`
+			Partial       bool   `json:"partial"`
 		} `json:"result"`
 		Error *struct {
 			Code    string `json:"code"`
@@ -1196,7 +1307,7 @@ func actionMutates(action string) bool {
 // explicit set keeps a future Mutates flip from causing infinite recursion.
 var docGuardExempt = map[string]bool{
 	"document.current": true, "document.open": true, "schematic.page.open": true,
-	"schematic.pages.list": true, "pcb.documents.list": true,
+	"schematic.pages.list": true, "pcb.documents.list": true, "project.current": true,
 	// Daemon-local; touches no document, so pinning a page for it is meaningless.
 	"system.health": true,
 }

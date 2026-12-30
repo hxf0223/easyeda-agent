@@ -188,20 +188,51 @@ const (
 // pinZonePage resolves and pins one active schematic document before any zone
 // read/write. It also honors the global --doc selector.
 func pinZonePage(cfg *appConfig, window string) (*appConfig, string, string, error) {
+	pinned, win, docUUID, _, err := pinZonePageWithCur(cfg, window)
+	return pinned, win, docUUID, err
+}
+
+func pinZonePageWithCur(cfg *appConfig, window string) (*appConfig, string, string, *actionResult, error) {
 	win, err := resolveTargetWindow(cfg, window)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("schematic page: resolve target window: %w", err)
+		return nil, "", "", nil, fmt.Errorf("schematic page: resolve target window: %w", err)
 	}
 	local := *cfg
-	if err := ensureActiveDoc(&local, win); err != nil {
-		return nil, "", "", fmt.Errorf("schematic page: activate target page: %w", err)
+	var docUUID string
+	var cur *actionResult
+	if local.doc != "" {
+		docUUID, cur, err = ensureActiveDocUUIDWithCur(&local, win)
+		if err != nil {
+			return nil, "", "", nil, fmt.Errorf("schematic page: activate target page: %w", err)
+		}
+	} else {
+		cur, err = requestAction(&local, "document.current", win, nil)
+		if err != nil {
+			return nil, "", "", nil, fmt.Errorf("schematic page: %w", err)
+		}
 	}
-	docUUID, err := currentSchematicDocumentUUID(&local, win)
-	if err != nil {
-		return nil, "", "", fmt.Errorf("schematic page: %w", err)
+	if cur != nil && cur.Context != nil {
+		if cur.Context.DocumentType != "schematic" {
+			dt := cur.Context.DocumentType
+			if dt == "" {
+				dt = "unknown"
+			}
+			return nil, "", "", nil, fmt.Errorf("schematic page: active document is %q, not a schematic", dt)
+		}
+		if cur.Context.DocumentUUID != "" {
+			docUUID = cur.Context.DocumentUUID
+		}
+	} else {
+		docUUID, err = currentSchematicDocumentUUID(&local, win)
+		if err != nil {
+			return nil, "", "", nil, fmt.Errorf("schematic page: %w", err)
+		}
+	}
+	if docUUID == "" {
+		return nil, "", "", nil, fmt.Errorf("schematic page: active schematic response omitted documentUuid")
 	}
 	local.doc = docUUID
-	return &local, win, docUUID, nil
+	return &local, win, docUUID, cur, nil
 }
 
 func zoneFramesEmpty(f *workflow.SchZoneFrames) bool {

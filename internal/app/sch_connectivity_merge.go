@@ -14,28 +14,45 @@ func connectivityPageContext(result *actionResult, projectID, pageID string) err
 	return nil
 }
 
+type schConnectivityCollectOpts struct {
+	allPages              bool
+	page                  string
+	includeDeviceIdentity bool
+}
+
 func collectSchConnectivityAllPages(cfg *appConfig, window string) (connectivity.Document, error) {
 	return collectSchConnectivityPages(cfg, window, true, "")
 }
 
 // 共用逐页读取和恢复逻辑，单页审计也必须核实工程、页和引脚来源。
 func collectSchConnectivityPages(cfg *appConfig, window string, allPages bool, page string) (out connectivity.Document, err error) {
+	return collectSchConnectivityPagesOpts(cfg, window, schConnectivityCollectOpts{
+		allPages:              allPages,
+		page:                  page,
+		includeDeviceIdentity: true,
+	})
+}
+
+func collectSchConnectivityPagesOpts(cfg *appConfig, window string, opts schConnectivityCollectOpts) (out connectivity.Document, err error) {
 	// Per-page reads explicitly choose their own document. A caller's --doc
 	// must not silently steer the subsequent pages back to the starting page.
 	readCfg := *cfg
 	readCfg.doc = ""
-	docs, active, win, err := discoverDocs(&readCfg, window)
+	docs, active, win, current, err := discoverDocsWithCurrentResult(&readCfg, window, nil, nil)
 	if err != nil {
 		return out, err
 	}
-	current, err := requestAction(&readCfg, "document.current", win, nil)
-	if err != nil {
-		return out, err
+	if current == nil || current.Context == nil || current.Context.DocumentUUID != active {
+		current, err = requestAction(&readCfg, "document.current", win, nil)
+		if err != nil {
+			return out, err
+		}
 	}
 	if active == "" || current.Context == nil || current.Context.ProjectUUID == "" || current.Context.DocumentUUID != active {
 		return out, fmt.Errorf("cannot establish initial project/document identity for schematic connectivity")
 	}
-	if !allPages {
+	if !opts.allPages {
+		page := opts.page
 		if page == "" {
 			page = active
 		}
@@ -49,9 +66,10 @@ func collectSchConnectivityPages(cfg *appConfig, window string, allPages bool, p
 		docs = []openableDoc{match}
 	}
 	projectID := current.Context.ProjectUUID
+	currentActive := active
 	changedPage := false
 	defer func() {
-		if changedPage {
+		if changedPage && currentActive != active {
 			scope := pageScope{window: win, prevActive: active, switched: true}
 			if restoreErr := scope.restore(&readCfg); restoreErr != nil {
 				err = errors.Join(err, fmt.Errorf("restore original document %s: %w", active, restoreErr))
@@ -67,14 +85,17 @@ func collectSchConnectivityPages(cfg *appConfig, window string, allPages bool, p
 		if doc.Type != "schematic" {
 			continue
 		}
-		// Mark before switching: an unsuccessful open may still have changed
-		// the foreground document and must also trigger restoration.
-		changedPage = changedPage || doc.UUID != active
-		scope, switchErr := switchToPage(&readCfg, win, doc.UUID)
-		if switchErr != nil {
-			return out, switchErr
+		if doc.UUID != currentActive {
+			// Mark before switching: an unsuccessful open may still have changed
+			// the foreground document and must also trigger restoration.
+			changedPage = true
+			currentActive = ""
+			if _, switchErr := requestAction(&readCfg, "document.open", win, map[string]any{"uuid": doc.UUID}); switchErr != nil {
+				return out, switchErr
+			}
+			currentActive = doc.UUID
 		}
-		if !scope.settled {
+		if !waitDocSettleFor(&readCfg, win, doc.Type) {
 			return out, fmt.Errorf("page %s did not settle; no connectivity snapshot emitted", doc.Name)
 		}
 		raw, readErr := requestAction(&readCfg, "schematic.read", win, map[string]any{"includeCheck": false})
@@ -90,12 +111,22 @@ func collectSchConnectivityPages(cfg *appConfig, window string, allPages bool, p
 		if available, declared := raw.Result["pinNetsAvailable"].(bool); declared && !available {
 			return out, fmt.Errorf("page %s: pin net evidence unavailable; cannot construct connectivity", doc.Name)
 		}
-		pinRaw, pinErr := requestAction(&readCfg, "schematic.components.list", win, map[string]any{"includePins": true, "includeBBox": true, "includeDeviceIdentity": true})
+		if available, declared := raw.Result["netlistAvailable"].(bool); declared && !available {
+			return out, fmt.Errorf("page %s: netlist evidence unavailable; cannot construct connectivity", doc.Name)
+		}
+		pinPayload := map[string]any{"includePins": true, "includeBBox": true}
+		if opts.includeDeviceIdentity {
+			pinPayload["includeDeviceIdentity"] = true
+		}
+		pinRaw, pinErr := requestAction(&readCfg, "schematic.components.list", win, pinPayload)
 		if pinErr != nil {
 			return out, pinErr
 		}
 		if err := connectivityPageContext(pinRaw, projectID, doc.UUID); err != nil {
 			return out, err
+		}
+		if available, declared := pinRaw.Result["pinNetsAvailable"].(bool); declared && !available {
+			return out, fmt.Errorf("page %s: pin net evidence unavailable; cannot construct connectivity", doc.Name)
 		}
 		parts, ok := pinRaw.Result["components"].([]any)
 		if !ok {

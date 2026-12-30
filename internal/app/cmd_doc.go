@@ -272,17 +272,22 @@ func discoverDocs(cfg *appConfig, window string) (docs []openableDoc, activeUUID
 }
 
 func discoverDocsWithCurrent(cfg *appConfig, window string, preCur *actionResult, preErr error) (docs []openableDoc, activeUUID, resolvedWindow string, err error) {
+	docs, activeUUID, resolvedWindow, _, err = discoverDocsWithCurrentResult(cfg, window, preCur, preErr)
+	return docs, activeUUID, resolvedWindow, err
+}
+
+func discoverDocsWithCurrentResult(cfg *appConfig, window string, preCur *actionResult, preErr error) (docs []openableDoc, activeUUID, resolvedWindow string, cur *actionResult, err error) {
 	resolvedWindow, err = resolveTargetWindow(cfg, window)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", nil, err
 	}
 
-	cur, err := preCur, preErr
+	cur, err = preCur, preErr
 	if cur == nil && err == nil {
 		cur, err = requestAction(cfg, "document.current", resolvedWindow, nil)
 	}
 	if err != nil && !isNoActiveDocument(cur) {
-		return nil, "", "", err
+		return nil, "", "", cur, err
 	}
 	if err == nil && cur != nil && cur.Context != nil {
 		activeUUID = cur.Context.DocumentUUID
@@ -290,7 +295,7 @@ func discoverDocsWithCurrent(cfg *appConfig, window string, preCur *actionResult
 
 	pages, err := requestAction(cfg, "schematic.pages.list", resolvedWindow, nil)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", cur, err
 	}
 	for _, p := range mapsField(pages.Result, "pages") {
 		docs = append(docs, openableDoc{
@@ -330,14 +335,14 @@ func discoverDocsWithCurrent(cfg *appConfig, window string, preCur *actionResult
 			probeCfg.doc = "" // discovery must not recurse through the --doc guard
 			info, ierr := requestAction(&probeCfg, "pcb.board.info", resolvedWindow, nil)
 			if ierr != nil {
-				return nil, "", "", fmt.Errorf("PCB document enumeration incomplete: active PCB %s is missing; current-PCB lookup failed: %w", activeUUID, ierr)
+				return nil, "", "", cur, fmt.Errorf("PCB document enumeration incomplete: active PCB %s is missing; current-PCB lookup failed: %w", activeUUID, ierr)
 			}
 			pcb, _ := info.Result["pcb"].(map[string]any)
 			if info.Context == nil || cur.Context.ProjectUUID == "" ||
 				info.Context.ProjectUUID != cur.Context.ProjectUUID ||
 				info.Context.DocumentUUID != activeUUID || info.Context.DocumentType != "pcb" ||
 				strField(pcb, "uuid") != activeUUID || strField(pcb, "name") == "" {
-				return nil, "", "", fmt.Errorf("PCB document enumeration incomplete: current-PCB lookup does not confirm active PCB %s in the same project; refusing to guess the target", activeUUID)
+				return nil, "", "", cur, fmt.Errorf("PCB document enumeration incomplete: current-PCB lookup does not confirm active PCB %s in the same project; refusing to guess the target", activeUUID)
 			}
 			docs = append(docs, openableDoc{UUID: activeUUID, Type: "pcb", Name: strField(pcb, "name"), Parent: cur.Context.ProjectUUID})
 		}
@@ -354,7 +359,7 @@ func discoverDocsWithCurrent(cfg *appConfig, window string, preCur *actionResult
 		}
 		return docs[i].Name < docs[j].Name
 	})
-	return docs, activeUUID, resolvedWindow, nil
+	return docs, activeUUID, resolvedWindow, cur, nil
 }
 
 // isNoActiveDocument recognizes the connector's explicit "the project is open,

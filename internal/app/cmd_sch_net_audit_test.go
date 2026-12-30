@@ -162,3 +162,76 @@ func TestSchNetAuditSelectedPage(t *testing.T) {
 		}
 	}
 }
+
+func TestSchNetAuditAllPages_SkipsRedundantRestoreAndDeviceIdentity(t *testing.T) {
+	for _, pinNetsUnavailable := range []bool{false, true} {
+		active := "b" // starts on the last page alphabetically ("First"=a, "Second"=b)
+		var openCalls []string
+		var pagesCalls, curCalls int
+		sawDeviceIdentity := false
+		cfg, _, closeServer := newAutolayoutTestDaemon(t, func(_ int, c autolayoutTestCall) string {
+			result := map[string]any{}
+			switch c.Action {
+			case "document.current":
+				curCalls++
+				result["uuid"] = active
+			case "document.open":
+				id := c.Payload["uuid"].(string)
+				openCalls = append(openCalls, id)
+				active = id
+			case "schematic.pages.list":
+				pagesCalls++
+				result["pages"] = []any{
+					map[string]any{"uuid": "a", "name": "First"},
+					map[string]any{"uuid": "b", "name": "Second"},
+				}
+			case "pcb.documents.list":
+				result["pcbs"] = []any{}
+			case "schematic.read":
+				result["netlistAvailable"] = true
+			case "schematic.components.list":
+				if c.Payload["includeDeviceIdentity"] == true {
+					sawDeviceIdentity = true
+				}
+				if pinNetsUnavailable && active == "b" {
+					result["pinNetsAvailable"] = false
+				}
+				result["count"] = 1
+				result["components"] = []any{
+					map[string]any{
+						"componentType": "part",
+						"designator":    "U_" + active,
+						"pins":          []any{map[string]any{"number": "1", "net": "", "noConnected": true}},
+					},
+				}
+			}
+			b, _ := json.Marshal(result)
+			return fmt.Sprintf(`{"ok":true,"context":{"projectUuid":"p","documentUuid":%q,"documentType":"schematic"},"result":%s}`, active, b)
+		})
+		win := "w1"
+		var out bytes.Buffer
+		cmd := newSchNetAuditCmd(cfg, &win, &out, io.Discard)
+		cmd.SetArgs([]string{"--all-pages", "--json"})
+		err := cmd.Execute()
+		closeServer()
+		if pinNetsUnavailable {
+			if err == nil || out.Len() != 0 {
+				t.Fatalf("expected error when pinNetsAvailable=false, got err=%v out=%s", err, out.String())
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if sawDeviceIdentity {
+			t.Fatal("sch net-audit must not request includeDeviceIdentity:true")
+		}
+		if pagesCalls != 1 || curCalls != 1 {
+			t.Fatalf("expected single discoverDocs pass (pages=%d cur=%d)", pagesCalls, curCalls)
+		}
+		// Should open "a" then "b" (ending back on initial active "b") without a 3rd redundant open("b").
+		if len(openCalls) != 2 || openCalls[0] != "a" || openCalls[1] != "b" {
+			t.Fatalf("expected openCalls=[a b] with no redundant restore, got %v", openCalls)
+		}
+	}
+}

@@ -64,7 +64,11 @@ func newSchNetAuditCmd(cfg *appConfig, window *string, stdout, stderr io.Writer)
 				}
 			} else {
 				var err error
-				connDoc, err = collectSchConnectivityPages(cfg, *window, allPages && page == "", page)
+				connDoc, err = collectSchConnectivityPagesOpts(cfg, *window, schConnectivityCollectOpts{
+					allPages:              allPages && page == "",
+					page:                  page,
+					includeDeviceIdentity: false,
+				})
 				if err != nil {
 					return err
 				}
