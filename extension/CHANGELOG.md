@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [1.29.0-dev.8] - 2026-12-30
+
+- 本地开发版快照（`offline-verified`，待重开 EDA 后现场实测，非正式对外发布）。
+- `fix(daemon,sch,ext)`（`1ba38f45`）：
+  - `sch group-move` 增加 `JogDist` 与 `pinOutwardDirection`，保留沿引脚外向出发的 L 型桩线，并将 `JogDist` 计入 `MaxStub`/`observedMaxStub`；新增 `isNonRetryableConnectPinErr`，遇 `PRECONDITION_REFUSED` / `MISSING_PAYLOAD_FIELD` / `UNKNOWN_ACTION` / `preflight` 阶段 `SCHEMATIC_GEOMETRY_INVALID` 停止 2s 盲重试并立即转交 `autoconnect`。
+  - `writehealth` 新增 `isPreflightRefusal`，豁免 `phase="preflight"` 且 `mutationApplied=false` 的 `SCHEMATIC_GEOMETRY_INVALID`（写后 `readback` 仍计入失败）。
+  - `autosave` 在切页前同步刷盘脏文档；遇 `PRECONDITION_REFUSED` 记入 `deferredOnReturn`，切回同一 `(windowId, projectUuid, documentUuid, documentType)` 时自动重武装；失败日志补充 `reason=%s`。
+  - `NetlistContextError` 为缺失活动页签或非原理图文档保留 `PRECONDITION_REFUSED` 错误码，`schematicExportNetlist` 透传 `ActionError`；`bom check` 遇 `PRECONDITION_REFUSED` 输出原因并返回 `schExitInput`。
+- `perf(cli)`（`53a47ea8`）：
+  - `pcbReadCache.get` 扩展 `pcb.components.list`、`pcb.line.list`、`pcb.via.list`、`pcb.fill.list`（含按 `layer` 浅拷贝过滤）超集命中。
+  - 新增 `discoverDocsWithCurrentResult`、`collectSchConnectivityPagesOpts`（`sch net-audit` 关闭 `includeDeviceIdentity`），跳过同页冗余切页与恢复，补齐 `pinNetsAvailable`/`netlistAvailable` 检查。
+  - `docGuardExempt` 加入 `project.current`；新增 `pinZonePageWithCur`，`loadSchGroupsContext` 复用单次 `document.current` 的工程身份。
+- `fix(daemon)`（`ff86862f`）：
+  - 新增 `switchTargetDocUUID` 正确提取 `schematic.page.open` 的 `schematicPageUuid`（兼容 `uuid` 回退），并以 `autosaveEntry.claimed` + `claimPendingForSwitch` 原子停止定时器防止与回调竞态双发。
+
 ## [1.29.0-dev.7] - 2026-12-29
 
 - 本地开发版快照（`offline-verified`，待重开 EDA 后现场实测，非正式对外发布）。
