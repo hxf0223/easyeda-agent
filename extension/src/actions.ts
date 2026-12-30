@@ -5621,6 +5621,7 @@ const schematicExportNetlist: Handler = async (payload) => {
 		file = await getSchematicNetlistFile(fileName, netlistType);
 	}
 	catch (err) {
+		if (err instanceof ActionError) throw err;
 		throw edaError(err, 'Failed to export netlist.');
 	}
 	if (!file) {

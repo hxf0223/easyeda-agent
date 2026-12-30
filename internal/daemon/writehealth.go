@@ -211,6 +211,9 @@ type outcome struct {
 	// whether the connector or host write path is healthy, so observe() drops it
 	// instead of counting it as a timeout / write stall (EDAD-10).
 	ClientCanceled bool
+	// PreflightRefusal: rejected before any write reached the connector (e.g.
+	// SCHEMATIC_GEOMETRY_INVALID with phase="preflight", mutationApplied=false).
+	PreflightRefusal bool
 }
 
 // outcomeOf builds the health outcome of one forwarded attempt.
@@ -226,7 +229,8 @@ func outcomeOf(req *protocol.Request, resp *protocol.Response, err error) outcom
 		Mutates:   requestMutates(req),
 		TimedOut:  isDeadlineErr(err) || code == "ACTION_ABANDONED",
 
-		ClientCanceled: isClientCancelErr(err),
+		ClientCanceled:   isClientCancelErr(err),
+		PreflightRefusal: isPreflightRefusal(resp),
 	}
 }
 
@@ -249,6 +253,27 @@ var requestRefusalCodes = map[string]bool{
 	"PRECONDITION_REFUSED":  true,
 	"MISSING_PAYLOAD_FIELD": true,
 	"UNKNOWN_ACTION":        true,
+}
+
+// isPreflightRefusal reports whether a failed response was deterministically
+// rejected before reaching the connector with zero mutation applied. Post-write
+// readback failures (phase="readback" or mutationApplied=true) remain health
+// failures and MUST return false here.
+func isPreflightRefusal(resp *protocol.Response) bool {
+	if resp == nil || resp.OK || resp.Error == nil {
+		return false
+	}
+	if requestRefusalCodes[resp.Error.Code] {
+		return true
+	}
+	if resp.Error.Code == "SCHEMATIC_GEOMETRY_INVALID" && resp.Result != nil {
+		if guard, ok := resp.Result["geometryGuard"].(map[string]any); ok {
+			phase, _ := guard["phase"].(string)
+			applied, hasApplied := guard["mutationApplied"].(bool)
+			return phase == "preflight" && hasApplied && !applied
+		}
+	}
+	return false
 }
 
 // responseErrorCode pulls the error code out of a response, tolerating nil.
@@ -369,7 +394,7 @@ func (t *writeHealthTracker) observe(windowID string, o outcome) {
 	// A request refusal says nothing about connector health — dropping it here
 	// (rather than counting it as a non-failure) keeps it out of `samples` too,
 	// so it can't dilute the denominator either way. See requestRefusalCodes.
-	if !o.OK && requestRefusalCodes[o.ErrorCode] {
+	if !o.OK && (requestRefusalCodes[o.ErrorCode] || o.PreflightRefusal) {
 		return
 	}
 	// Same for a caller that hung up first: no evidence either way.
@@ -774,6 +799,9 @@ func (t *writeHealthTracker) annotateDegraded(req *protocol.Request, resp *proto
 	}
 	fakeSuccess := resp.OK && effectFromResponse(req, resp) == effectNotLanded
 	if resp.OK && !fakeSuccess {
+		return
+	}
+	if !resp.OK && isPreflightRefusal(resp) {
 		return
 	}
 	h := t.snapshot(req.WindowID)

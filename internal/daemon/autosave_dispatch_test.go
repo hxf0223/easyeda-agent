@@ -625,3 +625,82 @@ func TestAutosaveWaitIdleBlocksUntilSaveFinishes(t *testing.T) {
 		t.Fatal("waitAutosaveIdle did not wake after autosave finished")
 	}
 }
+
+func TestAutosaveFlushesDirtyDocBeforeDocumentOpenSwitch(t *testing.T) {
+	s, base := newAutosaveDispatchFixture(t, time.Hour)
+	sheet1 := testAutosaveTarget("switch-flush-win", "schematic")
+	sheet1.Context.DocumentUUID = "sheet-1"
+	sheet1.Context.TabID = "sheet-1@proj"
+	var order []string
+	var savedDoc string
+	autosaveDispatchPeer(t, s, base, sheet1.WindowID, func(req protocol.Request) protocol.Response {
+		order = append(order, req.Action)
+		switch req.Action {
+		case "schematic.titleblock.modify":
+			resp := *testAutosaveResponse(sheet1)
+			resp.Result = map[string]any{"modified": true}
+			return resp
+		case "schematic.save":
+			exp, _ := req.Payload["expectedContext"].(map[string]any)
+			savedDoc, _ = exp["documentUuid"].(string)
+			resp := *testAutosaveResponse(sheet1)
+			resp.Result = map[string]any{"saved": true}
+			return resp
+		case "document.open":
+			next := sheet1.Context
+			next.DocumentUUID = "sheet-2"
+			next.TabID = "sheet-2@proj"
+			return protocol.Response{OK: true, Context: &next, Result: map[string]any{"tabId": next.TabID, "ready": true}}
+		default:
+			return protocol.Response{OK: true, Result: map[string]any{}}
+		}
+	})
+	resp := postAction(t, base, `{"action":"schematic.titleblock.modify","windowId":"switch-flush-win"}`)
+	if !resp.OK {
+		t.Fatalf("modify failed: %+v", resp)
+	}
+	requireAutosaveHealthState(t, base, sheet1, "pending")
+	openResp := postAction(t, base, `{"action":"document.open","windowId":"switch-flush-win","payload":{"uuid":"sheet-2"}}`)
+	if !openResp.OK {
+		t.Fatalf("document.open failed: %+v", openResp)
+	}
+	wantOrder := "schematic.titleblock.modify,schematic.save,document.open"
+	if got := strings.Join(order, ","); got != wantOrder {
+		t.Fatalf("expected save before tab switch (%s), got %s", wantOrder, got)
+	}
+	if savedDoc != "sheet-1" {
+		t.Fatalf("expected saved expectedContext.documentUuid=sheet-1, got %q", savedDoc)
+	}
+	requireAutosaveHealthState(t, base, sheet1, "saved")
+}
+
+func TestAutosaveRearmsAfterPreconditionRefusedWhenDocReturns(t *testing.T) {
+	s, base := newAutosaveDispatchFixture(t, time.Hour)
+	var logs strings.Builder
+	oldLog := s.log
+	s.log = &logs
+	t.Cleanup(func() { s.log = oldLog })
+	sheet1 := testAutosaveTarget("return-rearm-win", "schematic")
+	sheet1.Context.DocumentUUID = "sheet-1"
+	sheet1.Context.TabID = "sheet-1@proj"
+	peer := autosaveDispatchPeer(t, s, base, sheet1.WindowID, func(req protocol.Request) protocol.Response {
+		return protocol.Response{
+			OK:    false,
+			Error: &protocol.ErrorInfo{Code: "PRECONDITION_REFUSED", Message: "active document differs from expectedContext"},
+		}
+	})
+	_ = peer
+	s.autosave.schedule(sheet1)
+	s.dispatchSave(testAutosaveTicket(t, s.autosave, sheet1))
+	requireAutosaveHealthState(t, base, sheet1, "failed")
+	if !strings.Contains(logs.String(), "saved=false reason=PRECONDITION_REFUSED") {
+		t.Fatalf("autosave failure log missing reason: %s", logs.String())
+	}
+	if !s.autosave.rearmIfReturned(sheet1.WindowID, sheet1.Context) {
+		t.Fatal("expected returning to sheet-1 to rearm deferred autosave")
+	}
+	requireAutosaveHealthState(t, base, sheet1, "pending")
+	if s.autosave.rearmIfReturned(sheet1.WindowID, sheet1.Context) {
+		t.Fatal("rearmIfReturned must consume the deferred entry once")
+	}
+}

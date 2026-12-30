@@ -837,3 +837,54 @@ func TestWriteHealthDisconnectPreconditionRefusedStaysHealthy(t *testing.T) {
 		t.Fatalf("PRECONDITION_REFUSED disconnect calls must not degrade health: %+v", h)
 	}
 }
+
+func TestWriteHealthIgnoresPreflightGeometryInvalid(t *testing.T) {
+	tr := newWriteHealthTracker()
+	preflightResp := &protocol.Response{
+		Envelope: protocol.Envelope{ID: "r-pre", WindowID: "w1"},
+		OK:       false,
+		Error:    &protocol.ErrorInfo{Code: "SCHEMATIC_GEOMETRY_INVALID", Message: "schematic geometry guard failed (preflight)"},
+		Result: map[string]any{
+			"geometryGuard": map[string]any{"phase": "preflight", "passed": false, "mutationApplied": false},
+		},
+	}
+	req := &protocol.Request{Envelope: protocol.Envelope{ID: "r-pre", WindowID: "w1"}, Action: "schematic.power.connect_pin"}
+	for i := 0; i < 5; i++ {
+		tr.observe("w1", outcomeOf(req, preflightResp, nil))
+	}
+	if h := tr.snapshot("w1"); h.Samples != 0 || h.Failures != 0 || h.Degraded {
+		t.Fatalf("preflight SCHEMATIC_GEOMETRY_INVALID must not pollute writeHealth: %+v", h)
+	}
+
+	// 即使窗口本身已处于退化态,preflight 拒绝也绝不能附加「假失败定律」警告。
+	for i := 0; i < 3; i++ {
+		tr.observe("w1", outcome{Action: "schematic.power.connect_pin", OK: false, ErrorCode: "EDA_CALL_FAILED"})
+	}
+	if !tr.snapshot("w1").Degraded {
+		t.Fatal("expected window to be degraded after real EDA_CALL_FAILED streak")
+	}
+	tr.annotateDegraded(req, preflightResp)
+	if _, hasDeg := preflightResp.Result["degraded"]; hasDeg || len(preflightResp.Warnings) != 0 {
+		t.Fatalf("preflight refusal must not get degraded/fake-failure advisory: result=%+v warnings=%v", preflightResp.Result, preflightResp.Warnings)
+	}
+}
+
+func TestWriteHealthStillCountsReadbackGeometryInvalid(t *testing.T) {
+	tr := newWriteHealthTracker()
+	readbackResp := &protocol.Response{
+		Envelope: protocol.Envelope{ID: "r-rb", WindowID: "w1"},
+		OK:       false,
+		Error:    &protocol.ErrorInfo{Code: "SCHEMATIC_GEOMETRY_INVALID", Message: "schematic geometry guard failed (readback)"},
+		Result: map[string]any{
+			"geometryGuard": map[string]any{"phase": "readback", "passed": false, "mutationApplied": true},
+		},
+	}
+	req := &protocol.Request{Envelope: protocol.Envelope{ID: "r-rb", WindowID: "w1"}, Action: "schematic.power.connect_pin"}
+	for i := 0; i < 3; i++ {
+		tr.observe("w1", outcomeOf(req, readbackResp, nil))
+	}
+	h := tr.snapshot("w1")
+	if h.Samples != 3 || h.Failures != 3 || !h.Degraded {
+		t.Fatalf("readback SCHEMATIC_GEOMETRY_INVALID must still count as failure: %+v", h)
+	}
+}

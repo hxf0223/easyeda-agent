@@ -286,6 +286,11 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.Action == "document.open" || req.Action == "schematic.page.open" {
+		if nextUUID, _ := req.Payload["uuid"].(string); strings.TrimSpace(nextUUID) != "" {
+			s.flushPendingBeforeSwitch(r.Context(), req.WindowID, strings.TrimSpace(nextUUID))
+		}
+	}
 
 	executionBudget := requestTimeout(&req)
 	executionBudget += protocol.SchematicGeometryOverhead(req.Action, time.Duration(req.TimeoutMs)*time.Millisecond)
@@ -397,6 +402,9 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	// autosave is disabled or the action doesn't mutate). See autosave.go.
 	if resp.OK {
 		s.maybeAutosave(&req, resp, autosaveMark)
+	}
+	if resp.Context != nil {
+		s.autosave.rearmIfReturned(req.WindowID, *resp.Context)
 	}
 	entry := fromResponse(started, &req, resp)
 	if !entry.OK || entry.DurationMs >= 1000 {

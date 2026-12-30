@@ -242,6 +242,11 @@ func newBomCheckCmd(cfg *appConfig, window *string, stdout, stderr io.Writer) *c
 					"netlistType": "JLCEDA",
 				}, schReviewCollectTimeout)
 				if err != nil {
+					var ae *actionError
+					if errors.As(err, &ae) && ae.Code == "PRECONDITION_REFUSED" {
+						fmt.Fprintf(stderr, "error: %s\n", ae.Message)
+						return exitCodeError{code: schExitInput}
+					}
 					fmt.Fprintf(stderr, "error: live netlist export failed: %v\n", err)
 					return exitCodeError{code: schExitConn}
 				}

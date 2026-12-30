@@ -1,7 +1,8 @@
 /// <reference types="@jlceda/pro-api-types" />
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { getSchematicNetlistFile, NETLIST_EXPORT_QUIET_MS } from './schematic-netlist-file';
+import { ErrorCodes } from './protocol';
+import { getSchematicNetlistFile, NetlistContextError, NETLIST_EXPORT_QUIET_MS } from './schematic-netlist-file';
 
 for (const mode of ['success', 'empty', 'export-error', 'drift', 'busy-other', 'unsupported', 'readback-error']) {
 	test(`netlist transaction boundary: ${mode}`, async t => {
@@ -66,6 +67,11 @@ test('netlist export with a PCB in front says to switch to a schematic page, wit
 		dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: 'pcb1', tabId: 'pcb1@project', documentType: 3 }) },
 		sch_ManufactureData: { getNetlistFile: async () => { exported = true; return { name: 'netlist.json' }; } },
 	};
-	await assert.rejects(getSchematicNetlistFile(), /needs an active schematic page, but the active document is pcb \(pcb1\).*easyeda doc switch/);
+	await assert.rejects(
+		getSchematicNetlistFile(),
+		(err: unknown) => err instanceof NetlistContextError
+			&& err.code === ErrorCodes.PRECONDITION_REFUSED
+			&& /needs an active schematic page, but the active document is pcb \(pcb1\).*easyeda doc switch/.test(err.message),
+	);
 	assert.equal(exported, false);
 });

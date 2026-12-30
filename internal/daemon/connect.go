@@ -284,6 +284,7 @@ func (s *Server) handleFrame(ctx context.Context, c *conn, data []byte) {
 			s.logf("connector ignored context windowId=%q registeredWindowId=%q", msg.WindowID, c.id())
 			return
 		}
+		s.autosave.rearmIfReturned(msg.WindowID, msg.Context())
 		// Context identifies the document, not a duplicate transport. Distinct
 		// live registrations must remain available for explicit window routing.
 

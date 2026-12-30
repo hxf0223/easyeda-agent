@@ -41,6 +41,7 @@ package app
 //   - 对账不过 = 失败,即使几何都成功了。
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -68,10 +69,11 @@ type moveConnTerm struct {
 	Rotation  float64 // 文字 rotation(调用方从 tidyLabelRotation 校准表取)
 	Offset    float64 // 桩长;0 = connect_pin 默认
 	// Jog 是引脚朝外的方向,只在它与 Direction 垂直时填:桩线先沿它走
-	// moveConnJog,再按 Direction 引出(connect_pin 的 via 拐点)。连接器的几何门
-	// 要求桩线首段沿引脚朝外;竖脚上横着读的 netport 不拐这一下就在写入前被拒
-	// (ceshi P1 真机 2026-12-03:11 处计划端子重连失败)。
-	Jog string
+	// JogDist(≤0 时取默认 moveConnJog),再按 Direction 引出(connect_pin 的
+	// via 拐点)。连接器的几何门要求桩线首段沿引脚朝外;竖脚上横着读的 netport
+	// 不拐这一下就在写入前被拒(ceshi P1 真机 2026-12-03:11 处计划端子重连失败)。
+	Jog     string
+	JogDist float64
 }
 
 // moveConnJog 是拐点离引脚的距离:一个连接网格,不超过规划的落地余量。
@@ -197,6 +199,49 @@ func (o moveKernelOpts) stubRules(observedMax float64) autoconnectRules {
 	return r
 }
 
+// pinOutwardDirection maps a measured pin outward rotation (0=right, 90=up,
+// 180=left, 270=down) to a cardinal direction string within ±1°.
+func pinOutwardDirection(rot *float64) (string, bool) {
+	if rot == nil || math.IsNaN(*rot) || math.IsInf(*rot, 0) {
+		return "", false
+	}
+	deg := math.Mod(*rot, 360)
+	if deg < 0 {
+		deg += 360
+	}
+	switch {
+	case deg <= 1 || deg >= 359:
+		return "right", true
+	case math.Abs(deg-90) <= 1:
+		return "up", true
+	case math.Abs(deg-180) <= 1:
+		return "left", true
+	case math.Abs(deg-270) <= 1:
+		return "down", true
+	default:
+		return "", false
+	}
+}
+
+// isNonRetryableConnectPinErr identifies deterministic preflight refusals
+// where sleeping and retrying the exact same payload can never succeed.
+func isNonRetryableConnectPinErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ae *actionError
+	if errors.As(err, &ae) {
+		switch ae.Code {
+		case "PRECONDITION_REFUSED", "MISSING_PAYLOAD_FIELD", "UNKNOWN_ACTION":
+			return true
+		case "SCHEMATIC_GEOMETRY_INVALID":
+			return strings.Contains(strings.ToLower(ae.Message+" "+ae.Detail), "preflight")
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "schematic_geometry_invalid") && strings.Contains(msg, "preflight")
+}
+
 // moveKernelStubSnapshot 读出 pin **移动前**的桩线几何(方向 + 长度 + 标记
 // 类型/网名),供 preserve 策略与恢复段原样重建。key = "DESIG:PIN"(全大写,与
 // acConnSpec.PinRef / covered 同口径)。
@@ -217,6 +262,7 @@ func moveKernelStubSnapshot(memberSet map[string]bool, comps []layoutComp, wires
 			markers = append(markers, c)
 		}
 	}
+	const eps = 0.5
 	out := map[string]moveConnTerm{}
 	for _, c := range comps {
 		if c.ComponentType != "" && c.ComponentType != schLayoutPartType && c.ComponentType != "part" {
@@ -234,7 +280,55 @@ func moveKernelStubSnapshot(memberSet map[string]bool, comps []layoutComp, wires
 			if kind == "" {
 				continue // netlabel 等:connect_pin 重建不了
 			}
-			dir, off := tidyStubDirection(p.X, p.Y, m.X, m.Y)
+			var dir, jog string
+			var off, jogDist float64
+			if pinDir, hasPinDir := pinOutwardDirection(p.Rotation); hasPinDir {
+				dx, dy := m.X-p.X, m.Y-p.Y
+				var along, perp float64
+				var perpDir string
+				switch pinDir {
+				case "right":
+					along, perp = dx, math.Abs(dy)
+					if dy >= 0 {
+						perpDir = "up"
+					} else {
+						perpDir = "down"
+					}
+				case "left":
+					along, perp = -dx, math.Abs(dy)
+					if dy >= 0 {
+						perpDir = "up"
+					} else {
+						perpDir = "down"
+					}
+				case "up":
+					along, perp = dy, math.Abs(dx)
+					if dx >= 0 {
+						perpDir = "right"
+					} else {
+						perpDir = "left"
+					}
+				case "down":
+					along, perp = -dy, math.Abs(dx)
+					if dx >= 0 {
+						perpDir = "right"
+					} else {
+						perpDir = "left"
+					}
+				}
+				if along <= eps {
+					// 原图桩线不沿引脚外向出线,直连必被 preflight 拒绝;留给 autoconnect 合规重连。
+					continue
+				}
+				if perp <= eps {
+					dir, off = pinDir, along
+				} else {
+					jog, jogDist = pinDir, along
+					dir, off = perpDir, perp
+				}
+			} else {
+				dir, off = tidyStubDirection(p.X, p.Y, m.X, m.Y)
+			}
 			if dir == "" || off <= 0 {
 				continue // 标记压在 pin 上(零长桩):没有可复现的几何
 			}
@@ -243,7 +337,7 @@ func moveKernelStubSnapshot(memberSet map[string]bool, comps []layoutComp, wires
 				continue
 			}
 			out[strings.ToUpper(strings.TrimSpace(c.Designator))+":"+p.Number] = moveConnTerm{
-				Pin: p.Number, Kind: kind, Net: m.Net, Direction: dir, Rotation: rot, Offset: off,
+				Pin: p.Number, Kind: kind, Net: m.Net, Direction: dir, Rotation: rot, Offset: off, Jog: jog, JogDist: jogDist,
 			}
 		}
 	}
@@ -578,8 +672,15 @@ func schMoveKernelWith(ops moveKernelOps, items []moveItem, opts moveKernelOpts)
 				continue
 			}
 			if cerr := ops.connectPin(px, py, t); cerr != nil {
+				if isNonRetryableConnectPinErr(cerr) {
+					delete(knownTerm, ref)
+					continue
+				}
 				time.Sleep(opts.RetryDelay)
 				if cerr = ops.connectPin(px, py, t); cerr != nil {
+					if isNonRetryableConnectPinErr(cerr) {
+						delete(knownTerm, ref)
+					}
 					continue
 				}
 			}
@@ -981,9 +1082,16 @@ func schMoveKernelWith(ops moveKernelOps, items []moveItem, opts moveKernelOpts)
 			}
 			cerr := ops.connectPin(px, py, t)
 			if cerr != nil {
-				// 平台会随机吃掉一个连接:歇口气重试一次,再失败交对账/恢复兜底。
-				time.Sleep(opts.RetryDelay)
-				cerr = ops.connectPin(px, py, t)
+				if isNonRetryableConnectPinErr(cerr) {
+					delete(knownTerm, ref)
+				} else {
+					// 平台会随机吃掉一个连接:歇口气重试一次,再失败交对账/恢复兜底。
+					time.Sleep(opts.RetryDelay)
+					cerr = ops.connectPin(px, py, t)
+					if isNonRetryableConnectPinErr(cerr) {
+						delete(knownTerm, ref)
+					}
+				}
 			}
 			if cerr != nil {
 				termFails = append(termFails, fmt.Sprintf("%s:%s(%v)", it.Designator, t.Pin, cerr))
@@ -1023,13 +1131,14 @@ func schMoveKernelWith(ops moveKernelOps, items []moveItem, opts moveKernelOpts)
 		// 调用方给了硬上限(zone-arrange 传规划最长桩)时,**原样重建也要服从它**:
 		// 「复现旧几何」在收敛场景下会把老页面横跨半页的长桩搬进新框里,那正是
 		// 收敛要消灭的东西。超限的退回 autoconnect(它也被同一个上限夹着)。
-		overCap := opts.MaxStub > 0 && t.Offset > opts.MaxStub
+		stubLen := t.Offset + t.JogDist
+		overCap := opts.MaxStub > 0 && stubLen > opts.MaxStub
 		// 网名必须与快照一致才敢原样重建:不一致说明这只 pin 的连接语义已经变了,
 		// 复现旧几何等于把它接回旧网(判定与落地必须同一件事)。
 		if policy == moveStubPreserve && hasStub && !overCap && !reoriented[desig] && strings.EqualFold(t.Net, c.Net) {
 			preservedBy[desig] = append(preservedBy[desig], t)
 			preservedN++
-			observedMaxStub = maxF(observedMaxStub, t.Offset)
+			observedMaxStub = maxF(observedMaxStub, stubLen)
 			continue
 		}
 		rest = append(rest, c)
@@ -1058,8 +1167,22 @@ func schMoveKernelWith(ops moveKernelOps, items []moveItem, opts moveKernelOpts)
 				}
 				cerr := ops.connectPin(px, py, t)
 				if cerr != nil {
+					if isNonRetryableConnectPinErr(cerr) {
+						ref := strings.ToUpper(d + ":" + t.Pin)
+						delete(knownTerm, ref)
+						rest = append(rest, acConnSpec{PinRef: d + ":" + t.Pin, Kind: schSignalMarkerKind(t.Net), Net: t.Net})
+						rep.Notes = append(rep.Notes, fmt.Sprintf("%s:%s 原样重建被 preflight 拒绝(%v)—— 立即转交 autoconnect 重连", d, t.Pin, cerr))
+						continue
+					}
 					time.Sleep(opts.RetryDelay)
 					cerr = ops.connectPin(px, py, t)
+					if isNonRetryableConnectPinErr(cerr) {
+						ref := strings.ToUpper(d + ":" + t.Pin)
+						delete(knownTerm, ref)
+						rest = append(rest, acConnSpec{PinRef: d + ":" + t.Pin, Kind: schSignalMarkerKind(t.Net), Net: t.Net})
+						rep.Notes = append(rep.Notes, fmt.Sprintf("%s:%s 原样重建被 preflight 拒绝(%v)—— 立即转交 autoconnect 重连", d, t.Pin, cerr))
+						continue
+					}
 				}
 				if cerr != nil {
 					termFails = append(termFails, fmt.Sprintf("%s:%s(原样重建 %v)", d, t.Pin, cerr))
@@ -1406,7 +1529,11 @@ func (o *daemonMoveOps) connectPin(pinX, pinY float64, t moveConnTerm) error {
 		payload["offset"] = t.Offset
 	}
 	if t.Jog != "" {
-		vx, vy := endpointFor(pinX, pinY, moveConnJog, t.Jog)
+		jogDist := t.JogDist
+		if jogDist <= 0 {
+			jogDist = moveConnJog
+		}
+		vx, vy := endpointFor(pinX, pinY, jogDist, t.Jog)
 		payload["via"] = []float64{vx, vy}
 	}
 	_, err := requestAutolayoutAction(o.cfg, "schematic.power.connect_pin", o.win, payload, o.docUUID, "move-kernel 重连")

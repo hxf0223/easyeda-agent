@@ -69,3 +69,30 @@ func TestBomCheckCLI_RefHeaderDigestAndExitCodes(t *testing.T) {
 		t.Fatalf("expected exitCodeError(3) for Protel2 .net, got %v", err)
 	}
 }
+
+func TestBomCheckCLI_PreconditionRefusedReturnsInputExitCode(t *testing.T) {
+	dir := t.TempDir()
+	bomPath := filepath.Join(dir, "ok.csv")
+	if err := os.WriteFile(bomPath, []byte("ref,value,lcsc\nR1,10k,C25744\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, closeServer := newAutolayoutTestDaemon(t, func(_ int, c autolayoutTestCall) string {
+		if c.Action == "schematic.export.netlist" {
+			return `{"ok":false,"error":{"code":"PRECONDITION_REFUSED","message":"Netlist export needs an active schematic page, but the active document is pcb (pcb1). Switch with easyeda doc switch <page>."}}`
+		}
+		return `{"ok":true,"result":{}}`
+	})
+	defer closeServer()
+	var out, errBuf bytes.Buffer
+	win := "w1"
+	cmd := newBomCheckCmd(cfg, &win, &out, &errBuf)
+	cmd.SetArgs([]string{"--bom", bomPath})
+	err := cmd.Execute()
+	ec, ok := err.(exitCodeError)
+	if !ok || ec.code != schExitInput {
+		t.Fatalf("expected exitCodeError(%d) for PRECONDITION_REFUSED, got %v (stderr=%s)", schExitInput, err, errBuf.String())
+	}
+	if !bytes.Contains(errBuf.Bytes(), []byte("easyeda doc switch")) {
+		t.Fatalf("stderr should advise switching schematic page, got: %s", errBuf.String())
+	}
+}

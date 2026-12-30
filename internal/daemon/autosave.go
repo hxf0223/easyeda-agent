@@ -129,17 +129,24 @@ type AutosaveStatus struct {
 }
 
 type autosaver struct {
-	mu         sync.Mutex
-	debounce   time.Duration
-	generation uint64
-	stopped    bool
-	timers     map[string]*autosaveEntry
-	statuses   map[string]AutosaveStatus
-	save       func(autosaveTicket)
+	mu               sync.Mutex
+	debounce         time.Duration
+	generation       uint64
+	stopped          bool
+	timers           map[string]*autosaveEntry
+	deferredOnReturn map[string]autosaveTarget
+	statuses         map[string]AutosaveStatus
+	save             func(autosaveTicket)
 }
 
 func newAutosaver(debounce time.Duration, save func(autosaveTicket)) *autosaver {
-	return &autosaver{debounce: debounce, timers: map[string]*autosaveEntry{}, statuses: map[string]AutosaveStatus{}, save: save}
+	return &autosaver{
+		debounce:         debounce,
+		timers:           map[string]*autosaveEntry{},
+		deferredOnReturn: map[string]autosaveTarget{},
+		statuses:         map[string]AutosaveStatus{},
+		save:             save,
+	}
 }
 
 func (a *autosaver) setStatusLocked(target autosaveTarget, state, err string) {
@@ -213,6 +220,7 @@ func (a *autosaver) schedule(target autosaveTarget) {
 	a.generation++
 	e := &autosaveEntry{ticket: autosaveTicket{autosaveTarget: target, generation: a.generation}, deferredSince: deferredSince}
 	a.timers[key] = e
+	delete(a.deferredOnReturn, key)
 	a.setStatusLocked(target, "pending", "")
 	a.armLocked(e)
 }
@@ -255,7 +263,96 @@ func (a *autosaver) finish(ticket autosaveTicket, state, err string) {
 		e.timer.Stop()
 	}
 	delete(a.timers, ticket.key())
+	if state == "saved" {
+		delete(a.deferredOnReturn, ticket.key())
+	}
 	a.setStatusLocked(ticket.autosaveTarget, state, err)
+}
+
+// pendingTicketsForSwitch returns pending autosave tickets belonging to
+// windowID whose document UUID differs from nextDocUUID, sorted by key.
+func (a *autosaver) pendingTicketsForSwitch(windowID, nextDocUUID string) []autosaveTicket {
+	if a == nil || windowID == "" {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopped || len(a.timers) == 0 {
+		return nil
+	}
+	out := make([]autosaveTicket, 0, len(a.timers))
+	for _, e := range a.timers {
+		if e == nil || e.ticket.WindowID != windowID {
+			continue
+		}
+		if e.ticket.Context.DocumentUUID == nextDocUUID {
+			continue
+		}
+		out = append(out, e.ticket)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].key() < out[j].key() })
+	return out
+}
+
+// markDeferredOnReturn records a target whose autosave was refused because the
+// user/caller switched to another document, so returning to that document
+// re-arms its debounced save instead of silently dropping it.
+func (a *autosaver) markDeferredOnReturn(target autosaveTarget) {
+	if a == nil || !target.valid() {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopped {
+		return
+	}
+	if a.deferredOnReturn == nil {
+		a.deferredOnReturn = map[string]autosaveTarget{}
+	}
+	if len(a.deferredOnReturn) >= 128 {
+		for k := range a.deferredOnReturn {
+			delete(a.deferredOnReturn, k)
+			break
+		}
+	}
+	a.deferredOnReturn[target.key()] = target
+}
+
+// rearmIfReturned re-schedules a previously deferred autosave once the host
+// reports the exact matching (windowId, projectUuid, documentUuid, documentType)
+// is active again.
+func (a *autosaver) rearmIfReturned(windowID string, ctx protocol.Context) bool {
+	if a == nil || windowID == "" || ctx.ProjectUUID == "" || ctx.DocumentUUID == "" || ctx.DocumentType == "" {
+		return false
+	}
+	saveAction := saveActionForDocType(ctx.DocumentType)
+	if saveAction == "" {
+		return false
+	}
+	probe := autosaveTarget{WindowID: windowID, SaveAction: saveAction, Context: ctx}
+	key := probe.key()
+	a.mu.Lock()
+	target, ok := a.deferredOnReturn[key]
+	if !ok || a.stopped {
+		a.mu.Unlock()
+		return false
+	}
+	delete(a.deferredOnReturn, key)
+	if _, alreadyPending := a.timers[key]; alreadyPending {
+		a.mu.Unlock()
+		return false
+	}
+	if a.debounce <= 0 {
+		a.mu.Unlock()
+		return false
+	}
+	a.generation++
+	e := &autosaveEntry{ticket: autosaveTicket{autosaveTarget: target, generation: a.generation}}
+	a.timers[key] = e
+	a.setStatusLocked(target, "pending", "")
+	a.armLocked(e)
+	a.mu.Unlock()
+	return true
 }
 
 // deferBusy only rearms the still-current generation. New edits retain the
@@ -299,6 +396,7 @@ func (a *autosaver) cancelSaved(target autosaveTarget, mark uint64) {
 		}
 		delete(a.timers, target.key())
 	}
+	delete(a.deferredOnReturn, target.key())
 	a.setStatusLocked(target, "saved", "")
 }
 
@@ -315,6 +413,7 @@ func (a *autosaver) stop() {
 		}
 	}
 	a.timers = map[string]*autosaveEntry{}
+	a.deferredOnReturn = map[string]autosaveTarget{}
 }
 
 func confirmedSave(resp *protocol.Response) bool {
@@ -460,9 +559,37 @@ func (s *Server) waitAutosaveIdle(ctx context.Context, windowID string) error {
 	}
 }
 
+// flushPendingBeforeSwitch synchronously saves the currently active dirty
+// document before a document.open / schematic.page.open switches tabs away from
+// it, preventing PRECONDITION_REFUSED and lost debounced saves.
+func (s *Server) flushPendingBeforeSwitch(ctx context.Context, windowID, nextDocUUID string) {
+	if s == nil || s.autosave == nil || windowID == "" || nextDocUUID == "" {
+		return
+	}
+	target, ok := s.hub.target(windowID)
+	if !ok {
+		return
+	}
+	activeDoc := target.snapshot().Context.DocumentUUID
+	if activeDoc == "" || activeDoc == nextDocUUID {
+		return
+	}
+	tickets := s.autosave.pendingTicketsForSwitch(windowID, nextDocUUID)
+	for _, ticket := range tickets {
+		if ticket.Context.DocumentUUID != activeDoc {
+			continue
+		}
+		s.dispatchSaveNow(ctx, ticket, false)
+	}
+}
+
 // dispatchSave is target-bound and fail-closed. The connector checks identity
 // inside its FIFO, closing the race between a cached context and actual save.
 func (s *Server) dispatchSave(ticket autosaveTicket) {
+	s.dispatchSaveNow(s.connCtx, ticket, true)
+}
+
+func (s *Server) dispatchSaveNow(parentCtx context.Context, ticket autosaveTicket, allowDefer bool) {
 	if !s.autosave.current(ticket) {
 		return
 	}
@@ -471,12 +598,19 @@ func (s *Server) dispatchSave(ticket autosaveTicket) {
 		s.autosave.finish(ticket, "failed", "connector disconnected before save")
 		return
 	}
-	if s.deferAutosave(ticket) || !s.autosave.current(ticket) {
+	if allowDefer && (s.deferAutosave(ticket) || !s.autosave.current(ticket)) {
 		return
 	}
 	defer s.beginAutosave(ticket.WindowID)()
 	req := autosaveRequest(ticket, s.nextRequestID())
-	ctx, cancel := context.WithTimeout(s.connCtx, dispatchTimeout)
+	timeout := dispatchTimeout
+	if !allowDefer && timeout > 10*time.Second {
+		timeout = 10 * time.Second
+	}
+	if parentCtx == nil {
+		parentCtx = s.connCtx
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 	started := time.Now().UTC()
 	resp, err := target.dispatch(ctx, req)
@@ -509,14 +643,19 @@ func (s *Server) dispatchSave(ticket autosaveTicket) {
 	s.audit.Append(fromResponse(started, &req, resp))
 	if identityReason != "" {
 		s.autosave.finish(ticket, "unavailable", identityReason)
+		s.logf("autosave: %s on %s doc=%s (saved=false reason=%s)", ticket.SaveAction, ticket.WindowID, ticket.Context.DocumentUUID, identityReason)
 	} else if confirmedSave(resp) {
 		s.autosave.finish(ticket, "saved", "")
+		s.logf("autosave: %s on %s doc=%s (saved=true)", ticket.SaveAction, ticket.WindowID, ticket.Context.DocumentUUID)
 	} else {
 		reason := "save was not confirmed"
 		if resp.Error != nil {
 			reason = resp.Error.Code + ": " + resp.Error.Message
 		}
+		if resp.Error != nil && resp.Error.Code == "PRECONDITION_REFUSED" {
+			s.autosave.markDeferredOnReturn(ticket.autosaveTarget)
+		}
 		s.autosave.finish(ticket, "failed", reason)
+		s.logf("autosave: %s on %s doc=%s (saved=false reason=%s)", ticket.SaveAction, ticket.WindowID, ticket.Context.DocumentUUID, reason)
 	}
-	s.logf("autosave: %s on %s doc=%s (saved=%v)", ticket.SaveAction, ticket.WindowID, ticket.Context.DocumentUUID, confirmedSave(resp))
 }

@@ -7494,3 +7494,21 @@ test('pcb.line.create and pcb.via.create refuse mismatched expectedContext befor
 	assert.equal(lineCreates, 1);
 	assert.equal(viaCreates, 1);
 });
+
+test('schematic.export.netlist preserves PRECONDITION_REFUSED when a PCB is active', async t => {
+	const g = globalThis as any, prev = g.eda, prevWin = g.window, prevTypes = g.EDMT_EditorDocumentType;
+	t.after(() => { g.eda = prev; g.window = prevWin; if (prevTypes === undefined) delete g.EDMT_EditorDocumentType; else g.EDMT_EditorDocumentType = prevTypes; });
+	g.EDMT_EditorDocumentType = { HOME: -1, BLANK: 0, SCHEMATIC_PAGE: 1, PCB: 3 };
+	let exported = false;
+	g.window = { SCH: { docMemoryManager: { getActiveDoc: () => undefined }, app: { actionRunner: { running: false, currentAction: null } } } };
+	g.eda = {
+		dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: 'proj-A' }) },
+		dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: 'pcb-A', tabId: 'pcb-A@proj-A', documentType: 3 }) },
+		sch_ManufactureData: { getNetlistFile: async () => { exported = true; return { name: 'netlist.json' }; } },
+	};
+	await assert.rejects(
+		() => runAction('schematic.export.netlist', { fileName: 'design', netlistType: 'JLCEDA' }),
+		(err: any) => err?.code === 'PRECONDITION_REFUSED' && /active document is pcb \(pcb-A\).*easyeda doc switch/.test(err?.message ?? ''),
+	);
+	assert.equal(exported, false);
+});

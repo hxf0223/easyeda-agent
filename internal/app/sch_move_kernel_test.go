@@ -900,3 +900,101 @@ func TestMoveKernel_PreserveYieldsToMaxStub(t *testing.T) {
 		t.Fatalf("上限 ≥ 原桩时该原样重建 2 只桩,got %+v", got2)
 	}
 }
+
+func TestMoveKernelStubSnapshot_PreservesElbowJogAndRejectsNonOutward(t *testing.T) {
+	f64 := func(v float64) *float64 { return &v }
+	comps := []layoutComp{
+		{
+			ID: "r11", Designator: "R11", ComponentType: "part",
+			X: 760, Y: 590, AnchorAvailable: true,
+			Pins: []layoutPin{
+				{Number: "1", X: 760, Y: 570, Rotation: f64(270)}, // 朝下
+				{Number: "2", X: 760, Y: 610, Rotation: f64(90)},  // 朝上
+			},
+		},
+		{
+			ID: "r12", Designator: "R12", ComponentType: "part",
+			X: 860, Y: 590, AnchorAvailable: true,
+			Pins: []layoutPin{
+				{Number: "1", X: 860, Y: 570, Rotation: f64(270)}, // 朝下,但标记水平直出(非法)
+			},
+		},
+		{
+			ID: "m-scl", ComponentType: "netport", Net: "I2C1_SCL",
+			X: 780, Y: 560, AnchorAvailable: true,
+		},
+		{
+			ID: "m-3v3", ComponentType: "netflag", Net: "3V3",
+			X: 760, Y: 630, AnchorAvailable: true,
+		},
+		{
+			ID: "m-bad", ComponentType: "netport", Net: "BAD_SIG",
+			X: 880, Y: 570, AnchorAvailable: true,
+		},
+	}
+	wires := []schGroupWire{
+		{ID: "w-scl", Points: []float64{760, 560, 760, 570, 780, 560, 760, 560}},
+		{ID: "w-3v3", Points: []float64{760, 610, 760, 630}},
+		{ID: "w-bad", Points: []float64{860, 570, 880, 570}},
+	}
+	snap := moveKernelStubSnapshot(nil, comps, wires)
+	scl, ok := snap["R11:1"]
+	if !ok {
+		t.Fatalf("R11:1 L 形桩应保留在 stubSnap 中,got %+v", snap)
+	}
+	if scl.Jog != "down" || scl.JogDist != 10 || scl.Direction != "right" || scl.Offset != 20 || scl.Rotation != 0 {
+		t.Fatalf("R11:1 L 形弯折还原错误: %+v", scl)
+	}
+	v3, ok := snap["R11:2"]
+	if !ok {
+		t.Fatalf("R11:2 直出桩应保留在 stubSnap 中,got %+v", snap)
+	}
+	if v3.Jog != "" || v3.JogDist != 0 || v3.Direction != "up" || v3.Offset != 20 {
+		t.Fatalf("R11:2 直出还原错误: %+v", v3)
+	}
+	if _, badPresent := snap["R12:1"]; badPresent {
+		t.Fatalf("R12:1 非外向横出桩不得进入 stubSnap(应交给 autoconnect),got %+v", snap["R12:1"])
+	}
+}
+
+func TestMoveKernel_DoesNotBlindRetryPreflightGeometryError(t *testing.T) {
+	f := kernelFixture()
+	f.connectErr = &actionError{
+		Action:  "schematic.power.connect_pin",
+		Code:    "SCHEMATIC_GEOMETRY_INVALID",
+		Message: "schematic geometry guard failed (preflight)",
+		Detail:  "pin-exit-direction (R1:1): segment does not leave outward",
+	}
+	// 快照(有网) → 合并早检(断) → 对账(autoconnect 已连回)。
+	f.netSeq = []map[string]map[string]bool{
+		{"5V": {"R1.1": true}, "GND": {"R1.2": true}},
+		{},
+		{"5V": {"R1.1": true}, "GND": {"R1.2": true}},
+	}
+	connectCalls := map[string]int{}
+	f.connectHook = func(px, py float64, term moveConnTerm) {
+		connectCalls[term.Pin]++
+	}
+	var acPins []string
+	f.autoconnectFn = func(conns []acConnSpec, replace bool) ([]string, []string, error) {
+		var ok []string
+		for _, c := range conns {
+			acPins = append(acPins, c.PinRef)
+			ok = append(ok, c.PinRef)
+		}
+		return ok, nil, nil
+	}
+	opts := kernelTestOpts()
+	opts.RetryDelay = 1
+	if _, err := schMoveKernelWith(f, []moveItem{
+		{Designator: "R1", HasTarget: true, X: 300, Y: 400},
+	}, opts); err != nil {
+		t.Fatalf("preflight 拒绝转交 autoconnect 后应成功,got err=%v log=%v", err, f.log)
+	}
+	if connectCalls["1"] != 1 || connectCalls["2"] != 1 {
+		t.Fatalf("preflight 拒绝不得盲重试或重复进入 rebuildKnown,got connectCalls=%+v log=%v", connectCalls, f.log)
+	}
+	if strings.Join(acPins, ",") != "R1:1,R1:2" {
+		t.Fatalf("被 preflight 拒绝的原样桩应立即转交 Step 4 autoconnect,got %v", acPins)
+	}
+}
