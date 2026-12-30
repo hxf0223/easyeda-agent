@@ -201,14 +201,34 @@ func (b *LocalBundle) CheckSkill(dir string) error {
 	return nil
 }
 
-// Install stages complete files and retains recoverable backups. No process
-// restart, network access, or connector import occurs here.
+// localBackupDir returns a backup directory outside client skills/ and PATH
+// directories so retained backups never shadow installed skills or binaries.
+func localBackupDir() (string, error) {
+	base := ""
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		base = filepath.Join(home, ".easyeda-agent", "backups")
+	} else {
+		base = filepath.Join(os.TempDir(), "easyeda-agent-backups")
+	}
+	if err := os.MkdirAll(base, 0755); err != nil {
+		return "", fmt.Errorf("create local backup dir: %w", err)
+	}
+	return base, nil
+}
+
+// Install stages complete files and retains recoverable backups under
+// ~/.easyeda-agent/backups. No process restart, network access, or connector
+// import occurs here.
 func (b *LocalBundle) Install(binary string, log io.Writer) (retErr error) {
 	if !filepath.IsAbs(binary) {
 		return fmt.Errorf("--binary must be an absolute installation path")
 	}
 	if p, err := filepath.EvalSymlinks(binary); err == nil {
 		binary = p
+	}
+	backupDir, err := localBackupDir()
+	if err != nil {
+		return err
 	}
 	stage, err := os.CreateTemp(filepath.Dir(binary), ".easyeda-local-*")
 	if err != nil {
@@ -233,7 +253,7 @@ func (b *LocalBundle) Install(binary string, log io.Writer) (retErr error) {
 		return fmt.Errorf("local CLI execution/version check failed: %v", err)
 	}
 	if _, err = os.Stat(binary); err == nil {
-		backup, e := os.CreateTemp(filepath.Dir(binary), ".easyeda-backup-*")
+		backup, e := os.CreateTemp(backupDir, ".easyeda-backup-*")
 		if e != nil {
 			return e
 		}
@@ -260,7 +280,7 @@ func (b *LocalBundle) Install(binary string, log io.Writer) (retErr error) {
 			continue
 		}
 		dir := resolveLinkedDir(target.Dir)
-		backup, e := os.MkdirTemp(filepath.Dir(dir), ".easyeda-local-backup-*")
+		backup, e := os.MkdirTemp(backupDir, ".easyeda-local-backup-"+target.Client+"-*")
 		if e != nil {
 			return e
 		}

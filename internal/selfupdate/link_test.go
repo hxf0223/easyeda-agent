@@ -145,7 +145,16 @@ func TestLocalInstallKeepsLinkedSkillDir(t *testing.T) {
 	if err := b.CheckSkill(claude); err != nil {
 		t.Fatalf("check through link: %v", err)
 	}
-	backups, _ := filepath.Glob(filepath.Join(filepath.Dir(shared), ".easyeda-local-backup-*"))
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(shared), ".easyeda-local-backup-*")); len(left) != 0 {
+		t.Fatalf("Skill backup leaked inside skills dir: %v", left)
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(claude), ".easyeda-local-backup-*")); len(left) != 0 {
+		t.Fatalf("Skill backup leaked inside claude skills dir: %v", left)
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(bin), ".easyeda-backup-*")); len(left) != 0 {
+		t.Fatalf("binary backup leaked beside binary: %v", left)
+	}
+	backups, _ := filepath.Glob(filepath.Join(home, ".easyeda-agent", "backups", ".easyeda-local-backup-*"))
 	backedUp := false
 	for _, backup := range backups {
 		if data, err := os.ReadFile(filepath.Join(backup, "old.md")); err == nil && string(data) == "original" {

@@ -109,7 +109,11 @@ func TestLocalInstallBackupsAndRealBytes(t *testing.T) {
 	if e = b.CheckSkill(skill); e != nil {
 		t.Fatal(e)
 	}
-	backups, _ := filepath.Glob(filepath.Join(home, ".easyeda-backup-*"))
+	backupDir := filepath.Join(home, ".easyeda-agent", "backups")
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(bin), ".easyeda-backup-*")); len(left) != 0 {
+		t.Fatalf("binary backup leaked beside binary: %v", left)
+	}
+	backups, _ := filepath.Glob(filepath.Join(backupDir, ".easyeda-backup-*"))
 	if len(backups) != 1 {
 		t.Fatal(backups)
 	}
@@ -117,7 +121,10 @@ func TestLocalInstallBackupsAndRealBytes(t *testing.T) {
 	if string(old) != "original binary" {
 		t.Fatal("lost binary backup")
 	}
-	backups, _ = filepath.Glob(filepath.Join(filepath.Dir(skill), ".easyeda-local-backup-*"))
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(skill), ".easyeda-local-backup-*")); len(left) != 0 {
+		t.Fatalf("Skill backup leaked inside skills dir: %v", left)
+	}
+	backups, _ = filepath.Glob(filepath.Join(backupDir, ".easyeda-local-backup-*"))
 	if len(backups) != 1 {
 		t.Fatal(backups)
 	}
