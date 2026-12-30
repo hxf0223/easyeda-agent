@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [1.29.0-dev.9] - 2026-12-30
+
+- 本地开发版快照（非正式对外发布）。
+- `perf(cli)`（`fe991ee7`）：
+  - 非 `--json`（无 `preSnap`）模式下 `fetchPcbPadsAndCompsWithCoverage` 与 `fetchPcbSlots` 在启用 `readCache` 时直接请求超集并在本地过滤 layer 12，`pcb check` 读取数由 15 降至 13（各 1 次）。
+  - `sch group list` 仅在 `asJSON || len(pages) > 0` 时探测 `schematic.components.list`，且复用 `pinZonePageWithCur` 已锁定的 `docUUID` 消除重复的第 2 次 `document.current`（保留 `requireActionDocument` 响应校验）。
+- `fix(ext,sch)`（`1f495d0a`）：
+  - 新增 `assertDisconnectSimpleWireOperation`，使 `schematic.pin.disconnect` 支持安全断开无分支的 2 段正交 L 型拐角桩线（与 `connect_pin` `via` 及 `group-move` 对称）；3 段及以上、共线/平行、不相连、折返及交叉导线继续在写入前以 `PRECONDITION_REFUSED` 拒绝。
+  - `sch group-move` 复用 `loadSchGroupsContext` 已验证的 `docUUID` 并通过 `daemonMoveOps.docVerified` / `initialComps` / `initialWires` 一次性跳过冗余 `resolveDoc` 与首轮 `scene()` 拉取（全部 3 处 `schematic.read` 安全对账门完整保留）。
+
 ## [1.29.0-dev.8] - 2026-12-30
 
 - 本地开发版快照（`offline-verified`，待重开 EDA 后现场实测，非正式对外发布）。
