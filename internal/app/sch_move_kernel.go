@@ -146,8 +146,11 @@ const (
 
 // moveKernelOpts 是内核的运行选项。
 type moveKernelOpts struct {
-	units      *zaUnits
-	Label      string        // 日志/报错前缀(调用方命令名)
+	units        *zaUnits
+	docVerified  bool
+	initialComps []layoutComp
+	initialWires []schGroupWire
+	Label        string        // 日志/报错前缀(调用方命令名)
 	RetryDelay time.Duration // connect_pin 单次重试前的等待(0 = 生产默认 2s)
 	Stdout     io.Writer
 	Stderr     io.Writer
@@ -549,7 +552,16 @@ func schMoveKernel(cfg *appConfig, window, docUUID string, items []moveItem, opt
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	return schMoveKernelWith(&daemonMoveOps{units: opts.units, cfg: cfg, win: window, docUUID: docUUID, stderr: stderr}, items, opts)
+	return schMoveKernelWith(&daemonMoveOps{
+		units:        opts.units,
+		cfg:          cfg,
+		win:          window,
+		docUUID:      docUUID,
+		stderr:       stderr,
+		docVerified:  opts.docVerified,
+		initialComps: opts.initialComps,
+		initialWires: opts.initialWires,
+	}, items, opts)
 }
 
 // schMoveKernelWith 是内核本体(ops 可注入,失败注入测试的接缝)。
@@ -1359,17 +1371,24 @@ func schMoveKernelWith(ops moveKernelOps, items []moveItem, opts moveKernelOpts)
 // ── 生产 ops:连接器实现 ─────────────────────────────────────────────────────
 
 type daemonMoveOps struct {
-	units   *zaUnits
-	cfg     *appConfig
-	win     string
-	docUUID string
-	stderr  io.Writer
+	units        *zaUnits
+	cfg          *appConfig
+	win          string
+	docUUID      string
+	stderr       io.Writer
+	docVerified  bool
+	initialComps []layoutComp
+	initialWires []schGroupWire
 }
 
 // resolveDoc:与 `doc ls` / ensureActiveDoc 同源(discoverDocs + resolveDoc)
 // 判定目标页仍可解析。docUUID 为空(如 destagger 直接操作激活页)时验证窗口
 // 仍有激活文档。
 func (o *daemonMoveOps) resolveDoc() error {
+	if o.docVerified {
+		o.docVerified = false
+		return nil
+	}
 	docs, activeUUID, _, err := discoverDocs(o.cfg, o.win)
 	if err != nil {
 		return fmt.Errorf("枚举窗口文档:%w", err)
@@ -1387,6 +1406,14 @@ func (o *daemonMoveOps) resolveDoc() error {
 }
 
 func (o *daemonMoveOps) scene() ([]layoutComp, []schGroupWire, error) {
+	if len(o.initialComps) > 0 {
+		comps, wires := o.initialComps, o.initialWires
+		o.initialComps, o.initialWires = nil, nil
+		if err := o.units.bind(comps); err != nil {
+			return nil, nil, err
+		}
+		return comps, wires, nil
+	}
 	res, err := requestAutolayoutAction(o.cfg, "schematic.components.list", o.win,
 		map[string]any{"includeBBox": true, "includePins": true, "includePinNets": false}, o.docUUID, "move-kernel 快照")
 	if err != nil {

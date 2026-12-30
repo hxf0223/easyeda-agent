@@ -36,6 +36,7 @@ import { FootprintSourceError, parseFootprintSourceHoles, projectFootprintSource
 import { projectDeviceSourceInventory, readNativeDeviceSource, type NativeDeviceSourceEntry } from './native-device-source';
 import { proveNativePlacedDevice, type NativePlacedFootprintSource } from './placed-device-identity';
 import {
+	assertDisconnectSimpleWireOperation,
 	assertLegacySimpleWireOperation,
 	classifyWireContact,
 	classifyWireSegment,
@@ -9594,14 +9595,11 @@ export const schematicPinDisconnect: Handler = async (payload) => {
 	}
 	if (targetAnchors.some(p=>!Number.isFinite(p.x)||!Number.isFinite(p.y))) throw new ActionError(ErrorCodes.PRECONDITION_REFUSED,'disconnect: target coordinates unavailable.');
 	const candidateIds = new Set(observed.filter(s=>s.wirePrimitiveId===wirePrimitiveId || targetAnchors.some(p=>wirePointOnSegment(p,s.seg))).map(s=>s.wirePrimitiveId));
-	try { assertLegacySimpleWireOperation(observed,candidateIds); }
+	let wireEnds: Map<string, [[number, number], [number, number]]>;
+	try { wireEnds = assertDisconnectSimpleWireOperation(observed, candidateIds); }
 	catch(err) { throw new ActionError(ErrorCodes.PRECONDITION_REFUSED,`disconnect: refused before mutation: ${describeThrown(err)}`); }
-	const endpointsOf = (w: { getState_PrimitiveId: () => string }): Array<[number, number]> => {
-		const own=observed.filter(s=>s.wirePrimitiveId===w.getState_PrimitiveId());
-		if(own.length!==1) return [];
-		const s=own[0].seg;
-		return [[s[0],s[1]],[s[2],s[3]]];
-	};
+	const endpointsOf = (w: { getState_PrimitiveId: () => string }): Array<[number, number]> =>
+		wireEnds.get(w.getState_PrimitiveId()) ?? [];
 
 	// Locate the stub wire(s). A pin can host SEVERAL stubs (one per flag, or a
 	// stub merged into a shared/collinear tree) — taking only the first one left
@@ -9670,7 +9668,7 @@ export const schematicPinDisconnect: Handler = async (payload) => {
 	// Sweep only the decoded segments and report every affected pin. Multi-record
 	// primitives were rejected above, before any destructive operation.
 	const stubPids = new Set(stubWires.map(s => s.pid));
-	try { assertLegacySimpleWireOperation(observed,stubPids); }
+	try { assertDisconnectSimpleWireOperation(observed, stubPids); }
 	catch(err) { throw new ActionError(ErrorCodes.PRECONDITION_REFUSED,`disconnect: refused before mutation: ${describeThrown(err)}`); }
 	const wireSegsAll = observed.filter(s=>stubPids.has(s.wirePrimitiveId)).map(s=>s.seg);
 	const onWire = (x: number, y: number): boolean => wireSegsAll.some(s => wirePointOnSegment({x,y},s));

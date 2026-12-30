@@ -9,7 +9,7 @@ beforeEach(t => {
 	(t as import('node:test').TestContext).after(() => { globals.window = previous; });
 });
 import { collectWireSegments, connectivityWireSegments, planSchDeleteCascadeTrees, runAction, schematicComponentsList, schematicPinDisconnect } from './actions';
-import { classifyWireContact, classifyWireSegment, isDegenerateWireSegment, parseObservedWireLine, physicalWireIslands, wireContactAnchor, type WireSegment } from './schematic-wire-topology';
+import { assertDisconnectSimpleWireOperation, classifyWireContact, classifyWireSegment, isDegenerateWireSegment, parseObservedWireLine, physicalWireIslands, wireContactAnchor, type WireSegment } from './schematic-wire-topology';
 
 const H: WireSegment = [-20, 0, 20, 0];
 const V: WireSegment = [0, -20, 0, 20];
@@ -668,6 +668,34 @@ test('legacy disconnect still deletes a verified simple straight stub',async t=>
 	assert.equal(out.result.disconnected,true);
 	assert.deepEqual(out.result.deletedWires,['h']);
 	assert.equal(fx.mutations(),1);
+});
+
+test('assertDisconnectSimpleWireOperation allows orthogonal 2-segment L-elbow and rejects invalid multi-segment wires', () => {
+	// Straight stub
+	const straight = collectWireSegments([wire('s1', [0, 0, 20, 0], 'N1')]);
+	assert.deepEqual(assertDisconnectSimpleWireOperation(straight, new Set(['s1'])).get('s1'), [[0, 0], [20, 0]]);
+
+	// 2-segment orthogonal L-elbow in forward and reversed segment/vertex orderings
+	const elbowFwd = collectWireSegments([wire('l1', [1130, 720, 1130, 710, 1130, 710, 1150, 710], '3V3')]);
+	assert.deepEqual(assertDisconnectSimpleWireOperation(elbowFwd, new Set(['l1'])).get('l1'), [[1130, 720], [1150, 710]]);
+	const elbowRev = collectWireSegments([wire('l2', [1150, 710, 1130, 710, 1130, 720, 1130, 710], '3V3')]);
+	assert.deepEqual(assertDisconnectSimpleWireOperation(elbowRev, new Set(['l2'])).get('l2'), [[1150, 710], [1130, 720]]);
+
+	// Refusals: 3-segment wire, collinear/parallel 2-seg, disjoint 2-seg, folded-back 2-seg, degenerate, non-orthogonal, crossing
+	const badCases: Array<[string, unknown, Array<{ id: string; line: unknown }>]> = [
+		['3-segment', [0, 0, 0, 10, 0, 10, 20, 10, 20, 10, 20, 20], []],
+		['collinear-2seg', [0, 0, 10, 0, 10, 0, 20, 0], []],
+		['parallel-2seg', [0, 0, 10, 0, 0, 10, 10, 10], []],
+		['disjoint-2seg', [0, 0, 10, 0, 20, 10, 20, 20], []],
+		['folded-2seg', [0, 0, 10, 0, 0, 0, 10, 0], []],
+		['degenerate-in-2seg', [0, 0, 0, 0, 0, 0, 0, 10], []],
+		['non-ortho-in-2seg', [0, 0, 10, 10, 10, 10, 20, 10], []],
+		['crossing', [0, 0, 0, 20, 0, 20, 20, 20], [{ id: 'cross', line: [10, 10, 10, 30] }]],
+	];
+	for (const [label, line, extra] of badCases) {
+		const segs = collectWireSegments([wire('bad', line, 'N'), ...extra.map(x => wire(x.id, x.line, 'M'))]);
+		assert.throws(() => assertDisconnectSimpleWireOperation(segs, new Set(['bad'])), `expected ${label} to throw`);
+	}
 });
 
 test('bridge-check: a single-pin stub carrying a net label is labelled, an unnamed one is still an orphan', async t => {

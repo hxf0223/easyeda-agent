@@ -7417,6 +7417,59 @@ test('schematic.pin.disconnect refuses clean pin with PRECONDITION_REFUSED', asy
 	);
 });
 
+test('schematic.pin.disconnect removes a 2-segment orthogonal L-elbow and its far-end flag, but refuses 3 segments', async t => {
+	installDisconnectStub();
+	t.after(() => { delete (globalThis as any).eda; });
+	const deletedWires: string[] = [];
+	const deletedFlags: string[] = [];
+	let wires: any[] = [{
+		getState_PrimitiveId: () => 'w-elbow',
+		getState_Net: () => '3V3',
+		getState_Line: () => [1130, 720, 1130, 710, 1130, 710, 1150, 710],
+	}];
+	let flags: any[] = [{
+		getState_PrimitiveId: () => 'f-3v3',
+		getState_ComponentType: () => 'netflag',
+		getState_X: () => 1150,
+		getState_Y: () => 710,
+	}];
+	const api = (globalThis as any).eda;
+	api.sch_PrimitiveWire = {
+		getAll: async () => wires,
+		delete: async (ids: string[]) => {
+			deletedWires.push(...ids);
+			wires = wires.filter(w => !ids.includes(w.getState_PrimitiveId()));
+			return true;
+		},
+	};
+	api.sch_PrimitiveComponent = {
+		getAll: async () => flags,
+		getAllPinsByPrimitiveId: async () => [],
+		delete: async (ids: string[]) => {
+			deletedFlags.push(...ids);
+			flags = flags.filter(f => !ids.includes(f.getState_PrimitiveId()));
+			return true;
+		},
+	};
+	const out: any = await schematicPinDisconnect({ pinX: 1130, pinY: 720 });
+	assert.equal(out.result.disconnected, true);
+	assert.deepEqual(deletedWires, ['w-elbow']);
+	assert.deepEqual(deletedFlags, ['f-3v3']);
+
+	// 3-segment wire must still be refused before mutation.
+	wires = [{
+		getState_PrimitiveId: () => 'w-3seg',
+		getState_Net: () => '3V3',
+		getState_Line: () => [1130, 720, 1130, 710, 1130, 710, 1150, 710, 1150, 710, 1150, 700],
+	}];
+	deletedWires.length = 0;
+	await assert.rejects(
+		() => schematicPinDisconnect({ pinX: 1130, pinY: 720 }),
+		(err: any) => err?.code === 'PRECONDITION_REFUSED' && /3 observed segments/i.test(err?.message ?? ''),
+	);
+	assert.equal(deletedWires.length, 0);
+});
+
 test('schematic.visual_survey.read returns rectangles, texts, and Designator bboxes for empty/null/non-empty parentIds', async t => {
 	const g = globalThis as any, prev = g.eda;
 	t.after(() => { g.eda = prev; });

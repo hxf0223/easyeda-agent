@@ -77,9 +77,12 @@ func groupsMoveRebuild(cfg *appConfig, window string, groupRefs []string, dx, dy
 	}
 	groupLabel := strings.Join(names, "+")
 
-	// 1. 读场景 —— 规划(边界收拢)所需的几何。执行侧的电气快照由内核自己采
-	//    (快照与执行同一份场景,不会拿 stale 数据 mutate)。
-	res, err := requestAutolayoutAction(pinned, "schematic.components.list", win,
+	// 1. 读场景 —— 规划(边界收拢)所需的几何。loadSchGroupsContext 刚核实过
+	//    docUUID,这里清空 readCfg.doc 免去重复 document.current(响应仍由
+	//    requireActionDocument 核对)。内核首次 scene() 直接复用本次快照。
+	readCfg := *pinned
+	readCfg.doc = ""
+	res, err := requestAutolayoutAction(&readCfg, "schematic.components.list", win,
 		map[string]any{"includeBBox": true, "includePins": true, "includePinNets": false}, docUUID, "group-move 读场景")
 	if err != nil {
 		return fmt.Errorf("读场景:%w", err)
@@ -98,7 +101,7 @@ func groupsMoveRebuild(cfg *appConfig, window string, groupRefs []string, dx, dy
 		return fmt.Errorf("组 %s 在本页没有可移动的成员(位号可能已过时,用 `sch group list` 核对)", groupLabel)
 	}
 
-	wires, werr := fetchSchWirePolylinesStable(pinned, win, docUUID)
+	wires, werr := fetchSchWirePolylinesStable(&readCfg, win, docUUID)
 	if werr != nil {
 		return fmt.Errorf("读导线:%w", werr)
 	}
@@ -198,7 +201,14 @@ func groupsMoveRebuild(cfg *appConfig, window string, groupRefs []string, dx, dy
 		items = append(items, moveItem{Designator: m.Designator, HasTarget: true, X: m.X + dx, Y: m.Y + dy})
 	}
 	rep, kerr := schMoveKernel(pinned, win, docUUID, items,
-		moveKernelOpts{Label: "group-move", Stdout: stdout, Stderr: stderr})
+		moveKernelOpts{
+			Label:        "group-move",
+			Stdout:       stdout,
+			Stderr:       stderr,
+			docVerified:  true,
+			initialComps: comps,
+			initialWires: wires,
+		})
 	if kerr != nil {
 		return kerr
 	}

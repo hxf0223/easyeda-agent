@@ -998,3 +998,62 @@ func TestMoveKernel_DoesNotBlindRetryPreflightGeometryError(t *testing.T) {
 		t.Fatalf("被 preflight 拒绝的原样桩应立即转交 Step 4 autoconnect,got %v", acPins)
 	}
 }
+
+func TestDaemonMoveOps_ReusesInitialSceneOnceAndSkipsVerifiedResolveDoc(t *testing.T) {
+	calls := map[string]int{}
+	cfg, _, closeServer := newAutolayoutTestDaemon(t, func(_ int, c autolayoutTestCall) string {
+		calls[c.Action]++
+		switch c.Action {
+		case "document.current":
+			return `{"ok":true,"windowId":"w1","context":{"projectUuid":"p1","projectName":"proj","documentUuid":"doc1","documentType":"schematic","tabId":"doc1@p1"},"result":{"uuid":"doc1","documentType":"schematic","parentProjectUuid":"p1"}}`
+		case "schematic.pages.list":
+			return `{"ok":true,"windowId":"w1","result":{"pages":[{"uuid":"doc1","name":"P1"}]}}`
+		case "pcb.documents.list":
+			return `{"ok":true,"windowId":"w1","result":{"pcbs":[]}}`
+		case "schematic.components.list":
+			return `{"ok":true,"windowId":"w1","context":{"projectUuid":"p1","projectName":"proj","documentUuid":"doc1","documentType":"schematic","tabId":"doc1@p1"},"result":{"components":[{"primitiveId":"r1-live","designator":"R1","componentType":"part","x":100,"y":100,"pins":[]}]}}`
+		case "schematic.wire.list":
+			return `{"ok":true,"windowId":"w1","context":{"projectUuid":"p1","projectName":"proj","documentUuid":"doc1","documentType":"schematic","tabId":"doc1@p1"},"result":{"wires":[]}}`
+		default:
+			return `{"ok":true,"windowId":"w1","result":{}}`
+		}
+	})
+	defer closeServer()
+	ops := &daemonMoveOps{
+		cfg:          cfg,
+		win:          "w1",
+		docUUID:      "doc1",
+		docVerified:  true,
+		initialComps: []layoutComp{{ID: "r1-init", Designator: "R1", ComponentType: "part", X: 10, Y: 20}},
+		initialWires: []schGroupWire{{ID: "w-init"}},
+	}
+	if err := ops.resolveDoc(); err != nil {
+		t.Fatalf("verified resolveDoc failed: %v", err)
+	}
+	if calls["schematic.pages.list"] != 0 || calls["pcb.documents.list"] != 0 {
+		t.Fatalf("expected verified resolveDoc to skip discoverDocs, got %v", calls)
+	}
+	if err := ops.resolveDoc(); err != nil {
+		t.Fatalf("second resolveDoc failed: %v", err)
+	}
+	if calls["schematic.pages.list"] != 1 {
+		t.Fatalf("expected second resolveDoc to hit discoverDocs once, got %v", calls)
+	}
+	comps1, wires1, err := ops.scene()
+	if err != nil {
+		t.Fatalf("first scene failed: %v", err)
+	}
+	if len(comps1) != 1 || comps1[0].ID != "r1-init" || len(wires1) != 1 || wires1[0].ID != "w-init" {
+		t.Fatalf("expected initial scene reuse, got comps=%+v wires=%+v", comps1, wires1)
+	}
+	if calls["schematic.components.list"] != 0 {
+		t.Fatalf("expected first scene to skip live list, got %v", calls)
+	}
+	comps2, _, err := ops.scene()
+	if err != nil {
+		t.Fatalf("second scene failed: %v", err)
+	}
+	if len(comps2) != 1 || comps2[0].ID != "r1-live" || calls["schematic.components.list"] != 1 {
+		t.Fatalf("expected second scene to read live daemon, got comps=%+v calls=%v", comps2, calls)
+	}
+}

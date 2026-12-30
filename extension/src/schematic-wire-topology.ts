@@ -198,6 +198,73 @@ export function assertLegacySimpleWireOperation(segments: ObservedWireSegment[],
 	return plans;
 }
 
+/** Disconnect supports both 1-segment straight stubs and unbranched 2-segment
+ * orthogonal L-elbows (created by connect_pin with `via` and preserved by
+ * group-move). Richer multi-segment trees remain refused before mutation.
+ */
+export function assertDisconnectSimpleWireOperation(
+	segments: ObservedWireSegment[],
+	selected: Set<string>,
+): Map<string, [[number, number], [number, number]]> {
+	const plans = new Map<string, [[number, number], [number, number]]>();
+	const ptsEqual = (a: [number, number], b: [number, number]): boolean =>
+		Math.hypot(a[0] - b[0], a[1] - b[1]) <= WIRE_CONTACT_EPS;
+	for (const id of selected) {
+		const own = segments.filter(s => s.wirePrimitiveId === id);
+		if (own.length === 0) continue; // selected component/marker, not a wire
+		if (own.length === 1) {
+			const s = own[0].seg;
+			const axis = classifyWireSegment(s);
+			if (axis === 'degenerate') throw new Error(`Wire ${id} is a zero-length segment at (${s[0]},${s[1]}); delete it instead of moving or disconnecting it.`);
+			if (axis === 'non-orthogonal') throw new Error(`Wire ${id} is not axis-aligned (seg=[${s.join(',')}]); take a fresh raw snapshot and use data-driven sch compose --preserve-instances.`);
+			plans.set(id, [[s[0], s[1]], [s[2], s[3]]]);
+			continue;
+		}
+		if (own.length === 2) {
+			const s0 = own[0].seg;
+			const s1 = own[1].seg;
+			for (const s of [s0, s1]) {
+				const axis = classifyWireSegment(s);
+				if (axis === 'degenerate') throw new Error(`Wire ${id} is a zero-length segment at (${s[0]},${s[1]}); delete it instead of moving or disconnecting it.`);
+				if (axis === 'non-orthogonal') throw new Error(`Wire ${id} is not axis-aligned (seg=[${s.join(',')}]); take a fresh raw snapshot and use data-driven sch compose --preserve-instances.`);
+			}
+			const a0 = classifyWireSegment(s0);
+			const a1 = classifyWireSegment(s1);
+			if (a0 === a1) {
+				throw new Error(`Wire ${id} has 2 collinear/parallel segments, not an orthogonal elbow; take a fresh raw snapshot and use data-driven sch compose --preserve-instances.`);
+			}
+			const e0: Array<[number, number]> = [[s0[0], s0[1]], [s0[2], s0[3]]];
+			const e1: Array<[number, number]> = [[s1[0], s1[1]], [s1[2], s1[3]]];
+			let sharedCount = 0;
+			let shared0 = -1;
+			let shared1 = -1;
+			for (let i = 0; i < 2; i++) {
+				for (let j = 0; j < 2; j++) {
+					if (ptsEqual(e0[i], e1[j])) {
+						sharedCount++;
+						shared0 = i;
+						shared1 = j;
+					}
+				}
+			}
+			if (sharedCount !== 1) {
+				throw new Error(`Wire ${id} has 2 observed segments that do not form a single orthogonal elbow; take a fresh raw snapshot and use data-driven sch compose --preserve-instances.`);
+			}
+			plans.set(id, [e0[1 - shared0], e1[1 - shared1]]);
+			continue;
+		}
+		throw new Error(`Wire ${id} has ${own.length} observed segments, not a single stub or 2-segment orthogonal elbow; take a fresh raw snapshot and use data-driven sch compose --preserve-instances.`);
+	}
+	for (let i = 0; i < segments.length; i++) for (let j = i + 1; j < segments.length; j++) {
+		if (!selected.has(segments[i].wirePrimitiveId) && !selected.has(segments[j].wirePrimitiveId)) continue;
+		const rel = classifyWireContact(segments[i].seg, segments[j].seg);
+		if (rel === 'proper-cross' || rel === 'unknown') {
+			throw new Error('Crossing/unknown wire topology is not supported by legacy move/disconnect; take a fresh raw snapshot and use data-driven sch compose --preserve-instances.');
+		}
+	}
+	return plans;
+}
+
 /**
  * Net of a pin resolved from the wires touching it — for parts the netlist has
  * no record of (a reuse-block instance's ports appear only as instance-prefixed
