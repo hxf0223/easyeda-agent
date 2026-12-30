@@ -1379,12 +1379,18 @@ an error; an exact match leaves the registry and its timestamps unchanged.`,
 				// cross-page list (designators are present even in shallow data).
 				present := map[string]bool{}
 				presenceKnown := false
-				{
+				if asJSON || len(pages) > 0 {
 					payload := map[string]any{}
 					if allPages {
 						payload["allPages"] = true
 					}
-					if res, lerr := requestAutolayoutAction(pinned, "schematic.components.list", win, payload, docUUID, "check group member presence"); lerr == nil {
+					// pinZonePageWithCur just verified docUUID; clear doc on this
+					// single read so the --doc guard doesn't fire a redundant second
+					// document.current while requireActionDocument still verifies the
+					// returned live Context matches docUUID.
+					readCfg := *pinned
+					readCfg.doc = ""
+					if res, lerr := requestAutolayoutAction(&readCfg, "schematic.components.list", win, payload, docUUID, "check group member presence"); lerr == nil {
 						if comps, perr := parseLayoutComps(res.Result); perr == nil {
 							presenceKnown = true
 							for _, c := range comps {

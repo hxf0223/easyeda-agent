@@ -87,3 +87,83 @@ func TestPcbCheckDeduplicatesSupersetReadsBeforePostSnap(t *testing.T) {
 		}
 	}
 }
+
+func TestPcbCheckPlainModeDeduplicatesComponentsAndFills(t *testing.T) {
+	var mu sync.Mutex
+	counts := map[string]int{}
+	cfg := newClearanceCheckFixtureWithHook(t, 20, func(action string, _ int, _ map[string]any) {
+		mu.Lock()
+		counts[action]++
+		mu.Unlock()
+	}, func(results map[string]map[string]any) {
+		results["pcb.layers.list"] = map[string]any{
+			"copperLayerCount": 2,
+			"layers": []any{
+				map[string]any{"id": 1, "name": "TopLayer", "type": "TOP", "layerStatus": 1},
+				map[string]any{"id": 2, "name": "BottomLayer", "type": "BOTTOM", "layerStatus": 1},
+			},
+		}
+		// Mix a layer-12 milled slot (with bbox) and a layer-1 copper fill.
+		results["pcb.fill.list"] = map[string]any{
+			"fills": []any{
+				map[string]any{
+					"primitiveId": "slot-12", "layer": float64(12),
+					"bbox": map[string]any{"minX": 100.0, "minY": 100.0, "maxX": 200.0, "maxY": 200.0},
+				},
+				map[string]any{
+					"primitiveId": "cu-1", "net": "+5V", "layer": float64(1), "geometryAvailable": true,
+					"bbox":   map[string]any{"minX": 0.0, "minY": 0.0, "maxX": 50.0, "maxY": 50.0},
+					"source": []any{0.0, 0.0, "L", 50.0, 0.0, 50.0, 50.0, 0.0, 50.0},
+				},
+			},
+		}
+	})
+	var stdout bytes.Buffer
+	err := runPcbCheckWithOptions(cfg, "w1", 0, nil, false, false, pcbCheckOptions{DisablePreSim: true}, &stdout, io.Discard)
+	if err != nil {
+		t.Fatalf("runPcbCheckWithOptions plain failed: %v", err)
+	}
+	for _, action := range []string{"pcb.components.list", "pcb.fill.list", "pcb.line.list", "pcb.via.list", "pcb.drc.rules"} {
+		if got := counts[action]; got != 1 {
+			t.Fatalf("plain pcb check called %s %d times, want 1; all=%v", action, got, counts)
+		}
+	}
+
+	// Verify the exact superset payloads and layer-12 slot filtering when readCache is active.
+	var calls []autolayoutTestCall
+	wireCfg, _, closeServer := newAutolayoutTestDaemon(t, func(_ int, c autolayoutTestCall) string {
+		calls = append(calls, c)
+		switch c.Action {
+		case "pcb.components.list":
+			return `{"ok":true,"windowId":"w1","result":{"components":[]}}`
+		case "pcb.fill.list":
+			return `{"ok":true,"windowId":"w1","result":{"fills":[{"primitiveId":"slot-12","layer":12,"bbox":{"minX":100,"minY":100,"maxX":200,"maxY":200}},{"primitiveId":"cu-1","layer":1,"bbox":{"minX":0,"minY":0,"maxX":50,"maxY":50}}]}}`
+		default:
+			return `{"ok":true,"windowId":"w1","result":{}}`
+		}
+	})
+	defer closeServer()
+	wireCfg.readCache = newPcbReadCache()
+	if _, _, _, err := fetchPcbPadsAndCompsWithCoverage(wireCfg, "w1"); err != nil {
+		t.Fatalf("fetchPcbPadsAndCompsWithCoverage failed: %v", err)
+	}
+	slots, err := fetchPcbSlots(wireCfg, "w1")
+	if err != nil {
+		t.Fatalf("fetchPcbSlots failed: %v", err)
+	}
+	if len(slots) != 1 || slots[0].ID != "slot-12" {
+		t.Fatalf("expected only layer-12 slot-12, got %+v", slots)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 wire calls, got %d: %+v", len(calls), calls)
+	}
+	if calls[0].Payload["includeBBox"] != true || calls[0].Payload["includePads"] != true {
+		t.Fatalf("expected superset pcb.components.list payload, got %+v", calls[0].Payload)
+	}
+	if calls[1].Payload["includeBBox"] != true {
+		t.Fatalf("expected superset pcb.fill.list payload, got %+v", calls[1].Payload)
+	}
+	if _, hasLayer := calls[1].Payload["layer"]; hasLayer {
+		t.Fatalf("expected unfiltered superset pcb.fill.list payload, got %+v", calls[1].Payload)
+	}
+}

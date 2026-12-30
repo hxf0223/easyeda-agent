@@ -2752,7 +2752,13 @@ func fetchPcbPadsWithCoverage(cfg *appConfig, window string) ([]pcbPadP, pcbGeom
 }
 
 func fetchPcbPadsAndCompsWithCoverage(cfg *appConfig, window string) ([]pcbPadP, []boardComp, pcbGeometryCoverage, error) {
-	res, err := requestAction(cfg, "pcb.components.list", window, map[string]any{"includePads": true})
+	payload := map[string]any{"includePads": true}
+	if cfg != nil && cfg.readCache != nil {
+		// Request the superset up front so later fetchAntennaContext hits the
+		// exact cache entry even in plain (non---json) mode without preSnap.
+		payload["includeBBox"] = true
+	}
+	res, err := requestAction(cfg, "pcb.components.list", window, payload)
 	if err != nil {
 		return nil, nil, pcbGeometryCoverage{}, err
 	}
@@ -2863,7 +2869,13 @@ func fetchPcbVias(cfg *appConfig, window string) ([]pcbViaP, error) {
 // fetchPcbSlots reads board cutouts (MULTI-layer fills, layer 12) with bboxes —
 // the clearance rule keeps copper off the milled edges.
 func fetchPcbSlots(cfg *appConfig, window string) ([]pcbSlotP, error) {
-	res, err := requestAction(cfg, "pcb.fill.list", window, map[string]any{"layer": 12, "includeBBox": true})
+	payload := map[string]any{"layer": 12, "includeBBox": true}
+	if cfg != nil && cfg.readCache != nil {
+		// Request the superset up front so later fetchPcbCopperFills hits the
+		// cached fills response even in plain (non---json) mode without preSnap.
+		delete(payload, "layer")
+	}
+	res, err := requestAction(cfg, "pcb.fill.list", window, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -2871,6 +2883,9 @@ func fetchPcbSlots(cfg *appConfig, window string) ([]pcbSlotP, error) {
 	for _, rf := range mnavSlice(res.Result, "fills") {
 		fm, ok := rf.(map[string]any)
 		if !ok {
+			continue
+		}
+		if fl, ok := asFloatOK(fm["layer"]); !ok || fl != 12 {
 			continue
 		}
 		id, _ := fm["primitiveId"].(string)
